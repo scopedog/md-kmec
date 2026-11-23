@@ -329,6 +329,27 @@ rk_assemble() {
 }
 
 # Wait for any background resync/recovery/reshape/check to finish.
+# udev's incremental assembly (64-md-raid-assembly.rules) grabs members as
+# their devices appear and starts what it can -- a suite that assembles crash
+# images itself would find them busy, and a dirty degraded array never starts
+# that way.  rk_mask_md_udev turns it off for the run with a runtime rule
+# (/run overrides /usr/lib and works on a read-only root; an /etc override,
+# e.g. an admin's mask, is left alone); rk_unmask_md_udev (EXIT trap) undoes it.
+RK_UDEV_MASKED=0
+rk_mask_md_udev() {
+	[ -e /etc/udev/rules.d/64-md-raid-assembly.rules ] && return 0
+	sudo mkdir -p /run/udev/rules.d &&
+		sudo ln -sf /dev/null /run/udev/rules.d/64-md-raid-assembly.rules &&
+		sudo udevadm control --reload 2>/dev/null
+	RK_UDEV_MASKED=1
+}
+rk_unmask_md_udev() {
+	[ "$RK_UDEV_MASKED" = 1 ] || return 0
+	sudo rm -f /run/udev/rules.d/64-md-raid-assembly.rules
+	sudo udevadm control --reload 2>/dev/null
+	RK_UDEV_MASKED=0
+}
+
 rk_wait_idle() {
 	local i
 	for i in $(seq 1 1200); do

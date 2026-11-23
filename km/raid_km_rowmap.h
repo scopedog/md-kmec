@@ -114,6 +114,7 @@ bool raidkm_rowmap_flush(struct r5conf *conf);
  * after the data, and after the rkdcl chunk on a declustered array.  The
  * CRC region starts here; the row map after it (or here without csum). */
 sector_t raidkm_tail_start(struct r5conf *conf);
+sector_t raidkm_lost_start(struct r5conf *conf);
 /* the CRC region's start, or -1 (raid_km.c; rk_rowmap csum_region) */
 s64 raidkm_csum_region_start(struct r5conf *conf);
 void raidkm_rowmap_wait_row(struct r5conf *conf, sector_t msect);

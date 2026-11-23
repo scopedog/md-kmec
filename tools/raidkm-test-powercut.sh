@@ -157,6 +157,9 @@ if [ "$PC_PPL" = 1 ]; then
 fi
 PC_WRITEHOLE=0
 PC_REFUSED=0
+PC_LOSTN=0
+PC_STASHN=0
+PC_RESTOREN=0
 PC_FORCED=0
 PC_FORCE_DIRTY="${PC_FORCE_DIRTY:-1}"
 PC_SNAP="${PC_SNAP:-0}"
@@ -168,6 +171,9 @@ PC_DISCARD_ROWS="${PC_DISCARD_ROWS:-4}"
 PC_DISCARD_MEMBERS="${PC_DISCARD_MEMBERS:-1}"
 PC_CSUM_NEG="${PC_CSUM_NEG:-0}"
 PC_CSUM=0; [[ "${PC_CREATE_EXTRA:-}" == *--checksum* ]] && PC_CSUM=1
+# --lost-list: a dirty degraded start must not be refused, and must serve
+# read errors, never wrong data, for what it cannot rebuild
+PC_LOST=0; [[ "${PC_CREATE_EXTRA:-}" == *--lost-list* ]] && PC_LOST=1
 PC_CSUM_MM=0	# csum mismatches in all-members checks (failures)
 PC_CSUM_MM_WH=0	# ... in forced / degraded checks (reported only)
 PC_BB=0		# bad-block ranges after all-members checks (failures)
@@ -481,9 +487,9 @@ pc_replay() {	# pc_replay <mark> <mode> <seed>
 	echo "${devs[@]}"
 }
 
-pc_verify() {	# pc_verify <cut> <label>
+pc_verify() {	# pc_verify <cut> <label> [--allow-unreadable]
 	local out rc
-	out=$(sudo python3 "$PCIO" verify --dev "$MD" --blocks "$PC_BLOCKS" \
+	out=$(sudo python3 "$PCIO" verify --dev "$MD" --blocks "$PC_BLOCKS" ${3:-} \
 		--journal "$PC_DIR/run/journal" --journal-bytes "$(cut_j "$1")" \
 		--dlog "$PC_DIR/run/dlog" --dlog-bytes "$(cut_d "$1")" \
 		--gens "$PC_DIR/run/gens" 2>&1); rc=$?
@@ -593,6 +599,53 @@ pc_check_cut() {	# pc_check_cut <tag> <mark> <mode> <cut> <seed>
 	devs=($(pc_replay "$2" "$3" "$5")) || { rk_fail "$tag: replay"; return; }
 	miss=$(( RANDOM % PC_N ))
 	sub=(); for i in "${!devs[@]}"; do [ "$i" = "$miss" ] || sub+=("${devs[$i]}"); done
+	if [ "$PC_LOST" = 1 ]; then
+		# the lost list: the start must go, and nothing it serves be wrong
+		if ! pc_assemble_degraded "${sub[@]}"; then
+			rk_fail "$tag: without member $miss: lost list, but the dirty degraded start was refused"
+			pc_detach_copies
+			return
+		fi
+		local out unr cnt
+		out=$(pc_verify "$4" "$tag" --allow-unreadable); i=$?
+		echo "$out"
+		unr=$(echo "$out" | sed -n 's/.* \([0-9]*\) sectors unreadable (allowed).*/\1/p')
+		unr=${unr:-0}
+		cnt=$(sed -n 's/^count //p' /sys/block/$MDNAME/md/rk_lost 2>/dev/null)
+		cnt=${cnt:-0}
+		if [ "$i" != 0 ]; then
+			rk_fail "$tag: without member $miss, lost list: WRONG data served"
+			pc_keep "$tag-lost"
+		elif [ "$unr" -gt $((cnt * 8)) ]; then
+			# every read error must be a listed block: more means
+			# blocks fail that the list does not account for
+			rk_fail "$tag: without member $miss, lost list: $unr unreadable sectors, but only $cnt block(s) listed"
+			pc_keep "$tag-lost"
+		else
+			rk_pass "$tag: without member $miss, lost list: oracle clean ($unr unreadable sectors, $cnt listed)"
+		fi
+		PC_LOSTN=$((PC_LOSTN + cnt))
+		# stash mode: the stripes it put right at this start
+		local sn
+		sn=$(sed -n 's/.* applied_new \([0-9]*\) applied_old \([0-9]*\).*/\1 \2/p' \
+			/sys/block/$MDNAME/md/rk_stash 2>/dev/null)
+		[ -n "$sn" ] && PC_STASHN=$((PC_STASHN + ${sn% *} + ${sn#* }))
+		# the member comes back with its data: what was listed is
+		# restored from it, and nothing may read as an error now
+		if [ "$cnt" -gt 0 ]; then
+			sudo "$MDADM" "$MD" --re-add "${devs[$miss]}" >/dev/null 2>&1
+			rk_wait_idle
+			if pc_verify "$4" "$tag" >/dev/null; then
+				rk_pass "$tag: member $miss re-added: $cnt block(s) restored, oracle clean with no read error"
+			else
+				rk_fail "$tag: member $miss re-added: the oracle still fails ($(sed -n 's/^count //p' /sys/block/$MDNAME/md/rk_lost 2>/dev/null) listed)"
+				pc_keep "$tag-restore"
+			fi
+			PC_RESTOREN=$((PC_RESTOREN + cnt))
+		fi
+		pc_detach_copies
+		return
+	fi
 	if ! pc_assemble_degraded "${sub[@]}"; then
 		PC_REFUSED=$((PC_REFUSED + 1))
 		rk_pass "$tag: without member $miss: md refused the dirty degraded start (safe)"
@@ -773,6 +826,8 @@ done
 pc_detach_all
 rk_dmesg_clean && rk_pass "no kernel WARN/BUG" || rk_fail "kernel WARN/BUG in dmesg"
 echo "  dirty degraded starts refused (safe): $PC_REFUSED, then forced: $PC_FORCED; write-hole losses without PPL (not counted): $PC_WRITEHOLE"
+[ "$PC_LOST" = 1 ] && echo "  lost list: blocks listed over all degraded starts: $PC_LOSTN, restored by a re-add: $PC_RESTOREN"
+[[ "${PC_CREATE_EXTRA:-}" == *--lost-list=stash* ]] && echo "  stash: stripes put right over all degraded starts: $PC_STASHN"
 [ "$PC_CSUM" = 1 ] && echo "  csum mismatches: all members $PC_CSUM_MM (failures), forced/degraded $PC_CSUM_MM_WH (reported only)"
 echo "  bad-block ranges: all members $PC_BB (failures), forced $PC_BB_WH (reported only)"
 if [ "$PC_CSUM_NEG" = 1 ]; then	# the control has to catch the CRCs it left stale

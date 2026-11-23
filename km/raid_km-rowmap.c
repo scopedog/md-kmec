@@ -16,6 +16,7 @@
 #include "raid_km-log.h"
 #include "raid_km_rowmap.h"
 #include "raid_km_snap.h"
+#include "raid_km_lost.h"
 
 /* testing only: let a write into a row that is not W choose
  * read-modify-write, to show the suites catch the parity it leaves */
@@ -336,9 +337,21 @@ void raidkm_rowmap_note_row_written(struct r5conf *conf, u64 row)
 		queue_delayed_work(system_wq, &rm->lazy, RK_RM_LAZY_DELAY);
 }
 
-sector_t raidkm_tail_start(struct r5conf *conf)
+/*
+ * The tail reserve after the data: the rkdcl chunk (declustered), then the
+ * lost list (RAIDKM_LAYOUT_LOST, fixed size), then what raidkm_tail_start()
+ * returns the start of -- the CRC region, the row map, the snapshot
+ * metadata.  mdadm's rk_tail_sectors() is the same walk.
+ */
+sector_t raidkm_lost_start(struct r5conf *conf)
 {
 	return conf->mddev->dev_sectors + (conf->dcl ? conf->chunk_sectors : 0);
+}
+
+sector_t raidkm_tail_start(struct r5conf *conf)
+{
+	return raidkm_lost_start(conf) +
+	       raidkm_lost_reserve_sectors(conf->mddev->new_layout);
 }
 
 /* rows [first_row, last_row) were discarded whole: content undefined */

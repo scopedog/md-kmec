@@ -115,7 +115,9 @@ create-time or sysfs switch; **scoped** ships with a documented boundary.
 
 | Feature | What it does | |
 |---|---|---|
-| Write-intent bitmap | Inherited from raid5.c, works unchanged on level 71: an unclean shutdown resyncs only the dirty bits, and `--re-add` does a bitmap-scoped recovery (measured 17 s vs 171 s full rebuild). A fresh-spare `--add` still does the full rebuild, correctly. The default consistency policy and the only one supported at every m and layout. It narrows the write hole to the resync of the dirty bits but does not close it: a crash followed by a lost member before that resync finishes can corrupt untouched blocks of the stripes that were being written. md refuses to start such a dirty degraded array unless forced. | available |
+| Write-intent bitmap | Inherited from raid5.c, works unchanged on level 71: an unclean shutdown resyncs only the dirty bits, and `--re-add` does a bitmap-scoped recovery (measured 17 s vs 171 s full rebuild). A fresh-spare `--add` still does the full rebuild, correctly. The default consistency policy and the only one supported at every m and layout. It narrows the write hole to the resync of the dirty bits but does not close it: a crash followed by a lost member before that resync finishes can corrupt untouched blocks of the stripes that were being written. md refuses to start such a dirty degraded array unless forced, or unless it has a lost list (next row). | available |
+| Lost list<br>`--lost-list` | Makes a dirty + degraded start safe instead of refused, and gives the blocks back when the missing member returns: while members are missing and the resync is not done, each row is checked against every surviving parity before its first use, and the 4 KiB blocks that cannot be rebuilt (half-written stripes) are recorded on the members and read as errors (`EIO`) until a write covers them. Nothing rebuilt from a half-written stripe is served. Needs fewer than m members missing (one parity left to check with). Create-time only; costs nothing on the write path; see [procedure 4](#4-failure--rebuild) and Limits. Power-cut harness 2026-11-19: 48 dirty degraded starts at 4+2, none refused, none served wrong data. | new |
+| Lost list stash mode<br>`--lost-list=stash` | The lost list plus a stash: a partial-stripe write first writes its new data and a version record (old/new xxh64 of each block it changes -- not a CRC: a filesystem block that ends in its own crc32c has the same crc32c in every version) to a ring on the members it touches, then the parity, then the data, so a dirty + degraded start puts its half-written stripes right instead of listing them -- no read errors for them, and no wait for the missing member. Full-stripe writes and reads cost nothing; a partial-stripe write pays one more ordered write round. Create-time only; see [procedure 4](#4-failure--rebuild) and Limits. Suite 2026-11-20 (8+2, one member missing, each of 10 in turn): 0 read errors where the lost list alone had 300, none wrong. With `--lost-list=stash-meta` only metadata writes are stashed, plus partial writes into rows that hold metadata (the metadata-row map), so metadata beside file data is covered too: the setting for host failover after a rack loss. | new |
 | md write journal<br>`--write-journal=<dev>` | Closes the write hole by logging each write to a separate (fast) device first. m=2 on a rotating or parity-last array only; refused at m>2 and on a declustered pool (see Limits). Write-through (the default) and write-back (`md/journal_mode`) both replay after a power cut with the data intact and mismatch_cnt 0 (`raidkm-test-journal.sh`: rotating in both modes, parity-last in write-through). | scoped |
 | PPL<br>`--consistency-policy=ppl` | **Refused on raidkm** (2026-11-16) at create and assemble. The m-parity extension failed power-cut testing (acknowledged writes lost with every member present), cost 43–72% of write throughput and excluded the bitmap. An array created with PPL by an earlier module comes back with `mdadm --assemble --update=no-ppl`. | refused |
 
@@ -434,6 +436,78 @@ the array is *still degraded* — a spare added to a 2-of-3-lost array rebuilds
 correctly. With a write-intent bitmap, `--re-add` of a briefly-absent member
 resyncs only the dirty regions; a fresh-spare `--add` correctly falls back to a
 full rebuild rather than wrongly scoping it.
+
+### A dirty array with a member missing (`--lost-list`)
+
+A host that crashes mid-write leaves the array dirty; if a member is also
+missing when it starts again (a rack or a fabric path gone with the host), md
+refuses the start, because a half-written stripe would rebuild the missing
+member's blocks wrong. An array created with `--lost-list` starts anyway when
+fewer than m members are missing:
+
+```sh
+mdadm --create /dev/md70 --level=raidkm --parity-count=2 --layout=rotating \
+      --raid-devices=10 --bitmap=internal --lost-list /dev/nvme{0..9}n1
+
+# after a crash, one member gone: no --force (--run as for any degraded start)
+mdadm --assemble --run /dev/md70 /dev/nvme{0..8}n1
+cat /sys/block/md70/md/rk_lost        # count, rows_verified, torn_blocks, eio_reads ...
+cat /sys/block/md70/md/rk_lost_list   # "member member-sector" per listed 4 KiB block
+```
+
+Each row past the resync point is checked against every surviving parity the
+first time anything touches it (a read, a write, a discard or the resync pass);
+the blocks that do not agree are written to the list on every member before the
+row is used. A read of a listed block fails with `EIO`; a write that covers the
+whole block takes it off the list. A two-parity array with two members missing
+is still refused: no parity is left to check with. Assembled `--readonly`, the
+array keeps what it finds in memory and writes it out before the first write.
+
+When the missing member comes back (`mdadm --re-add`, the same disk), its own
+copy of each listed block is the right data, unless a write touched the block
+meanwhile: raidkm rewrites that stripe's parity from it before recovery gets
+there, and the block reads again (`restored` in `md/rk_lost`). This holds only
+for a member that dropped out with the crash: one that had failed earlier is
+behind, and nothing is restored from it; nor from a new disk in its slot.
+
+With `--lost-list=stash` most of those blocks never get listed. Each
+partial-stripe write first puts its new data and a version record on the
+members it touches (a 32 MiB ring per member, after the list), then writes
+the parity, then the data. At the dirty start raidkm reads the rings, tells
+the version of every block of a half-written stripe by its hash, solves the
+stripe at the new version (or else the old one) and writes it back before the
+array is used. The row check then finds those stripes whole. What is left on
+the list are stripes the stash does not cover (full-stripe writes cut in
+flight) or cannot solve.
+
+```sh
+mdadm --create /dev/md70 --level=raidkm --parity-count=2 --layout=rotating \
+      --raid-devices=10 --bitmap=internal --lost-list=stash /dev/nvme{0..9}n1
+cat /sys/block/md70/md/rk_stash   # stripes stashed; at a start: found, applied_new/_old, unsolved
+```
+
+`--lost-list=stash-meta` stashes only the writes a filesystem marks as
+metadata (`REQ_META`: every jbd2 journal block, so ext4 journal replay
+at mount never meets a listed block), plus any write to a 4 KiB stripe that
+may still hold a live record. File data writes cost nothing; on NVMe under
+ext4, metadata-heavy work pays one ordered write round per journal write.
+This is the setting for arrays that must fail over to another host after a
+rack loss (see the rack-loss recommendation).
+
+stash-meta also keeps the **metadata-row map**: a persistent bit per row,
+set by the first `REQ_META` write into the row (the bit is on every member
+before that write goes in place), and a partial file-data write into a marked
+row goes through the stash too.  Without it, a torn file-data write could
+leave a directory, extent or inode-table block on the missing member
+unreadable.  Few rows hold metadata (0.07-0.45% of rows on ext4, fresh and
+aged), so it costs nothing measurable.  User space never sets `REQ_META`, so
+mark what mkfs wrote once, right after the format:
+
+```sh
+mkfs.ext4 /dev/md70
+tools/raidkm-stash-seed.sh /dev/md70      # superblocks, GDT, bitmaps, inode tables, journal, root, lost+found
+grep -o 'map [a-z]* rpb [0-9]* map_bits [0-9]*' /sys/block/md70/md/rk_stash
+```
 
 > **The exposure window is the thing to shorten.** A classic rebuild funnels
 > every reconstructed byte onto the one replacement disk, so rebuild time is
@@ -812,6 +886,10 @@ then available, which is the usual reason to convert.
 | `healed_blocks` | Read-only count of checksum-driven parity repairs | `0` |
 | `rk_dcl_populate` | Declustered: write a failed index to arm population; read for state | — |
 | `rk_dcl_auto` | Declustered: arm population automatically on member failure (not persisted) | `0` |
+| `rk_lost` | Lost list (`--lost-list`): read-only counters — `count`, `checking` (rows still to check), `rows_verified`, `torn_blocks`, `eio_reads`, `cleared`, `saves`, `save_errors`, `restored`, `restore_skipped`; then per member the recorded event count and `returning` while it restores | — |
+| `rk_lost_list` | Lost list: the listed blocks, `member member-sector` per line (a page's worth) | — |
+| `rk_stash` | Stash mode (`--lost-list=stash`): read-only — `pending` (recovery not run yet: read-only start), `next_rseq`, `floor_disk`, `stripes` (writes stashed), `forced` (full writes stashed because their row still had a live record), `ios`, `no_space_waits`, `flushes`; from the last start `found`, `applied_new`, `applied_old`, `unsolved`, `ignored`; stash-meta's metadata-row map: `map on\|off`, `rpb` (rows per bit), `map_bits`, `map_writes`, `map_stashed` (writes stashed only because their row is marked) | — |
+| `rk_stash_seed` | stash-meta: write `<start> <sectors>` lines (array sectors) to mark rows that hold metadata; `tools/raidkm-stash-seed.sh` writes what mkfs made | — |
 | `rk_dcl_reshape` | Declustered: reshape control/state | — |
 | `stripe_cache_active` | Read-only occupancy | — |
 
@@ -1127,6 +1205,8 @@ plan a maintenance window is cheaper than discovering them in it.
 | `--remove-parity` on declustered | Refused — classic layouts only. | refused |
 | PPL (`--consistency-policy=ppl`) | Refused on every raidkm array (2026-11-16): the m-parity PPL lost acknowledged writes in power-cut testing. Use the bitmap (or the write journal at m=2); `mdadm --assemble --update=no-ppl` recovers an array created with PPL earlier. | refused |
 | Lockless bitmap (llbitmap) | Refused (2026-11-19): raidkm starts only with the classic bitmap or none (`md/raid:mdX: raidkm supports only the classic bitmap or none, not the lockless bitmap (llbitmap)`, RUN_ARRAY `EINVAL`). llbitmap skips the resync of regions never written, and raidkm's row and declustered resync was not reviewed against it. Only Ubuntu 26.04 builds it (`md/bitmap_type`); RHEL 10.3 does not. Known gap: the check runs at array start, and on the Ubuntu 26.04 md core an array whose on-disk bitmap superblock is already llbitmap is switched to it after the start ("bitmap version mismatch"). Only a raidkm without this check could have written one. | refused |
+| Lost list (`--lost-list`) | At create only, metadata 1.1/1.2, members of one size (or give `--size`). Not with a declustered layout, snapshots, a write journal or PPL, and the array cannot be reshaped or resized: mdadm and the kernel refuse each. A returning member restores its listed blocks only after a bitmap re-add of the same disk that dropped out with the crash, and not on an array with `--checksum` (its parity CRCs would go stale): there they stay unreadable until rewritten. A read already in flight when a member fails on a dirty, not yet degraded array is retried through the stripe cache without the row check: the window md had before. While blocks are listed, full-row writes to their rows go through the stripe cache. | scoped |
+| Lost list stash mode (`--lost-list=stash`) | As the lost list, and not with `--checksum` (refused). Two members missing at m=2 is still refused: full-stripe writes carry no record, so a dirty start could not check them. A partial-stripe write pays one more ordered write round (stash, then parity with FUA, then data); members with a volatile write cache also take a flush before ring space is reused. Recovery runs at the start (read-only: before the first write) and reads every member's 32 MiB ring. At most 167 members (one record of a full-stripe write must fit a 4 KiB ring header). Write the option as `--lost-list=stash` / `=stash-meta`: with a space, mdadm reads `stash` as a device. One host per array, as for any md array. stash-meta's metadata-row map takes 8 MiB per member after the rings; its bits are never cleared (a stale bit costs speed only); a member added while the array runs gets the marked blocks queued at once; metadata written from user space (mkfs, tune2fs, e2fsck) is not marked unless seeded. Arrays made with stash-meta before the map (mdadm before 1ff8b423) must be re-created. | scoped |
 | md write journal (`--write-journal`) | m=2 on a rotating or parity-last array only. Refused at m>2: the journal knows two parity slots and logs the others as data at block 0, so a replay overwrote array block 0 with mismatch_cnt 0 (measured 2026-11-16, m=3). Refused on a declustered pool: the log carries no group and replays slots onto the wrong members. An array made with a journal by an earlier module no longer assembles with it: assemble without the journal device (it starts read-only), `echo resync > /sys/block/mdX/md/consistency_policy`, then `mdadm --readwrite` (checked by hand at m=3, 2026-11-16). | refused |
 | parity-last add-parity window | The brief stop+recreate is **not crash-safe**, and the array is not fully fault-tolerant until the follow-on resync completes. On non-identical disks the recreate must reuse the original `data_offset`. | window |
 | Stock mdadm | Rejects level 71, and `--examine` SIGABRTs on a raidkm member. Deploy the fork as `/usr/sbin/mdadm`. | hard |
@@ -1173,7 +1253,10 @@ NATIVE=1 tools/raidkm-test-row-csum.sh # checksum verified/published through the
 tools/raidkm-test-gtc-swap.sh          # group_thread_cnt / worker_thread_cnt under resync + I/O (a field-reported crash)
 tools/raidkm-test-nowait.sh            # io_uring 1 MiB reads vs 2 MiB / libaio (fio; no REQ_NOWAIT)
 tools/raidkm-test-csum-crashlag.sh     # --checksum crash images read back with no stale CRC
-tools/raidkm-test-powercut.sh          # power cut during writes, replayed from per-member write logs kept in completion order (dm-log-writes-ord)
+tools/raidkm-test-powercut.sh          # power cut during writes, replayed from per-member write logs kept in completion order (dm-log-writes-ord); PC_CREATE_EXTRA=--lost-list: dirty degraded starts must go and serve no wrong block
+tools/raidkm-test-lost.sh              # --lost-list: dirty degraded starts against the power-cut oracle, restart, overwrite, read-only, refusals
+tools/raidkm-test-stash.sh             # --lost-list=stash: every single member missing (0 wrong, fewer read errors than the same image without applying), all present, read-only, m=3, a crash while already degraded, the metadata-row map (seed, restart, union, ext4, a large map), refusals
+tools/raidkm-test-stash-fs.sh          # ext4 on =stash-meta and =stash, crash under a mixed file load, every member missing in turn: always mounts, e2fsck finds no wrong data
 tools/raidkm-test-csum-readonly.sh     # --checksum mismatch past the parity on a read-only array: EIO, no hang
 tools/raidkm-test-snap-convert.sh      # mdadm --grow --snapshots on an existing row-map array
 tools/raidkm-test-declustered-discard.sh # discards on declustered pools

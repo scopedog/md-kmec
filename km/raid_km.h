@@ -120,6 +120,9 @@ static inline bool is_raid6_math(int level)
 #define RAIDKM_LAYOUT_DCL	0x0400
 #define RAIDKM_LAYOUT_ROWMAP	0x0800
 #define RAIDKM_LAYOUT_SNAP	0x1000
+#define RAIDKM_LAYOUT_LOST	0x2000
+#define RAIDKM_LAYOUT_STASH	0x4000	/* lost list stash mode (needs LOST) */
+#define RAIDKM_LAYOUT_STASH_META 0x8000	/* the stash for metadata writes only */
 #define RAIDKM_LAYOUT_DCL_G(l)	(((l) >> 16) & 0xff)
 #define RAIDKM_LAYOUT_DCL_S(l)	(((l) >> 24) & 0x7f)
 /* bits [30:16] carry g and the spare-column count, valid ONLY with DCL set */
@@ -127,7 +130,8 @@ static inline bool is_raid6_math(int level)
 /* bits that carry meaning; anything else set is rejected at create time */
 #define RAIDKM_LAYOUT_KNOWN	(RAIDKM_LAYOUT_M_MASK | RAIDKM_LAYOUT_ROTATING | \
 				 RAIDKM_LAYOUT_CSUM | RAIDKM_LAYOUT_ROWMAP | \
-				 RAIDKM_LAYOUT_SNAP)
+				 RAIDKM_LAYOUT_SNAP | RAIDKM_LAYOUT_LOST | \
+				 RAIDKM_LAYOUT_STASH | RAIDKM_LAYOUT_STASH_META)
 
 static inline int raidkm_layout_m(int layout)
 {
@@ -423,6 +427,7 @@ struct stripe_head {
 	union {
 		struct r5l_io_unit	*log_io;
 		struct ppl_io_unit	*ppl_io;
+		struct rk_stash_sst	*stash_st;	/* stash mode (no log) */
 	};
 
 	struct list_head	log_list;
@@ -455,6 +460,7 @@ struct stripe_head {
 		sector_t	sector;			/* sector of this page */
 		unsigned long	flags;
 		u32		log_checksum;
+		u64		stash_old;	/* stash: xxh64 before the write */
 		unsigned short	write_hint;
 	} dev[]; /* allocated depending of RAID geometry ("disks" member) */
 };
@@ -551,6 +557,14 @@ enum r5dev_flags {
 				 * stripe + queues the verify workqueue; the worker
 				 * fetches the tag (may block), verifies, and clears
 				 * this / sets R5_ReadError on mismatch. */
+	R5_LostClear,		/* raidkm lost list: this write covers the
+				 * block whole (R5_OVERWRITE, which a SkipCopy
+				 * write clears); when it completes the block
+				 * leaves the list (handle_stripe_clean_event) */
+	R5_StashOld,		/* raidkm stash: dev->stash_old is the xxh64 of
+				 * the block before this write (RMW read it) */
+	R5_StashRec,		/* raidkm stash: in the stashed write's record,
+				 * its write not yet complete */
 };
 
 /*
@@ -627,6 +641,9 @@ enum {
 				 * resync/check (raidkm_row_sync_chunk), which
 				 * may rewrite the parity under the cache: reads
 				 * bounce too, whatever the checksum setting */
+	STRIPE_STASHING,	/* stash mode: its stash is being written */
+	STRIPE_STASHED,		/* stash mode: stash on disk, parity then data */
+	STRIPE_STASH_WAIT,	/* stash mode: waits for ring room */
 };
 
 #define STRIPE_EXPAND_SYNC_FLAGS \
@@ -1182,6 +1199,8 @@ struct r5conf {
 						 * failure (sysfs rk_dcl_auto,
 						 * default off, not persisted) */
 	struct raidkm_rowmap	*rowmap;	/* RAIDKM_LAYOUT_ROWMAP, else NULL */
+	struct raidkm_lost	*lost;		/* RAIDKM_LAYOUT_LOST, else NULL */
+	struct raidkm_stash	*stash;		/* RAIDKM_LAYOUT_STASH, else NULL */
 	struct raidkm_snap	*snap;		/* native snapshots (LAYOUT_SNAP) */
 	struct raidkm_csum_cache *csum;	/* demand-paged region-page cache;
 					 * non-NULL == native checksum on */

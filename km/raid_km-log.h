@@ -2,6 +2,8 @@
 #ifndef _RAID5_LOG_H
 #define _RAID5_LOG_H
 
+#include "raid_km_stash.h"
+
 int r5l_init_log(struct r5conf *conf, struct md_rdev *rdev);
 void r5l_exit_log(struct r5conf *conf);
 int r5l_write_stripe(struct r5l_log *log, struct stripe_head *head_sh);
@@ -70,6 +72,8 @@ static inline int log_stripe(struct stripe_head *sh, struct stripe_head_state *s
 		}
 	} else if (raid5_has_ppl(conf)) {
 		return ppl_write_stripe(conf, sh);
+	} else if (conf->stash) {
+		return raidkm_stash_write_stripe(conf, sh);
 	}
 
 	return -EAGAIN;
@@ -83,6 +87,8 @@ static inline void log_stripe_write_finished(struct stripe_head *sh)
 		r5l_stripe_write_finished(sh);
 	else if (raid5_has_ppl(conf))
 		ppl_stripe_write_finished(sh);
+	else if (conf->stash)
+		raidkm_stash_stripe_check_done(sh);
 }
 
 static inline void log_write_stripe_run(struct r5conf *conf)
@@ -91,6 +97,8 @@ static inline void log_write_stripe_run(struct r5conf *conf)
 		r5l_write_stripe_run(conf->log);
 	else if (raid5_has_ppl(conf))
 		ppl_write_stripe_run(conf);
+	else if (conf->stash)
+		raidkm_stash_run(conf);
 }
 
 static inline void log_flush_stripe_to_raid(struct r5conf *conf)
@@ -99,6 +107,8 @@ static inline void log_flush_stripe_to_raid(struct r5conf *conf)
 		r5l_flush_stripe_to_raid(conf->log);
 	else if (raid5_has_ppl(conf))
 		ppl_write_stripe_run(conf);
+	else if (conf->stash)
+		raidkm_stash_run(conf);
 }
 
 static inline int log_handle_flush_request(struct r5conf *conf, struct bio *bio)
@@ -119,6 +129,8 @@ static inline void log_quiesce(struct r5conf *conf, int quiesce)
 		r5l_quiesce(conf->log, quiesce);
 	else if (raid5_has_ppl(conf))
 		ppl_quiesce(conf, quiesce);
+	else if (conf->stash)
+		raidkm_stash_quiesce(conf, quiesce);
 }
 
 static inline void log_exit(struct r5conf *conf)

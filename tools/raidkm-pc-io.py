@@ -400,6 +400,11 @@ def cmd_verify(a):
                                   (b, b * SPB + i, r))
     finally:
         os.close(fd)
+    if nbad and a.allow_unreadable and set(bad) == {"unreadable"}:
+        print("verify ok: %d blocks, %d with a durable generation, "
+              "%d sectors unreadable (allowed)" %
+              (a.blocks, durable, bad["unreadable"]))
+        return 0
     if nbad:
         print("verify FAIL: %d bad sectors %s (%d blocks durable)" %
               (nbad, bad, durable))
@@ -649,6 +654,9 @@ def main():
     v.add_argument("--journal-bytes", type=int)
     v.add_argument("--dlog-bytes", type=int)
     v.add_argument("--show", type=int, default=20)
+    v.add_argument("--allow-unreadable", action="store_true",
+                   help="read errors are not a failure (a --lost-list array "
+                        "fails the reads it cannot rebuild); still counted")
     a = p.parse_args()
     if a.cmd == "replay":
         sys.exit(cmd_replay(a))
