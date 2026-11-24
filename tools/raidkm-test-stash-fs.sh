@@ -25,7 +25,7 @@ FS_DIR="${FS_DIR:-/dev/shm/raidkm-stash-fs}"
 FS_SZ="${FS_SZ:-192M}"
 FS_CUTS="${FS_CUTS:-5}"
 FS_CUT_S="${FS_CUT_S:-8}"
-MD=/dev/md/rksfs
+MD=/dev/md173  # numeric: /dev/md/<name> needs udev's naming rule
 MNT=/mnt/rksfs
 N=10
 # a read error explains a dirty e2fsck or an ext4 error; anything else is

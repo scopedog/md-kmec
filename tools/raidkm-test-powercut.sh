@@ -82,6 +82,15 @@
 #   PC_DIR           backing files                         (default /var/tmp/raidkm-pc)
 #   PC_KEEP=1        keep logs and copies of a failing cut in PC_DIR/fail-*
 #   PC_THREADS, PC_SYNC_EVERY  workload shape              (default 8, 16)
+#   PC_SIZES         weighted write sizes in 4 KiB blocks, each write aligned
+#                    to its size (raidkm-pc-io.py --sizes), e.g. an OST-like
+#                    load on a 1 MiB row: 256:80,16:10,1:10 (default: the
+#                    single-block/burst mix)
+#   PC_SIZES_UNALIGNED=1  PC_SIZES writes start at any block (an aged
+#                    filesystem's extents), not at a multiple of their size
+# Lost-list starts also sort the unreadable blocks by the issue log:
+# acked-idle (acknowledged, not being written at the cut), in-flight,
+# never-written; the totals are in the summary.
 #   PC_SNAP=1        native snapshots: the array is created with
 #                    --snapshots=PC_SNAP_PCT (default 50), and beside the
 #                    workload snapshots are created (and some destroyed) every
@@ -144,6 +153,10 @@ PC_SCENARIOS="${PC_SCENARIOS:-healthy rebuild}"
 PC_DIR="${PC_DIR:-/var/tmp/raidkm-pc}"
 PC_THREADS="${PC_THREADS:-8}"
 PC_SYNC_EVERY="${PC_SYNC_EVERY:-16}"
+PC_SIZES="${PC_SIZES:-}"
+PC_U_ACKED=0
+PC_U_FLIGHT=0
+PC_U_NEVER=0
 PC_M=$(rk_m_of "$PC_LAYOUT")
 PC_N=$((PC_K + PC_M))
 if [ -n "${PC_DCL:-}" ]; then	# PC_DCL="N G SC": declustered pool
@@ -256,9 +269,10 @@ if [ "$PC_CSUM_NEG" = 1 ]; then
 fi
 
 # A cut is "<journal bytes>:<snapshot log bytes>:<discard log bytes>".
-cut_j() { echo "${1%%:*}"; }
-cut_s() { local r="${1#*:}"; echo "${r%%:*}"; }
-cut_d() { echo "${1##*:}"; }
+cut_j() { echo "$1" | cut -d: -f1; }
+cut_s() { echo "$1" | cut -d: -f2; }
+cut_d() { echo "$1" | cut -d: -f3; }
+cut_i() { echo "$1" | cut -d: -f4; }
 
 # The kernel log is followed into a file for the whole run: a check that
 # fails reads by the thousand fills the ring buffer, and a marker that has
@@ -457,11 +471,12 @@ pc_create() {
 }
 
 # The cut: see the header.  Echoes the lengths of the journal, the snapshot
-# log and the discard log at the cut (cut_j, cut_s, cut_d).
+# log, the discard log and the issue log at the cut (cut_j, cut_s, cut_d,
+# cut_i).
 pc_cut() {	# pc_cut <name>
 	local d len
 	for d in "${LW_DEVS[@]}"; do sudo dmsetup suspend "$d" || return 1; done
-	len="$(stat -c %s "$PC_DIR/run/journal"):$(stat -c %s "$PC_DIR/run/snaps"):$(stat -c %s "$PC_DIR/run/dlog")"
+	len="$(stat -c %s "$PC_DIR/run/journal"):$(stat -c %s "$PC_DIR/run/snaps"):$(stat -c %s "$PC_DIR/run/dlog"):$(stat -c %s "$PC_DIR/run/ilog")"
 	for d in "${LW_DEVS[@]}"; do sudo dmsetup message "$d" 0 mark "$1" || return 1; done
 	for d in "${LW_DEVS[@]}"; do sudo dmsetup resume "$d" || return 1; done
 	# a log that stopped (log device full, an allocation failed) has a hole:
@@ -492,6 +507,7 @@ pc_verify() {	# pc_verify <cut> <label> [--allow-unreadable]
 	out=$(sudo python3 "$PCIO" verify --dev "$MD" --blocks "$PC_BLOCKS" ${3:-} \
 		--journal "$PC_DIR/run/journal" --journal-bytes "$(cut_j "$1")" \
 		--dlog "$PC_DIR/run/dlog" --dlog-bytes "$(cut_d "$1")" \
+		--ilog "$PC_DIR/run/ilog" --ilog-bytes "$(cut_i "$1")" \
 		--gens "$PC_DIR/run/gens" 2>&1); rc=$?
 	echo "$out" | sed 's/^/      /' | tail -8
 	return $rc
@@ -625,6 +641,12 @@ pc_check_cut() {	# pc_check_cut <tag> <mark> <mode> <cut> <seed>
 			rk_pass "$tag: without member $miss, lost list: oracle clean ($unr unreadable sectors, $cnt listed)"
 		fi
 		PC_LOSTN=$((PC_LOSTN + cnt))
+		local ua uf un
+		read -r ua uf un <<< "$(echo "$out" | sed -n 's/.*unreadable blocks: acked-idle \([0-9]*\) in-flight \([0-9]*\) never-written \([0-9]*\).*/\1 \2 \3/p')"
+		PC_U_ACKED=$((PC_U_ACKED + ${ua:-0}))
+		PC_U_FLIGHT=$((PC_U_FLIGHT + ${uf:-0}))
+		PC_U_NEVER=$((PC_U_NEVER + ${un:-0}))
+		rk_log "$tag: without member $miss: unreadable blocks acked-idle ${ua:-0} in-flight ${uf:-0} never-written ${un:-0}"
 		# stash mode: the stripes it put right at this start
 		local sn
 		sn=$(sed -n 's/.* applied_new \([0-9]*\) applied_old \([0-9]*\).*/\1 \2/p' \
@@ -689,8 +711,8 @@ pc_run() {	# pc_run <scenario> <iter>
 	PC_BLOCKS="${PC_BLOCKS_SET:-$(( $(sudo blockdev --getsize64 "$MD") / 4096 * 3 / 4 ))}"
 	[ "$PC_SNAP" = 1 ] && [ -z "$PC_BLOCKS_SET" ] &&
 		PC_BLOCKS=$(( $(sudo blockdev --getsize64 "$MD") / 4096 / 16 ))
-	sudo rm -f "$PC_DIR/run/journal" "$PC_DIR/run/gens" "$PC_DIR/run/snaps" "$PC_DIR/run/dlog"
-	sudo touch "$PC_DIR/run/journal" "$PC_DIR/run/snaps" "$PC_DIR/run/dlog"
+	sudo rm -f "$PC_DIR/run/journal" "$PC_DIR/run/gens" "$PC_DIR/run/snaps" "$PC_DIR/run/dlog" "$PC_DIR/run/ilog"
+	sudo touch "$PC_DIR/run/journal" "$PC_DIR/run/snaps" "$PC_DIR/run/dlog" "$PC_DIR/run/ilog"
 	local dopt=()
 	if [ "$PC_DISCARD" != 0 ]; then
 		dopt=(--discard "$PC_DISCARD" --discard-rows "$PC_DISCARD_ROWS"
@@ -717,6 +739,8 @@ pc_run() {	# pc_run <scenario> <iter>
 	sudo python3 "$PCIO" run --dev "$MD" --blocks "$PC_BLOCKS" \
 		--threads "$PC_THREADS" --sync-every "$PC_SYNC_EVERY" --seed "$seed" \
 		--journal "$PC_DIR/run/journal" --gens "$PC_DIR/run/gens" "${dopt[@]}" \
+		--ilog "$PC_DIR/run/ilog" ${PC_SIZES:+--sizes "$PC_SIZES"} \
+		$([ "${PC_SIZES_UNALIGNED:-0}" = 1 ] && echo --sizes-unaligned) \
 		> "$PC_DIR/run/workload.log" 2>&1 &
 	WL_PID=$!
 	if [ "$PC_SNAP" = 1 ]; then
@@ -827,6 +851,7 @@ pc_detach_all
 rk_dmesg_clean && rk_pass "no kernel WARN/BUG" || rk_fail "kernel WARN/BUG in dmesg"
 echo "  dirty degraded starts refused (safe): $PC_REFUSED, then forced: $PC_FORCED; write-hole losses without PPL (not counted): $PC_WRITEHOLE"
 [ "$PC_LOST" = 1 ] && echo "  lost list: blocks listed over all degraded starts: $PC_LOSTN, restored by a re-add: $PC_RESTOREN"
+[ "$PC_LOST" = 1 ] && echo "  unreadable blocks over all degraded starts: acked-idle $PC_U_ACKED, in-flight $PC_U_FLIGHT, never-written $PC_U_NEVER"
 [[ "${PC_CREATE_EXTRA:-}" == *--lost-list=stash* ]] && echo "  stash: stripes put right over all degraded starts: $PC_STASHN"
 [ "$PC_CSUM" = 1 ] && echo "  csum mismatches: all members $PC_CSUM_MM (failures), forced/degraded $PC_CSUM_MM_WH (reported only)"
 echo "  bad-block ranges: all members $PC_BB (failures), forced $PC_BB_WH (reported only)"

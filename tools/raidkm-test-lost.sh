@@ -31,6 +31,10 @@
 #   T12. a blank disk in its slot instead: nothing restored.
 #   T13. a member that failed before the crash, re-added: nothing restored
 #       from its stale copy, the oracle stays clean.
+#   T14. a survivor fails reads (dm error over 8 rows of it) during the
+#       row check of a read-only start: those rows cannot be checked
+#       (rows_unverifiable), their blocks are listed, 0 wrong blocks, and
+#       every read error is a listed block.
 # Needs ~3 GB in LT_DIR; loop files, not brd: the image is a file copy.
 set -u
 
@@ -44,7 +48,7 @@ LT_SEED="${LT_SEED:-$(date +%s)}"
 PCIO="$(dirname "${BASH_SOURCE[0]}")/raidkm-pc-io.py"
 LT_BLOCKS=0
 LT_JBYTES=0
-MD=/dev/md/rklost
+MD=/dev/md171  # numeric: /dev/md/<name> needs udev's naming rule
 MDNAME=
 NDEV=0
 
@@ -379,31 +383,73 @@ else
 fi
 lt_teardown
 
+# ---- T14: a survivor read error during the row check ---------------------------
+# Read-only: no resync pass checks rows before the error is in place.  A
+# member's column of rows 0-7 (chunk-sized each) returns EIO; in a row
+# where a missing column holds data, one missing plus one unreadable
+# leaves k columns, nothing to compare with: the row must be listed.
+lt_teardown
+sudo rm -rf "$LT_DIR/deg"
+sudo mkdir -p "$LT_DIR/deg"
+sudo cp --sparse=always "$LT_DIR"/img/m*.img "$LT_DIR/deg/"
+lt_attach "$LT_DIR/deg" 10
+t14s=$(lt_without $LT_MISS | head -1)
+if sudo "$MDADM" --assemble --run --readonly $MD $(lt_devs $(lt_without $LT_MISS)) \
+	>/dev/null 2>&1; then
+	lt_mdname
+	t14off=$(sudo "$MDADM" --examine /dev/mapper/rklost$t14s |
+		 awk '/Data Offset/ {print $4}')
+	t14len=$(( LT_CHUNK * 2 * 8 ))
+	read -r _ t14sz t14lin t14dev _ <<< "$(sudo dmsetup table rklost$t14s)"
+	{
+		echo "0 $t14off linear $t14dev 0"
+		echo "$t14off $t14len error"
+		echo "$((t14off + t14len)) $((t14sz - t14off - t14len)) linear $t14dev $((t14off + t14len))"
+	} | sudo dmsetup load rklost$t14s &&
+		sudo dmsetup suspend --noflush rklost$t14s &&
+		sudo dmsetup resume rklost$t14s
+	read -r eio first <<< "$(lt_eio)"
+	cnt=$(lt_count)
+	unv=$(sed -n 's/^rows_unverifiable //p' /sys/block/$MDNAME/md/rk_lost)
+	if ! v=$(lt_oracle --allow-unreadable); then
+		rk_fail "T14: survivor $t14s failing reads: oracle: $v"
+	elif [ "${unv:-0}" -lt 1 ]; then
+		rk_fail "T14: survivor $t14s failing reads, but rows_unverifiable ${unv:-?} (member $LT_MISS missing)"
+	elif [ "$eio" != "$cnt" ]; then
+		rk_fail "T14: $eio read errors but $cnt on the list"
+	else
+		rk_pass "T14: survivor $t14s failing reads in rows 0-7: $unv row piece(s) unverifiable, $cnt listed, read errors == list, 0 wrong ($v)"
+	fi
+else
+	rk_fail "T14: read-only dirty degraded start failed"
+fi
+lt_teardown
+
 # ---- T10: mdadm refuses what the kernel would --------------------------------
 sudo mkdir -p "$LT_DIR/small"
 for i in 0 1 2 3 4; do sudo truncate -s 32M "$LT_DIR/small/s$i.img"; done
 SM=()
 for i in 0 1 2 3 4; do SM+=("$(sudo losetup -f --show "$LT_DIR/small/s$i.img")"); done
-out=$(sudo "$MDADM" --create /dev/md/rklostx -e 1.0 --level=raidkm --parity-count=2 \
+out=$(sudo "$MDADM" --create /dev/md174 -e 1.0 --level=raidkm --parity-count=2 \
 	--raid-devices=4 --lost-list --run --force "${SM[@]:0:4}" 2>&1)
 echo "$out" | grep -q "needs metadata 1.1 or 1.2" &&
 	rk_pass "T10: --lost-list with metadata 1.0 refused" ||
 	rk_fail "T10: metadata 1.0 not refused: $(echo "$out" | tail -1)"
-out=$(sudo "$MDADM" --create /dev/md/rklostx --level=raidkm --parity-count=2 \
+out=$(sudo "$MDADM" --create /dev/md174 --level=raidkm --parity-count=2 \
 	--raid-devices=4 --lost-list --write-journal "${SM[4]}" --run --force \
 	"${SM[@]:0:4}" 2>&1)
 echo "$out" | grep -q "not supported with a write journal or PPL" &&
 	rk_pass "T10: --lost-list with a write journal refused" ||
 	rk_fail "T10: journal not refused: $(echo "$out" | tail -1)"
-if sudo "$MDADM" --create /dev/md/rklostx --level=raidkm --parity-count=2 \
+if sudo "$MDADM" --create /dev/md174 --level=raidkm --parity-count=2 \
 	--layout=parity-last --raid-devices=4 --lost-list --run --force \
 	"${SM[@]:0:4}" >/dev/null 2>&1; then
 	rk_wait_idle
-	out=$(sudo "$MDADM" --grow /dev/md/rklostx --add-parity "${SM[4]}" 2>&1)
+	out=$(sudo "$MDADM" --grow /dev/md174 --add-parity "${SM[4]}" 2>&1)
 	echo "$out" | grep -q "with a lost list is not supported" &&
 		rk_pass "T10: --add-parity on a lost-list array refused" ||
 		rk_fail "T10: --add-parity not refused: $(echo "$out" | tail -1)"
-	sudo "$MDADM" --stop /dev/md/rklostx >/dev/null 2>&1
+	sudo "$MDADM" --stop /dev/md174 >/dev/null 2>&1
 else
 	rk_fail "T10: could not create a 4-member lost-list array"
 fi

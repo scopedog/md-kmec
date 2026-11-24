@@ -34,6 +34,17 @@
 #
 # Writes mix single 4 KiB blocks at random with bursts of consecutive blocks
 # (up to --burst), so full rows and partial rows (read-modify-write) both occur.
+# --sizes N:W,... replaces that mix with weighted write sizes, each write
+# aligned to its size: 256:80,16:10,1:10 on a 1 MiB row is an OST-like load of
+# whole rows with some small writes.
+#
+# --ilog logs "block generation" for every write before it is submitted.  The
+# log's length at a cut lets verify sort the blocks a --lost-list array cannot
+# serve: acked-idle (the durable generation was the last one issued: an
+# acknowledged block nobody was writing), in-flight (a newer write had been
+# issued) and never-written.  Both bounds are conservative for acked-idle: a
+# write issued just after the cut, or a durable line not yet journaled, puts a
+# block in in-flight.
 #
 # Discards (--discard F: that fraction of the operations): BLKDISCARD of 1 to
 # --discard-rows whole rows (--discard-align blocks each) inside the thread's
@@ -183,7 +194,17 @@ def writer(a, st, tid, jfd, dfd):
                 with st.lock:
                     st.discards += 1
                 continue
-            if a.burst > 1 and rng.random() < 0.3:
+            if a.size_tab:
+                # --sizes: a weighted size, the write aligned to its size
+                n = rng.choices(a.size_n, weights=a.size_w)[0]
+                f0, f1 = -(-lo // n), hi // n
+                if a.sizes_unaligned and hi - lo >= n:
+                    b0 = rng.randrange(lo, hi - n + 1)
+                elif f1 <= f0:
+                    n, b0 = 1, rng.randrange(lo, hi)
+                else:
+                    b0 = rng.randrange(f0, f1) * n
+            elif a.burst > 1 and rng.random() < 0.3:
                 n = rng.randint(2, min(a.burst, hi - lo))
                 b0 = rng.randrange(lo, hi - n + 1)
             else:
@@ -193,6 +214,13 @@ def writer(a, st, tid, jfd, dfd):
                 st.issued[b0 + i] = g
                 make_block(b0 + i, g, buf, i * BLK)
                 pending[b0 + i] = g
+            if a.ilfd is not None:
+                # the issue log, written BEFORE the write is submitted: its
+                # length at a cut bounds what the cut can hold (verify
+                # --ilog tells an unreadable block that was idle at the cut
+                # from one a write was in flight to)
+                os.write(a.ilfd, "".join("%d %d\n" % (b0 + i, st.issued[b0 + i])
+                                         for i in range(n)).encode())
             try:
                 os.pwritev(fd, [memoryview(buf)[:n * BLK]], b0 * BLK)
             except OSError as e:
@@ -272,6 +300,9 @@ def cmd_run(a):
     dfd = None
     if a.dlog:
         dfd = os.open(a.dlog, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    a.ilfd = None
+    if a.ilog:
+        a.ilfd = os.open(a.ilog, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
     th = [threading.Thread(target=writer, args=(a, st, t, jfd, dfd), daemon=True)
           for t in range(a.threads)]
     th += [threading.Thread(target=reader, args=(a, st, t), daemon=True)
@@ -351,6 +382,18 @@ def cmd_verify(a):
                 b, g = map(int, line.split())
                 if b < a.blocks:
                     hi[b] = g
+    # --ilog: the last generation issued for each block before the cut
+    icut = None
+    if a.ilog:
+        icut = [0] * a.blocks
+        with open(a.ilog, "rb") as f:
+            data = f.read() if a.ilog_bytes is None else f.read(a.ilog_bytes)
+        data = data[:data.rfind(b"\n") + 1]
+        for line in data.splitlines():
+            b, g = map(int, line.split())
+            if b < a.blocks and g > icut[b]:
+                icut[b] = g
+    ucls = {"acked-idle": 0, "in-flight": 0, "never-written": 0}
     fd = open_dev(a.dev, False)
     size = os.lseek(fd, 0, os.SEEK_END)
     if size < a.blocks * BLK:	# a setup error, not data loss
@@ -383,6 +426,16 @@ def cmd_verify(a):
                               (b, b * SPB, b * SPB + SPB - 1, unreadable[j]))
                     nbad += SPB
                     bad["unreadable"] = bad.get("unreadable", 0) + SPB
+                    if icut is not None:
+                        # acked-idle: its last write was durable (fdatasync
+                        # returned) and no newer one was issued before the
+                        # cut -- acknowledged data nobody was writing
+                        if lo[b] == 0 and icut[b] == 0:
+                            ucls["never-written"] += 1
+                        elif icut[b] <= lo[b]:
+                            ucls["acked-idle"] += 1
+                        else:
+                            ucls["in-flight"] += 1
                     continue
                 h = None if hi is None else hi[b]
                 if lo[b] and buf[j * BLK:(j + 1) * BLK] == ZERO * SPB:
@@ -400,6 +453,9 @@ def cmd_verify(a):
                                   (b, b * SPB + i, r))
     finally:
         os.close(fd)
+    if icut is not None and bad.get("unreadable"):
+        print("unreadable blocks: acked-idle %d in-flight %d never-written %d" %
+              (ucls["acked-idle"], ucls["in-flight"], ucls["never-written"]))
     if nbad and a.allow_unreadable and set(bad) == {"unreadable"}:
         print("verify ok: %d blocks, %d with a durable generation, "
               "%d sectors unreadable (allowed)" %
@@ -651,6 +707,17 @@ def main():
                    help="a row in 4 KiB blocks: discards are whole rows")
     r.add_argument("--discard-rows", type=int, default=4,
                    help="at most this many rows per discard")
+    r.add_argument("--sizes", default="", metavar="N:W[,N:W...]",
+                   help="write sizes in 4 KiB blocks with weights, each write "
+                        "aligned to its size (e.g. 256:80,16:10,1:10); "
+                        "replaces the single-block/burst mix")
+    r.add_argument("--sizes-unaligned", action="store_true",
+                   help="--sizes writes start at any block, not a multiple "
+                        "of their size (an aged filesystem's extents)")
+    for q in (r, v):
+        q.add_argument("--ilog", help="issue log: block gen per write, "
+                                      "logged before it is submitted")
+    v.add_argument("--ilog-bytes", type=int)
     v.add_argument("--journal-bytes", type=int)
     v.add_argument("--dlog-bytes", type=int)
     v.add_argument("--show", type=int, default=20)
@@ -665,6 +732,19 @@ def main():
     if a.cmd == "order":
         sys.exit(cmd_order(a))
     if a.cmd == "run":
+        a.size_tab = []
+        try:
+            for item in filter(None, a.sizes.split(",")):
+                n, w = item.split(":")
+                a.size_tab.append((int(n), float(w)))
+        except ValueError:
+            p.error("--sizes is N:W[,N:W...]")
+        if any(n < 1 or w < 0 for n, w in a.size_tab):
+            p.error("--sizes: N >= 1, W >= 0")
+        a.size_n = [n for n, _ in a.size_tab]
+        a.size_w = [w for _, w in a.size_tab]
+        if a.size_tab:
+            a.burst = max(a.burst, max(a.size_n))
         if a.threads < 1 or a.blocks < a.threads * max(a.burst, 1):
             p.error("--blocks must be >= threads * burst")
         if a.discard and a.discard_align < 1:
