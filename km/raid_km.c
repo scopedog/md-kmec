@@ -220,6 +220,11 @@ module_param(default_bio_sort, int, 0644);
 MODULE_PARM_DESC(default_bio_sort,
 		 "Collect member bios and submit them in stripe-sector order (sysfs rk_bio_sort) for new arrays: -1 = auto (writes only, on rotational members, as upstream), 0 = off, 1 = writes, 2 = resync/recovery stripes only (reads and writes).");
 
+static int default_batch_flush = -1;
+module_param(default_batch_flush, int, 0644);
+MODULE_PARM_DESC(default_batch_flush,
+		 "Send each stripe batch's member bios as soon as the md worker has handled the batch (sysfs rk_batch_flush) for new arrays: -1 = auto (on when every member is non-rotational), 0 = off, 1 = on.");
+
 static bool default_batch_mparity = true;
 module_param(default_batch_mparity, bool, 0644);
 MODULE_PARM_DESC(default_batch_mparity,
@@ -22208,7 +22213,7 @@ static int handle_active_stripes(struct r5conf *conf, int group,
 {
 	struct stripe_head *batch[MAX_STRIPE_BATCH], *sh;
 	int i, batch_size = 0, hash;
-	bool release_inactive = false;
+	bool release_inactive = false, flush;
 
 	while (batch_size < MAX_STRIPE_BATCH &&
 			(sh = __get_priority_stripe(conf, group)) != NULL)
@@ -22237,9 +22242,40 @@ static int handle_active_stripes(struct r5conf *conf, int group,
 		return 0;
 	}
 
+	/* (sampled before handle_stripe: a finished sync clears the bit) */
+	flush = READ_ONCE(conf->batch_flush) && current->plug;
+	for (i = 0; i < batch_size && flush; i++)
+		if (test_bit(STRIPE_SYNCING, &batch[i]->state) ||
+		    test_bit(STRIPE_SYNC_REQUESTED, &batch[i]->state) ||
+		    test_bit(STRIPE_EXPANDING, &batch[i]->state) ||
+		    test_bit(STRIPE_EXPAND_SOURCE, &batch[i]->state))
+			flush = false;
 	for (i = 0; i < batch_size; i++)
 		handle_stripe(batch[i]);
 	log_write_stripe_run(conf);
+	/*
+	 * rk_batch_flush: the worker's plug holds every member bio it has
+	 * built until the plug ends -- after the worker's last batch, often
+	 * many batches later.  Send this batch's now.  The block layer still
+	 * merges within the batch; on rotational members, where the longer
+	 * plug merges more, the default leaves it off.  Not for a batch with
+	 * resync/recovery or reshape stripes: that stream is sequential, nobody waits on
+	 * a single stripe of it, and its member requests grow by merging
+	 * across batches (below a large-IU SSD's unit, a rebuild costs whole
+	 * unit rewrites).  Bios that rk_bio_sort defers are not in the plug
+	 * yet: they go when the worker finishes (flush_deferred_bios), as
+	 * without this.
+	 * __blk_flush_plug is not exported: end the plug and start it again.
+	 * The callers (raid5d, raid5_do_work) run this under their own stack
+	 * plug and nothing outside them does, so current->plug is theirs;
+	 * flushed, it is empty, and starting it again is a fresh plug.
+	 */
+	if (flush) {
+		struct blk_plug *plug = current->plug;
+
+		blk_finish_plug(plug);
+		blk_start_plug(plug);
+	}
 
 	cond_resched();
 
@@ -24620,6 +24656,48 @@ static struct md_sysfs_entry
 raidkm_bio_sort_entry = __ATTR(rk_bio_sort, S_IRUGO | S_IWUSR,
 			       raidkm_bio_sort_show, raidkm_bio_sort_store);
 
+static ssize_t
+raidkm_batch_flush_show(struct mddev *mddev, char *page)
+{
+	struct r5conf *conf;
+	int ret = 0;
+
+	spin_lock(&mddev->lock);
+	conf = mddev->private;
+	if (conf)
+		ret = sprintf(page, "%d\n", READ_ONCE(conf->batch_flush));
+	spin_unlock(&mddev->lock);
+	return ret;
+}
+
+static ssize_t
+raidkm_batch_flush_store(struct mddev *mddev, const char *page, size_t len)
+{
+	struct r5conf *conf;
+	bool v;
+	int err;
+
+	if (kstrtobool(page, &v))
+		return -EINVAL;
+	err = mddev_lock(mddev);
+	if (err)
+		return err;
+	conf = mddev->private;
+	if (!conf)
+		err = -ENODEV;
+	else
+		/* only when bios are sent changes: any value is safe at
+		 * any time */
+		WRITE_ONCE(conf->batch_flush, v);
+	mddev_unlock(mddev);
+	return err ?: len;
+}
+
+static struct md_sysfs_entry
+raidkm_batch_flush_entry = __ATTR(rk_batch_flush, S_IRUGO | S_IWUSR,
+				  raidkm_batch_flush_show,
+				  raidkm_batch_flush_store);
+
 static struct attribute *raid5_attrs[] =  {
 	&raid5_stripecache_size.attr,
 	&raid5_stripecache_active.attr,
@@ -24647,6 +24725,7 @@ static struct attribute *raid5_attrs[] =  {
 	&raidkm_batch_mparity_entry.attr,
 	&raidkm_row_stats_entry.attr,
 	&raidkm_bio_sort_entry.attr,
+	&raidkm_batch_flush_entry.attr,
 	&raidkm_dcl_populate.attr,
 	&raidkm_dcl_auto.attr,
 	&raidkm_dcl_reshape.attr,
@@ -25235,6 +25314,23 @@ static struct r5conf *setup_conf(struct mddev *mddev)
 	if (default_bio_sort >= 0)
 		conf->batch_bio_dispatch = min(default_bio_sort,
 					       RK_BIO_SORT_SYNC);
+	/* rk_batch_flush: on flash; a longer plug merges more on disks.
+	 * Chosen when the array starts, from its active members (a spare,
+	 * a failed member or the journal does not count); a member added
+	 * later does not change it -- set rk_batch_flush by hand then */
+	conf->batch_flush = true;
+	rdev_for_each(rdev, mddev) {
+		if (test_bit(Journal, &rdev->flags) ||
+		    test_bit(Faulty, &rdev->flags) || rdev->raid_disk < 0 ||
+		    !rdev->bdev)
+			continue;
+		if (!bdev_nonrot(rdev->bdev)) {
+			conf->batch_flush = false;
+			break;
+		}
+	}
+	if (default_batch_flush >= 0)
+		conf->batch_flush = default_batch_flush > 0;
 
 	conf->bypass_threshold = BYPASS_THRESHOLD;
 	raidkm_recovery_disabled_init(conf, mddev);

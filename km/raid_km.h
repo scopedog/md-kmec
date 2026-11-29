@@ -1250,6 +1250,9 @@ struct r5conf {
 	/* rk_bio_sort: RK_BIO_SORT_{OFF,WRITES,SYNC} — how member bios are
 	 * submitted.  Named batch_bio_dispatch upstream, where it is a bool. */
 	int			batch_bio_dispatch;
+	/* rk_batch_flush: the md worker sends a batch's member bios once
+	 * the batch is handled, not when its plug ends */
+	bool			batch_flush;
 	struct r5pending_data	*pending_data;
 	struct list_head	free_list;
 	struct list_head	pending_list;

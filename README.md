@@ -100,7 +100,7 @@ These are load-bearing for the design and not up for negotiation:
 | m=2 array activates natively at level 71, no shim | ✅ done (2026-05-23) |
 | Basic I/O works (writes + reads) | ✅ done (2026-05-23) — 1.9 GB/s write, 7.9 GB/s read on brd |
 | Resync / scrub path works | ✅ done (2026-05-23) — completes cleanly in ~2.4 s for 2 GiB |
-| Standard benchmark passes vs stock raid6 | ✅ done — **re-measured 2026-11-13 on the current release against tuned stock, both layouts** (see *Benchmark — raidkm vs stock raid6*): the better layout is ≥ 1.00× tuned stock on every item, rebuild under a foreground read included (declustered 1.03× its rebuild rate at 2.20× its foreground read); degraded random read 1.44× (rotating) / 1.64× (declustered); idle rebuild 1.04× / 1.65×. |
+| Standard benchmark passes vs stock raid6 | ✅ done — **re-measured 2026-11-28 on the current release against tuned stock, both layouts** (see *Benchmark — raidkm vs stock raid6*): the better layout is ≥ 1.00× tuned stock on every item, rebuild under a foreground read included (declustered 1.37× its rebuild rate at 1.68× its foreground read); random 4K write 1.18× (rotating) / 1.26× (declustered); degraded random read 1.55× / 1.72×; idle rebuild 1.04× / 1.89×. |
 | Reliability soak: long fio randwrite+verify, disk-fail mid-I/O, scrub/repair | ✅ done (2026-05-25) — ~230 GiB crc32c-verified across healthy/2-fail/3-fail; a member failed mid-fio survives with correct data; scrub mismatch_cnt=0; surfaced + fixed an nsrc<k WARN on mid-I/O failure |
 | Reliability: hot-replace / rebuild onto a spare | ✅ done (2026-05-25) — fail a member, `mdadm --add` a spare, recovery reconstructs (data via decode, parity via re-encode) and writes the rebuilt member; validated for data-disk, parity-disk, and rebuild-while-still-degraded — spare holds correct bytes, scrub mismatch_cnt=0 |
 | Write-intent bitmap (unclean-shutdown resync only the dirty bits) | ✅ done (2026-05-25) — internal bitmap created/assembled on level 71; writes set dirty bits and `endwrite` clears them after settle; a write-while-degraded marks only the affected region dirty (3/128 chunks for an 8M write); `--re-add` does a bitmap-scoped recovery (17s vs 171s full rebuild, throttled) with correct data; a fresh-spare `--add` still does a full rebuild (not wrongly scoped). Inherited from raid5.c — no kernel changes needed |
@@ -122,9 +122,9 @@ These are load-bearing for the design and not up for negotiation:
 | **Device-mapper: drive raidkm via the kernel `dm-raid` target** (`dmsetup`) | ✅ done (2026-06-05) — level 71 is reachable through the in-tree `dm-raid` target with **no new dm target** (`dmsetup create … raid raidkm <chunk> parity_count <m> …`); m + rotating ride in the dm table, a `FEATURE_FLAG_RAIDKM` superblock bit keeps stock dm-raid from touching a raidkm SB. Phase 1 (create + I/O + degraded + scrub + reassembly) and Phase 2 (rebuild via reload + `rebuild <idx>`) validated 21/21 base + 51/51 GFNI, m=2..6. Reshape via dm is **gated off** (a hand-driven dmsetup grow corrupts — needs LVM's data-offset positioning). The `dm-raid.c` changes live in the [mdraid](https://github.com/scopedog/mdraid) fork. See `notes/dm-raid-design.md` |
 | **LVM-managed raidkm** (`lvcreate --type raidkm`) | ✅ done (2026-06-05) — the lvm2 raidkm fork provisions level-71 LVs via two segtypes `raidkm` (rotating) / `raidkm_n` (parity-last) carrying `parity_count` (m). Validated base + GFNI, m=2/3/4: create/activate/I/O/reassembly/degraded; `lvconvert --repair` (raidkm-aware leg replacement + rebuild); and **dmeventd** monitoring + auto-repair (level-agnostic plugin, no code change). Reshape via dm/LVM is out of scope (the data-offset out-of-place reshape doesn't fit raidkm — mdadm-only); the kernel reshape gate stays on. See `notes/dm-raid-design.md` |
 | **Checksum-driven self-healing** — reconstruct silently-corrupt blocks from parity, up to m per stripe | ✅ done (2026-07-02) — driven by a per-block integrity signal (md-kmec's own **native checksums**, next row, or a stacked `dm-integrity`; T10-PI passthrough next), md-kmec turns an integrity-flagged read error into an m-erasure **reconstruction**: the corrupt block is rebuilt from parity and rewritten, on both the read path and the m-way scrub, with mixed data+parity corruption healed in a **single repair pass** (durable `R5_IntegrityHeal` marker). A read-only `healed_blocks` sysfs counter reports repairs. **Validated to m=8** — heals 8 simultaneous silent corruptions in one stripe (data-only, parity-only, and mixed 4+4), deterministically, beyond RAID-Z3's 3. The integrity layer supplies the *detection*; md-kmec supplies the *reconstruction*. See `tools/raidkm-test-selfheal.sh` (runs on native checksums with `NATIVE=1`, or on `dm-integrity`) |
-| **Native per-block checksums** — built-in per-4K CRC-32C integrity, no stacking required | ✅ done (2026-07-14) — `mdadm --create … --checksum=crc32c` (bare `--checksum` also works; `--integrity=crc32c` is a retained alias) gives every 4 KiB block a CRC-32C that raidkm computes, stores, and verifies itself. CRCs persist in a **reserved region** at each member's tail (~0.1% of capacity, carved at create; SB layout bit `0x200`) in self-checking pages (per-page CRC + generation trailer, so a rotted region page is detected and dropped, never trusted), served through a bounded **demand-paged cache**, auto-sized at array start to cover every member's whole CRC region (~1 page per 4 MiB of member capacity; clamped to ~1.6% of RAM with a logged hint when a huge array is clamped below full coverage — undersizing costs region-page faults, never correctness; override via `raidkm_csum_cache_pages`). Reads verify **inline in the bio completion** (lock-free expected-CRC lookup + `crc32c`, the dm-integrity inline-mode shape) including a **verified chunk-aligned read bypass**; stores land at write issue; a fast-path mismatch is never trusted — it is **rechecked** through the stripe cache before feeding the self-heal above. Measured against the same layout without checksums (2026-11-13): **at most 5% of throughput and of the rebuild rate**, and with them on the declustered layout still clears tuned stock on every item (see *Benchmark — native checksums*). Crash semantics: CRCs are recomputed over the resync window after an unclean shutdown (same class as dm-integrity bitmap; journal's crash-atomic tags are the stronger guarantee, paid for in write cost). Concurrency-hardened by a three-lens adversarial review (verify-fence ordering, workqueue isolation, rdev pinning). **Composes with declustered parity** (2026-07-18): the CRC region stacks after the rkdcl block in the member tail, CRCs are keyed by the **physical pool disk** (so a spare-redirected read still verifies against the disk it hit), and the copy-from-spare rebalance migrates each block's CRC with the bytes — gate `tools/raidkm-test-declustered-csum.sh`. Design + benchmark: `notes/native-checksum-read-redesign-2026-07-14.md`; gates: `tools/raidkm-test-csum-thrash.sh` (cache-eviction round-trip) and the self-heal suite in `NATIVE=1` mode. **Real-NVMe re-gate (2026-07-15)** on 4K-logical local SSD under KASAN + lockdep: functional 12/12, csum-thrash, self-heal 60/60, randrw churn 0 WARNs, 0 splats — the re-gate found and fixed a `skip_copy`×checksum read/write invariant `WARN_ON` (`need_this_block` now defers a read overlapping a draining `skip_copy` write) |
+| **Native per-block checksums** — built-in per-4K CRC-32C integrity, no stacking required | ✅ done (2026-07-14) — `mdadm --create … --checksum=crc32c` (bare `--checksum` also works; `--integrity=crc32c` is a retained alias) gives every 4 KiB block a CRC-32C that raidkm computes, stores, and verifies itself. CRCs persist in a **reserved region** at each member's tail (~0.1% of capacity, carved at create; SB layout bit `0x200`) in self-checking pages (per-page CRC + generation trailer, so a rotted region page is detected and dropped, never trusted), served through a bounded **demand-paged cache**, auto-sized at array start to cover every member's whole CRC region (~1 page per 4 MiB of member capacity; clamped to ~1.6% of RAM with a logged hint when a huge array is clamped below full coverage — undersizing costs region-page faults, never correctness; override via `raidkm_csum_cache_pages`). Reads verify **inline in the bio completion** (lock-free expected-CRC lookup + `crc32c`, the dm-integrity inline-mode shape) including a **verified chunk-aligned read bypass**; stores land at write issue; a fast-path mismatch is never trusted — it is **rechecked** through the stripe cache before feeding the self-heal above. Measured against the same layout without checksums (2026-11-28): **at most 2% of throughput and of the idle rebuild rate**, and with them on both layouts still beat tuned stock on every item but the rotating rebuild under a read (see *Benchmark — native checksums*). Crash semantics: CRCs are recomputed over the resync window after an unclean shutdown (same class as dm-integrity bitmap; journal's crash-atomic tags are the stronger guarantee, paid for in write cost). Concurrency-hardened by a three-lens adversarial review (verify-fence ordering, workqueue isolation, rdev pinning). **Composes with declustered parity** (2026-07-18): the CRC region stacks after the rkdcl block in the member tail, CRCs are keyed by the **physical pool disk** (so a spare-redirected read still verifies against the disk it hit), and the copy-from-spare rebalance migrates each block's CRC with the bytes — gate `tools/raidkm-test-declustered-csum.sh`. Design + benchmark: `notes/native-checksum-read-redesign-2026-07-14.md`; gates: `tools/raidkm-test-csum-thrash.sh` (cache-eviction round-trip) and the self-heal suite in `NATIVE=1` mode. **Real-NVMe re-gate (2026-07-15)** on 4K-logical local SSD under KASAN + lockdep: functional 12/12, csum-thrash, self-heal 60/60, randrw churn 0 WARNs, 0 splats — the re-gate found and fixed a `skip_copy`×checksum read/write invariant `WARN_ON` (`need_this_block` now defers a read overlapping a draining `skip_copy` write) |
 | `mdadm --grow --raid-devices=<N-1>` to REMOVE a data disk (shrink-data, online, m fixed) | ✅ done (2026-07-30) — the inverse of `--add-data`, via the same journaled per-band COW engine walked **backwards** (the narrower geometry packs data deeper per disk, so the walk starts at the end; every home write lands strictly below the still-live old rows — no backup file, no `data_offset` shift). One disk per invocation (v1). **Array-size-first**: shrink the filesystem, clamp with `--grow --array-size=<kb>` (mdadm computes and prints the exact value on refusal), then `--grow --raid-devices=<N-1>`; the freed member becomes a spare (remove + `--zero-superblock` before reuse). Crash-safe: a mid-shrink stop/power-loss recovers by plain `--assemble` (the journal resumes the descending walk). Native-checksum arrays included (band verify-src + CRC re-key). Both layouts, m=2/3 validated: data byte-exact, scrub clean, decode oracle at m, concurrent fio randwrite+verify across the moving frontier, crash/resume ×2. The declustered analogue — pool shrink by one group (`--grow --raid-devices=<N-g>`) and spare-count increase — shipped 2026-07-31 via the same backward engine (gates: `tools/raidkm-test-declustered-shrink*.sh`). Gates: `tools/raidkm-test-shrink{,-crash}.sh` |
-| **Declustered parity — wide-pool layout with distributed spare** (`--layout=declustered`) | ✅ done (2026-07-16) — narrow *k+m* groups scattered over an N-disk pool by a seeded, rotation-expanded balanced permutation (clean-room, dRAID-*lineage* combinatorics — Holland & Gibson design theory, **no OpenZFS/CDDL code**), with **distributed spare** columns instead of a dedicated hot spare. Capacity balance is **exact by construction** and the rebuild read/write load is rotation-symmetric, so a failed disk's reconstruction spreads across every survivor. **Rebuild: 1.65× tuned stock's idle rebuild rate on a 12-disk pool, and 1.03× its rate under a foreground read while serving 2.2× the read (2026-11-13)** — the distributed spare removes the single-writer bottleneck, and the per-disk rebuild write spreads ~N-fold. Geometry via `--group-width=g [--spare-columns=s] [--dcl-nbase=n] [--dcl-seed=x]`; the permutation seed + geometry live in a per-member on-disk **rkdcl** metadata block (4 KiB tail reserve, crc + generation), the kernel regenerates the identical permutation from the seed. Constraint C1 `(N−s) mod g == 0` (mdadm validates + suggests a legal `s`). Declustering is *m-agnostic* — validated m=2..5 on real NVMe (incl. the single-group-row `ngroups=1` edge). **Native per-block checksums compose** (see the next row), and **online pool expansion** (`mdadm --grow --raid-devices=N'`) widens the pool via a journaled crash-recoverable COW reshape (m=2/3 validated: data intact, scrub clean, degraded-read EC-correct, crash/power-loss/torn-write recovered); the per-group geometry reshapes (`--add-parity` / `--add-data` / `--spare-columns=s'`) run **online** too, serving the un-migrated region with old-geometry stripes (native-checksum arrays included); **capacity-shrinking reshapes** — pool shrink by one group (`--grow --raid-devices=<N-g>`) and spare-count increase — run online via the same engine walked **backwards**, gated array-size-first; v1 still excludes a file-backed bitmap (refused, not run wrong). See *Declustered parity* below |
+| **Declustered parity — wide-pool layout with distributed spare** (`--layout=declustered`) | ✅ done (2026-07-16) — narrow *k+m* groups scattered over an N-disk pool by a seeded, rotation-expanded balanced permutation (clean-room, dRAID-*lineage* combinatorics — Holland & Gibson design theory, **no OpenZFS/CDDL code**), with **distributed spare** columns instead of a dedicated hot spare. Capacity balance is **exact by construction** and the rebuild read/write load is rotation-symmetric, so a failed disk's reconstruction spreads across every survivor. **Rebuild: 1.89× tuned stock's idle rebuild rate on a 12-disk pool, and 1.37× its rate under a foreground read while serving 1.7× the read (2026-11-28)** — the distributed spare removes the single-writer bottleneck, and the per-disk rebuild write spreads ~N-fold. Geometry via `--group-width=g [--spare-columns=s] [--dcl-nbase=n] [--dcl-seed=x]`; the permutation seed + geometry live in a per-member on-disk **rkdcl** metadata block (4 KiB tail reserve, crc + generation), the kernel regenerates the identical permutation from the seed. Constraint C1 `(N−s) mod g == 0` (mdadm validates + suggests a legal `s`). Declustering is *m-agnostic* — validated m=2..5 on real NVMe (incl. the single-group-row `ngroups=1` edge). **Native per-block checksums compose** (see the next row), and **online pool expansion** (`mdadm --grow --raid-devices=N'`) widens the pool via a journaled crash-recoverable COW reshape (m=2/3 validated: data intact, scrub clean, degraded-read EC-correct, crash/power-loss/torn-write recovered); the per-group geometry reshapes (`--add-parity` / `--add-data` / `--spare-columns=s'`) run **online** too, serving the un-migrated region with old-geometry stripes (native-checksum arrays included); **capacity-shrinking reshapes** — pool shrink by one group (`--grow --raid-devices=<N-g>`) and spare-count increase — run online via the same engine walked **backwards**, gated array-size-first; v1 still excludes a file-backed bitmap (refused, not run wrong). See *Declustered parity* below |
 | **Declustered population + rebalance — rebuild into / migrate out of the distributed spare** | ✅ done (2026-07-17) — when a member fails, **population** reconstructs its content into the distributed spare columns as a raidkm-owned sync action (`echo <idx> > /sys/block/mdN/md/rk_dcl_populate`, or automatic with `rk_dcl_auto=1`), advancing a crash-safe journaled prefix mark (rkdcl v2, FUA+PREFLUSH every 16 MiB). **Sequential multi-assignment** (up to `s` failed disks, one populating at a time) uses **chained redirects** — a spare column can rotate onto another failed disk, so the slot→disk map resolves through the active assignments; the on-disk journal is **adaptive v2/v3** (a published v2 module fails *closed* rather than silently dropping an assignment). Adding a replacement **rebalances** by **copy-from-spare** (16-worker parallel copy straight from the already-populated spare — no GF decode, array never degraded during it; per-band quiesce + offset-split, strict-journaled per band) instead of a decode rebuild, falling back to the validated decode leg on any persistent copy fault. With **native checksums** enabled the copy **migrates** each block's CRC from the spare disk's key to the replacement's alongside the bytes, so integrity is preserved end-to-end (a torn/rotted copy is caught on first read and healed by decode). Power-loss crash matrices (dm-flakey) green for population, second-population, and mid-copy resume. Hardened by **two adversarial multi-agent reviews** (16 findings fixed: journal quorum, arm-publication barriers, auto-arm rescan, a copy-abort progress-contract data-loss bug, wedge-to-decode fallbacks). Validated under KASAN + on stock-RHEL real NVMe. See *Declustered parity* below |
 | **Row state map** — rebuild, resync and check skip the rows that hold no data (`mdadm --create … --row-map`) | ✅ done (2026-10-31) — 2 bits per row (unwritten / needs sync / written) in a sealed reserve at every member's tail, written to every member and to a replacement before its rebuild; a new array needs **no initial resync**; a partial write into an unwritten row is written by a forced reconstruct-write, the rest of the row synced by the next resync or repair; a whole-row discard returns a row to unwritten.  A damaged map page loads as "needs sync" (never skipped).  Gate `tools/raidkm-test-rowmap.sh` (33 checks, with negative controls).  Declustered pools included (2026-11-02), native checksums too (2026-11-03).  Not with PPL/journal, reshape or metadata 1.0 (refused).  See *Row state map and native snapshots* below |
 | **Native read-only snapshots** (`mdadm --create … --snapshots=<reserve %>`, `mdadm --snapshot`) | ✅ done (2026-11-01) — copy-on-write per row inside the array: no thin pool, no second metadata device.  Up to 64 snapshots in a linear chain, each a read-only block device `/dev/mdXs<id>`; a create freezes a mounted filesystem for its point in time.  **Crash safe**: every change goes to a journal on every member before the write that needed a copy is acknowledged; checkpoints and a replay at assemble bring the snapshots back after a stop, crash or power cut.  Power-cut matrix (dm-log-writes, every snapshot's md5 as the oracle, degraded included): **323 passed, 0 failed** on RHEL 9.7, 109/0 on 9.8.  A full reserve fails the write with ENOSPC and leaves the snapshots intact.  4 KiB first pass after a snapshot ~10% ahead of dm-thin, 1 MiB ~35% ahead, same member bytes.  Gates `tools/raidkm-test-snap.sh` (36 checks), `tools/raidkm-test-snap-persist.sh` (31).  See *Row state map and native snapshots* below |
@@ -156,7 +156,7 @@ needed to make it land:
 
 ### Benchmark — raidkm vs stock raid6
 
-#### Current release vs tuned stock, both layouts (2026-11-13)
+#### Current release vs tuned stock, both layouts (2026-11-28)
 
 Stock md tuned by hand to raidkm's knobs (`group_thread_cnt=8`,
 `stripe_cache_size=1024`, `skip_copy=1`) against raidkm in both layouts, on the
@@ -165,21 +165,19 @@ two idle hot spares, raidkm rotating 8+2 on the same 10 with the same two
 spares, and raidkm declustered 8+2 over all 12 with two distributed spare
 columns.  Declustering therefore works 12 drives where the other two work 10 —
 that is what a distributed spare is for, and it should travel with any
-declustered margin quoted.  GCP `n2-standard-32` (32 vCPU, 2 NUMA nodes), 12 ×
-16 GiB partitions of local NVMe, Rocky 10 kernel `6.12.0-211.74.1.el10_2`,
-md-kmec `8c9a6d3` with its shipping defaults (row writes on, declustered
-population on the row engine with 32 rows in flight), no `--checksum` (since
-then: checksum code, and fast decode — on CPUs without GFNI, as on this
-instance (a Cascade Lake Xeon @ 2.80GHz, family 6 model 0x55 stepping 7),
-single-failure decodes skip the scalar GF code: the degraded-read rows predate
-a gain, the rotating rebuild a CPU saving, and the declustered rebuild, which is
-spare-column population, one that measured +46% on brd but may be smaller on
-these I/O-bound drives);
-sequential fill + 300 s of 4 KiB random writes first, a discarded warm-up pass,
-2 rounds in ABBA order, 20 s per workload:
+declustered margin quoted.  GCP `n2-standard-32` (32 vCPU, 2 NUMA nodes, a
+Cascade Lake Xeon @ 2.80GHz, no GFNI), 12 × 16 GiB partitions of local NVMe,
+Rocky 10 kernel `6.12.0-211.16.1.el10_2.0.1`, md-kmec `c0d4d76` at its shipping
+defaults (row writes on, declustered population on the row engine with 32 rows
+in flight, fast decode, and `rk_batch_flush` on, as its auto default sets it
+for all-NVMe members), no `--checksum`; sequential fill + 300 s of 4 KiB random
+writes first, a discarded warm-up pass, 2 rounds in ABBA order, 20 s per
+workload.  One run of five arms gives this table and the `--checksum` one
+(*Benchmark — native checksums*):
 
 ```
-tools/raidkm-ab-benchmark.sh --arms=raid6@10+tuned,raidkm2@10,dcl2 \
+tools/raidkm-ab-benchmark.sh \
+    --arms=raid6@10+tuned,raidkm2@10,raidkm2-csum@10,dcl2,dcl2-csum \
     --baseline=raid6@10+tuned --group-width=10 --spare-columns=2 --chunk=128 \
     --rounds=2 --runtime=20 --precondition=steady --precondition-time=300 \
     --workloads=1,3,4,8,9 --degraded --rebuild --rebuild-load=seqread
@@ -187,29 +185,33 @@ tools/raidkm-ab-benchmark.sh --arms=raid6@10+tuned,raidkm2@10,dcl2 \
 
 | Workload | tuned stock | raidkm rotating | raidkm declustered | best vs tuned stock |
 |---|---|---|---|---|
-| Random 4K write, IOPS | 118,190 | 121,449 (1.03×) | 127,276 (1.08×) | **1.08×** |
-| 70/30 4K, 16 jobs, IOPS | 263,820 | 260,341 (0.99×) | 280,075 (1.06×) | **1.06×** |
-| OLTP 70/30 16K, IOPS | 79,736 | 79,257 (0.99×) | 93,044 (1.17×) | **1.17×** |
-| Sequential 1 MiB write, MiB/s | 2,721 | 2,758 (1.01×) | 2,917 (1.07×) | **1.07×** |
-| Sequential 1 MiB read, MiB/s | 5,329 | 5,458 (1.02×) | 5,815 (1.09×) | **1.09×** |
-| Degraded sequential 1 MiB read, MiB/s (% of healthy) | 4,561 (86%) | 4,981 (91%) | 5,591 (96%) | **1.23×** |
-| Degraded random 4K read, IOPS | 176,087 | 254,272 (1.44×) | 289,080 (1.64×) | **1.64×** |
-| Rebuild, idle array, MiB/s (busy cores) | 370 (3.8) | 384 (2.7) | 610 (3.9) | **1.65×** |
-| Rebuild under a 1 MiB sequential read, MiB/s | 324 | 239 (0.74×) | 335 (1.03×) | **1.03×** |
-| … and the foreground read it served, MiB/s | 1,247 | 3,400 (2.73×) | 2,740 (2.20×) | |
+| Random 4K write, IOPS | 118,451 | 140,049 (1.18×) | 149,559 (1.26×) | **1.26×** |
+| 70/30 4K, 16 jobs, IOPS | 274,251 | 291,294 (1.06×) | 305,125 (1.11×) | **1.11×** |
+| OLTP 70/30 16K, IOPS | 95,251 | 99,888 (1.05×) | 117,697 (1.24×) | **1.24×** |
+| Sequential 1 MiB write, MiB/s | 2,667 | 2,748 (1.03×) | 2,917 (1.09×) | **1.09×** |
+| Sequential 1 MiB read, MiB/s | 5,981 | 5,903 (0.99×) | 6,548 (1.09×) | **1.09×** |
+| Degraded sequential 1 MiB read, MiB/s (% of healthy) | 4,893 (82%) | 5,423 (92%) | 6,203 (95%) | **1.27×** |
+| Degraded random 4K read, IOPS | 173,689 | 268,993 (1.55×) | 297,907 (1.72×) | **1.72×** |
+| Rebuild, idle array, MiB/s (busy cores) | 370 (4.0) | 384 (0.6) | 701 (1.0) | **1.89×** |
+| Rebuild under a 1 MiB sequential read, MiB/s | 316 | 266 (0.84×) | 432 (1.37×) | **1.37×** |
+| … and the foreground read it served, MiB/s | 1,640 | 3,536 (2.16×) | 2,756 (1.68×) | |
 
 **The better of the two layouts is at least tuned stock on every item**,
-both rebuild items included.  Under a foreground read the declustered
-population rebuilds at stock's rate while serving 2.2× its read.  Rotating rebuilds under that load at 0.74× stock's rate, but
-it is serving 2.7× the read on half the cores (3.1 against 6.2) — a different
-operating point, which `rk_row_rebuild_workers` moves.  On an idle array the
-row rebuild now beats tuned stock on both layouts — rotating on fewer cores —
-and writes the rebuilt member in 128 KiB pieces.  Degraded reads reach the members as
-128 KiB rows on both raidkm layouts against stock's 13.4 KiB.  Each arm's two
-rounds agree within 4%; the sequential write on the declustered arm sits at
-this instance's write ceiling (2,917 MiB/s at cv 0.0%).  The command above
-reproduces every number, plus p99 latency, busy cores and each run in
-execution order.
+both rebuild items included, and declustered leads on every one (1.09–1.89×).
+Rotating leads the random-write items 1.05–1.18× — `rk_batch_flush` is most
+of that (below) — and matches stock on sequential I/O (0.99–1.03×).  Under a
+foreground read the declustered population rebuilds at 1.37× stock's rate
+while serving 1.7× its read.  Rotating rebuilds under that load at 0.84×
+stock's rate, but it is serving 2.2× the read on 1.0 busy core against stock's
+6.9 — a different operating point, which `rk_row_rebuild_workers` moves.  On an
+idle array the row rebuild beats tuned stock on both layouts on a fraction of
+its cores (0.6 and 1.0 against 4.0), and writes the rebuilt member in 128 KiB
+pieces.  Degraded reads reach the members as 128 KiB rows on both raidkm
+layouts against stock's 12.7 KiB.  Each arm's two rounds agree within 5%,
+except tuned stock's sequential read (8%); the sequential write on the
+declustered arm sits at this instance's write ceiling (2,917 MiB/s at cv
+0.0%).  The command above reproduces every number, plus p99 latency, busy
+cores and each run in execution order.
 
 #### Zero-copy full-stripe writes (`skip_copy`, default on)
 
@@ -251,55 +253,40 @@ more than any per-array tuning: see *Declustered parity*.
 
 ### Benchmark — native checksums
 
-#### With `--checksum` against tuned stock (2026-11-13)
+#### With `--checksum` against tuned stock (2026-11-28)
 
-The same rig, method and workloads as *Current release vs tuned stock, both
-layouts* above, in one run of five arms on a second instance of the same
-type: tuned stock, both raidkm layouts without checksums, and both with
-`--checksum=crc32c` (`tools/raidkm-ab-benchmark.sh
---arms=raid6@10+tuned,raidkm2@10,raidkm2-csum@10,dcl2,dcl2-csum …`; a `-csum`
-arm zeroes the CRC region's room at each member's tail before its create).
-"Cost" is the layout with checksums over the same layout without, in the same
-run:
+The same run as *Current release vs tuned stock, both layouts* above: its
+`-csum` arms are both layouts created with `--checksum=crc32c` (a `-csum` arm
+zeroes the CRC region's room at each member's tail before its create).
+"Cost" is the layout with checksums over the same layout without:
 
 | Workload | rotating + csum vs tuned stock | cost of csum | declustered + csum vs tuned stock | cost of csum |
 |---|---|---|---|---|
-| Random 4K write | 0.96× | 0.97 | **1.01×** | 0.95 |
-| 70/30 4K, 16 jobs | 0.97× | 0.97 | **1.02×** | 0.96 |
-| OLTP 70/30 16K | 0.97× | 0.99 | **1.14×** | 1.00 |
-| Sequential 1 MiB write | **1.00×** | 1.00 | **1.00×** | 1.00 |
-| Sequential 1 MiB read | **1.00×** | 1.02 | **1.08×** | 1.00 |
-| Degraded sequential 1 MiB read | **1.10×** | 1.01 | **1.23×** | 1.01 |
-| Degraded random 4K read | **1.45×** | 1.00 | **1.65×** | 1.00 |
-| Rebuild, idle array (busy cores) | **1.04×** (3.1) | 1.00 | **1.74×** (4.9) | 0.99 |
-| Rebuild under a sequential read | 0.78× at 2.59× the read | 1.01 | **1.07×** at 2.27× the read | 0.95 |
+| Random 4K write | **1.17×** | 0.99 | **1.25×** | 0.99 |
+| 70/30 4K, 16 jobs | **1.05×** | 0.99 | **1.10×** | 0.99 |
+| OLTP 70/30 16K | **1.06×** | 1.01 | **1.24×** | 1.00 |
+| Sequential 1 MiB write | **1.01×** | 0.98 | **1.09×** | 1.00 |
+| Sequential 1 MiB read | **1.00×** | 1.01 | **1.10×** | 1.00 |
+| Degraded sequential 1 MiB read | **1.11×** | 1.00 | **1.27×** | 1.00 |
+| Degraded random 4K read | **1.54×** | 0.99 | **1.70×** | 0.99 |
+| Rebuild, idle array (busy cores) | **1.04×** (1.0) | 1.01 | **1.89×** (1.5) | 1.00 |
+| Rebuild under a sequential read | 0.83× at 2.19× the read | 0.98 | **1.12×** at 2.05× the read | 0.82 |
 
-Without checksums, in the same run: rebuild under a sequential read 0.78× at
-2.57× the read (rotating) and **1.12×** at 2.14× (declustered).
-
-**Checksums cost at most 5% of throughput and of the rebuild rate** —
-several items land inside noise either way — on a few tenths of a core to
-one core more: a sequential read that took 0.3 busy cores takes 1.0, an idle
-rebuild 4.2 → 4.9 (declustered).  With them on, the declustered layout still
-clears tuned stock — which verifies nothing — on every item.  Both numbers
-depend on two changes in this release: the row layer no longer computes a
-chunk's CRCs under the CRC cache's shard lock (a region page covers ~32
-chunks, so a population's 32 workers queued on one mutex: a `--checksum`
-populate ran at 0.54× of the same populate without, on 3× the cores), and
-raidkm takes its own `crc32c` transform at module load (where libcrc32c is
-built in and `crc32c-intel` is a module, as on RHEL 9 and 10, the library
-binds the table-driven generic CRC at boot and keeps it).  The release
-carries one more change on that path, made after this run: the row layer
-looks up a chunk's stored CRCs under one hold of the lock, drops it, and
-CRCs only the blocks that have one — it removes work, so it can only help
-these numbers.  Fast decode came later too: on CPUs without GFNI, as on this
-run's instance (a Cascade Lake too, family 6 model 0x55), it speeds the
-degraded-read rows of both tables, cuts the rotating rebuild's CPU and may
-speed the declustered rebuild (population: +46% on brd; these rebuilds ran on
-at most 5 busy cores of 32, I/O-bound).  Before the first two, the same
-comparison measured a 0–9% cost, 0.77–0.86× the idle rebuild rate and 3–4×
-its cores.  No region page
-was rotted and no block mismatched in any run.
+**Checksums cost at most 2% of throughput and of the idle rebuild rate** —
+most items land inside noise — on 0.3 to 1.4 busy cores more: a sequential
+read that took 0.3 busy cores takes 1.1, a random 4K write 6.3 → 7.6
+(declustered).  With them on, declustered still clears tuned stock — which
+verifies nothing — on every item.  The one larger number, the declustered
+rebuild under a read at 0.82, is a different split of the drives, not a lower
+total: with checksums the reader got 3,366 MiB/s instead of 2,756, and reader
+plus rebuild moved 3,720 MiB/s instead of 3,188.  The cost is this low because
+the row layer looks up a chunk's stored CRCs under one hold of the CRC cache's
+shard lock, drops it, and CRCs only the blocks that have one, outside the lock
+(a region page covers ~32 chunks, so a population's 32 workers once queued on
+one mutex); and because raidkm takes its own `crc32c` transform at module load
+(where libcrc32c is built in and `crc32c-intel` is a module, as on RHEL 9 and
+10, the library binds the table-driven generic CRC at boot and keeps it).  No
+region page was rotted and no block mismatched.
 
 ### Tuning
 
@@ -423,8 +410,8 @@ and then again as decode sources cost 1.70× survivor reads at 8+2, which on
 bandwidth-bound drives made the row layer slower than stock.  With the row read
 once, a degraded 1 MiB sequential read reaches the members at 128 KiB (stock
 raid6's request size on the rig is above); against tuned stock it measures
-1.09× rotating and 1.23× declustered in the [2026-11-13
-run](#current-release-vs-tuned-stock-both-layouts-2026-11-13).
+1.11× rotating and 1.27× declustered in the [2026-11-28
+run](#current-release-vs-tuned-stock-both-layouts-2026-11-28).
 
 Anything it cannot serve safely falls back to the stripe cache unchanged: an
 attached write journal or PPL, a reshape in progress, more than m missing
@@ -815,6 +802,32 @@ sequential write throughput, because those writes already reach the members at
 > population with an error naming the sector instead of re-scanning; a repair
 > retries it.  Validated on real NVMe (`rk_bio_sort` 0 and 2 both complete) and
 > under KASAN + lockdep (`tools/raidkm-test-declustered-populate-window.sh`).
+
+**`rk_batch_flush` — send each stripe batch's member I/O at once (on by default on flash).**
+The md worker builds member bios for a batch of up to 8 stripes at a time,
+under a block plug that only ends after its last batch, so a batch's reads and
+writes used to wait while the worker went on with later batches.  With
+`rk_batch_flush=1` the plug is flushed after each batch.  Measured with
+`tools/raidkm-ab-benchmark.sh` (8+2 rotating and declustered over local NVMe,
+128 KiB chunk, two rounds, on against off in the same run):
+
+| workload | rotating | declustered |
+|---|---|---|
+| random 4 KiB write | 1.13× | 1.17× |
+| 70/30 4 KiB, 16 jobs | 1.05× | 1.07× |
+| OLTP 70/30 16 KiB | 1.03× | 1.05× |
+| sequential 1 MiB write | 0.985× (within noise) | 1.00× |
+| reads, degraded reads | 1.00–1.01× | 1.00–1.02× |
+| rebuild, idle / under a sequential read (this build still flushed rebuild batches; the release does not) | 1.00× / 1.00× | 0.99× / 1.09× |
+
+The OLTP member requests got larger (writes 5.7 → 9.3 KiB): a batch's bios
+reach each queue together.  Batches with resync, recovery or reshape stripes
+are not flushed — that stream merges across batches.  The default
+(`default_batch_flush=-1`) turns it on when every active member is
+non-rotational and leaves it off otherwise, since a longer plug merges more
+on disks (not measured); the choice is made when the array starts, so set
+`rk_batch_flush` by hand after replacing members with another kind of device.
+Bios that `rk_bio_sort` defers wait for the end of the worker's run either way.
 
 **`rk_batch_mparity` — batch full-row writes at m ≥ 3 (on by default).**  Above m=2,
 `stripe_can_batch()` refuses to batch, so a full-row write reaches the members

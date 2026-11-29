@@ -88,9 +88,6 @@
 #                    single-block/burst mix)
 #   PC_SIZES_UNALIGNED=1  PC_SIZES writes start at any block (an aged
 #                    filesystem's extents), not at a multiple of their size
-# Lost-list starts also sort the unreadable blocks by the issue log:
-# acked-idle (acknowledged, not being written at the cut), in-flight,
-# never-written; the totals are in the summary.
 #   PC_SNAP=1        native snapshots: the array is created with
 #                    --snapshots=PC_SNAP_PCT (default 50), and beside the
 #                    workload snapshots are created (and some destroyed) every
@@ -133,6 +130,10 @@
 # live run is checked the same way (mismatches during the workload, bad
 # blocks on the live array): with no crash a stale CRC shows up there first,
 # often healed from parity before the workload could see an error.
+#
+# Lost-list starts also sort the unreadable blocks by the issue log:
+# acked-idle (acknowledged, not being written at the cut), in-flight,
+# never-written; the totals are in the summary.
 #
 # Needs kernel headers for the running kernel (dm-log-writes-ord; or
 # PC_LW_STOCK=1 and dm-log-writes), python3, a raidkm-aware mdadm.  Usage:

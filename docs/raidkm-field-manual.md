@@ -224,9 +224,9 @@ permutation from that seed alone.
 
 | | |
 |---|---|
-| **≥ 1.00×** | the better layout vs stock md tuned to raidkm's knobs, on every item, both rebuild items included — 12 × NVMe at equal usable capacity (2026-11-13) |
-| **1.65×** | declustered idle rebuild rate vs tuned stock, 12-disk pool; 1.03× under a foreground read while serving 2.2× the read |
-| **≤ 5%** | throughput and rebuild-rate cost of native CRC-32C against the same layout without checksums |
+| **≥ 1.00×** | the better layout vs stock md tuned to raidkm's knobs, on every item, both rebuild items included — 12 × NVMe at equal usable capacity (2026-11-28) |
+| **1.89×** | declustered idle rebuild rate vs tuned stock, 12-disk pool; 1.37× under a foreground read while serving 1.7× the read |
+| **≤ 2%** | throughput and idle rebuild-rate cost of native CRC-32C against the same layout without checksums (2026-11-28) |
 | **m = 8** | simultaneous *silent* corruptions healed in one stripe, deterministically |
 
 Method, every workload and the per-round runs: the README's *Benchmark —
@@ -516,7 +516,7 @@ grep -o 'map [a-z]* rpb [0-9]* map_bits [0-9]*' /sys/block/md70/md/rk_stash
 > Declustering spreads those writes over every survivor: the busiest disk's
 > rebuild write shrinks by a factor that tracks N (85× at N=80, per-disk
 > counters under [Measured results](#measured-results)), and a 12-disk pool
-> already rebuilt 1.65× faster than tuned stock (2026-11-13); no wider pool has
+> already rebuilt 1.89× faster than tuned stock (2026-11-28); no wider pool has
 > been timed against the current release. If your pool is wide, that is the argument for
 > `--layout=declustered`, and it must be made at create time.
 
@@ -980,7 +980,7 @@ size that reaches the members, not just throughput. Full-row writes at m=2
 reach the members at ~123–128 KiB, and degraded reads at 128 KiB (the row
 layer, `rk_row_dread`, on by default; a read spanning several chunks of a row
 reads that row once, counted as `dread_wide` — a degraded sequential read
-measured 1.09× tuned stock rotating and 1.23× declustered on 2026-11-13).
+measured 1.11× tuned stock rotating and 1.27× declustered on 2026-11-28).
 Full-row writes at m ≥ 3 and declustered population are large by default too
 (`rk_batch_mparity` and `rk_dcl_row_rebuild`, both below; ~5 KiB and
 ~5.5/8 KiB with them off), and so is rebuild onto a spare:
@@ -1125,6 +1125,15 @@ Full-row writes at m ≥ 3 and declustered population are large by default too
   application's I/O size); at 7+3 the row is 896 KiB and 1 MiB writes straddle
   it, so the size only reaches ~10 KiB. `rk_batch_mparity=0` (or
   `default_batch_mparity=0`) returns an array to per-stripe writes.
+- `rk_batch_flush` (**on by default when every active member is
+  non-rotational**) sends each stripe batch's member I/O as soon as the md
+  worker has handled it, instead of when the worker's plug ends: random 4 KiB
+  writes 1.13× (rotating) and 1.17× (declustered) on 8+2 over local NVMe,
+  OLTP 1.03–1.05×, sequential and rebuild unchanged. Resync, recovery and
+  reshape batches are not flushed. Off on rotational members (a longer plug
+  merges more there); decided at start, so set it by hand after replacing
+  members with another kind of device. `default_batch_flush` (-1 auto, 0, 1)
+  sets it for new arrays.
 
 Native checksum does not cost you the row layer.  A `--checksum` array used to
 decline both row paths (and say nothing about it), so integrity meant going

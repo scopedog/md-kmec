@@ -741,6 +741,8 @@ def main():
             p.error("--sizes is N:W[,N:W...]")
         if any(n < 1 or w < 0 for n, w in a.size_tab):
             p.error("--sizes: N >= 1, W >= 0")
+        if a.size_tab and not any(w > 0 for _, w in a.size_tab):
+            p.error("--sizes: at least one W > 0")
         a.size_n = [n for n, _ in a.size_tab]
         a.size_w = [w for _, w in a.size_tab]
         if a.size_tab:

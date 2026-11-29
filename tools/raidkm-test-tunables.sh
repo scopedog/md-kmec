@@ -14,6 +14,10 @@
 #   T1  writing each setting's current value, 5 times: 0 suspends
 #   T2  writing a different value still applies it (the show reads it back)
 #       and does suspend; writing the old value back restores it
+#   T3  rk_batch_flush (no suspend by design): it starts on when every
+#       member is non-rotational (brd), off otherwise; switching it 0/1 every
+#       10 ms during a write applies at once, with 0 suspends, and the data
+#       written meanwhile reads back intact
 #
 # Usage: bash <this>     (see raidkm-test-lib.sh for configuration)
 set -u
@@ -102,4 +106,43 @@ for k in group_thread_cnt worker_thread_cnt skip_copy; do
 done
 
 rk_readback 16 && rk_pass "data intact" || rk_fail "data changed"
+
+# ---- T3: rk_batch_flush, switched under writes ----------------------------------
+if [ -w "$Y/rk_batch_flush" ]; then
+	# the auto default follows the members (RK_DEVS may name disks)
+	v=$(cat "$Y/rk_batch_flush")
+	rot=0
+	for d in $disks; do
+		b=$(basename "$(readlink -f "$d")")
+		[ -e "/sys/class/block/$b/partition" ] &&
+			b=$(basename "$(readlink -f "/sys/class/block/$b/..")")
+		[ "$(cat "/sys/block/$b/queue/rotational" 2>/dev/null)" = 1 ] && rot=1
+	done
+	exp=$(( !rot ))
+	[ "$v" = "$exp" ] && rk_pass "T3: rk_batch_flush starts $v (members rotational=$rot)" ||
+		rk_fail "T3: rk_batch_flush is $v, expected $exp (members rotational=$rot)"
+	# switch every 10 ms until the write is done, so the switches land
+	# while it runs (rk_write stays in this shell: it records the md5)
+	s0=$(suspends)
+	stop="$RK_TMP/t3.stop"; cnt="$RK_TMP/t3.cnt"
+	rm -f "$stop"; echo 0 > "$cnt"
+	( n=0; while [ ! -e "$stop" ]; do
+		n=$((n + 1)); echo $(( n % 2 )) > "$Y/rk_batch_flush"; echo $n > "$cnt"
+		sleep 0.01
+	  done ) &
+	tog=$!
+	rk_write 64; wr=$?
+	touch "$stop"; wait $tog; n=$(cat "$cnt")
+	s1=$(suspends)
+	echo 0 > "$Y/rk_batch_flush"; off=$(cat "$Y/rk_batch_flush")
+	echo 1 > "$Y/rk_batch_flush"; on=$(cat "$Y/rk_batch_flush")
+	[ "$wr" = 0 ] && [ "$n" -ge 4 ] && [ "$s1" = "$s0" ] && [ "$off" = 0 ] && [ "$on" = 1 ] &&
+		rk_pass "T3: rk_batch_flush 0/1 x$n during a 64 MiB write: 0 suspends, applies" ||
+		rk_fail "T3: rk_batch_flush during writes: write rc $wr, $n switches, $((s1 - s0)) suspends, read back $off/$on"
+	echo "$v" > "$Y/rk_batch_flush"
+	rk_readback 64 && rk_pass "T3: data written while switching intact" ||
+		rk_fail "T3: data written while switching changed"
+else
+	rk_fail "T3: no rk_batch_flush attribute"
+fi
 rk_summary
