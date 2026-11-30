@@ -25,8 +25,12 @@ struct rk_lost_hdr {
 	__le64	gen;
 	__le32	count;
 	__le32	ecrc;		/* crc32c of the count entries */
-	__le32	hcrc;		/* crc32c of the fields above */
+	__le32	hcrc;		/* crc32c of the fields above, dirty_cp1 when set,
+				 * and the event counts */
 	__le32	pad;
+	__le64	dirty_cp1;	/* lo->dirty_cp + 1; 0 = none (older lists) */
+	__le32	il_nonce;	/* the intent log the list trusts (its devices' */
+	__le32	il_mask;	/* nonce) and which of them are current; 0 = none */
 };
 
 struct rk_lost_ent {
@@ -59,6 +63,15 @@ static sector_t rk_lost_copy(struct raidkm_lost *lo, int c)
 static u32 rk_lost_hcrc(const struct rk_lost_hdr *h)
 {
 	u32 c = crc32c(0, h, offsetof(struct rk_lost_hdr, hcrc));
+
+	/* only when set: a list without one keeps its crc, and a kernel
+	 * that does not know the field finds a list with one damaged and
+	 * refuses to start -- rather than serve the unchecked rows (both
+	 * copies carry it: raidkm_lost_sync_skip saves twice) */
+	if (h->dirty_cp1)
+		c = crc32c(c, &h->dirty_cp1, sizeof(h->dirty_cp1));
+	if (h->il_nonce || h->il_mask)	/* the same rule: only when set */
+		c = crc32c(c, &h->il_nonce, 2 * sizeof(h->il_nonce));
 
 	return crc32c(c, (const u8 *)h + RK_LOST_HDR_EVENTS,
 		      RK_LOST_MAXDISKS * sizeof(__le64)) ^ RK_LOST_MAGIC;
@@ -181,6 +194,13 @@ static int rk_lost_load(struct raidkm_lost *lo)
 			atomic_long_inc(&lo->count);
 	}
 	lo->gen = bestgen;
+	lo->il_nonce = le32_to_cpu(((struct rk_lost_hdr *)best)->il_nonce);
+	lo->il_mask = le32_to_cpu(((struct rk_lost_hdr *)best)->il_mask);
+	if (((struct rk_lost_hdr *)best)->dirty_cp1) {
+		lo->dirty_cp = le64_to_cpu(((struct rk_lost_hdr *)best)->dirty_cp1) - 1;
+		pr_warn("md/raid:%s: lost list: rows past sector %llu were never checked after a resync given up with members missing\n",
+			mdname(mddev), (unsigned long long)lo->dirty_cp);
+	}
 	for (i = 0; i < RK_LOST_MAXDISKS; i++)
 		lo->cur_events[i] = le64_to_cpu(((__le64 *)(best +
 					RK_LOST_HDR_EVENTS))[i]);
@@ -297,6 +317,10 @@ int raidkm_lost_save(struct r5conf *conf)
 	h->id = cpu_to_le32(lo->id);
 	h->gen = cpu_to_le64(lo->gen + 1);
 	h->count = cpu_to_le32(count);
+	if (lo->dirty_cp != MaxSector)
+		h->dirty_cp1 = cpu_to_le64((u64)lo->dirty_cp + 1);
+	h->il_nonce = cpu_to_le32(lo->il_nonce);
+	h->il_mask = cpu_to_le32(lo->il_mask);
 	h->ecrc = cpu_to_le32(crc32c(0, ents, (size_t)count * RK_LOST_ENTRY));
 	h->hcrc = cpu_to_le32(rk_lost_hcrc(h));
 	if (!rk_lost_write_page(lo, c, 0)) {
@@ -328,6 +352,146 @@ static void rk_lost_lazy_fn(struct work_struct *work)
 		raidkm_lost_save(lo->conf);
 }
 
+/* ---- the intent log's devices ----------------------------------------- */
+
+/*
+ * The intent log (raid_km-intent.c) writes every unit to each of its
+ * current devices.  Which devices are current, and of which log (its
+ * nonce), is kept here, on the members: a start trusts the log only from a
+ * device still current, and a device that misses a write -- absent, failed,
+ * or written to while the log was off -- stops being current on disk
+ * before the write goes out.  The save is synchronous.
+ */
+void raidkm_lost_il_get(struct r5conf *conf, u32 *nonce, u32 *mask)
+{
+	/* (raidkm_lost_il_set @lazy: at start, saved before the first write) */
+	*nonce = conf->lost->il_nonce;
+	*mask = conf->lost->il_mask;
+}
+
+int raidkm_lost_il_set(struct r5conf *conf, u32 nonce, u32 mask, bool lazy)
+{
+	struct raidkm_lost *lo = conf->lost;
+	u32 on = lo->il_nonce, om = lo->il_mask;
+	int ret;
+
+	if (on == nonce && om == mask)
+		return 0;
+	lo->il_nonce = nonce;
+	lo->il_mask = mask;
+	/* at start: on disk before the first write (raidkm_lost_bio, a sync
+	 * pass), and not at all if the start is refused -- a start refused
+	 * without its log devices must not cost the next one the log */
+	if (lazy) {
+		WRITE_ONCE(lo->ro_pending, true);
+		return 0;
+	}
+	ret = raidkm_lost_save(conf);
+	if (ret) {	/* what is on disk stays what we know: retry it all */
+		lo->il_nonce = on;
+		lo->il_mask = om;
+	}
+	return ret;
+}
+
+/* ---- a member failing ------------------------------------------------- */
+
+/*
+ * A row checked with d members missing may still hold half-written
+ * stripes: the check listed only the missing members' blocks, the parity
+ * stays torn.  Once another member fails, its blocks there would be
+ * decoded from that parity -- so every row and stripe mark goes, and the
+ * rows past the resync point are checked again with the members left.
+ * Until the clear has run, every mark counts as stale.  Any context.
+ */
+void raidkm_lost_note_failure(struct r5conf *conf)
+{
+	struct raidkm_lost *lo = conf->lost;
+
+	if (READ_ONCE(lo->consistent))
+		return;
+	atomic_inc(&lo->vepoch);
+	queue_work(system_unbound_wq, &lo->vclear);
+}
+
+static void rk_lost_vclear_fn(struct work_struct *work)
+{
+	struct raidkm_lost *lo = container_of(work, struct raidkm_lost, vclear);
+	unsigned long key;
+	void *v;
+	int e;
+
+	down_write(&lo->vsem);
+	e = atomic_read(&lo->vepoch);
+	bitmap_zero(lo->verified, lo->nrows);
+	xa_for_each(&lo->spans, key, v) {
+		xa_erase(&lo->spans, key);
+		kfree_rcu((struct rk_lost_spans *)v, rcu);
+	}
+	smp_store_release(&lo->vclean, e);	/* after the clear: marks_stale */
+	up_write(&lo->vsem);
+}
+
+/* ---- the resync point md gives up ------------------------------------ */
+
+/*
+ * A resync with m members missing has nothing to resync with, and
+ * raid5_sync_request() declares it done: md then records the array clean
+ * (recovery_cp = MaxSector) and the row checks would stop -- every row
+ * past the resync point would be decoded as it is, half-written stripes
+ * included.  The lost list keeps that point instead, on disk before md
+ * records anything; the checks go on (raidkm_lost_gating), and a start
+ * takes the point back as its resync point.  0, or -errno: the caller
+ * must not let the pass end.
+ */
+int raidkm_lost_sync_skip(struct r5conf *conf, sector_t sector_nr)
+{
+	struct raidkm_lost *lo = conf->lost;
+	struct mddev *mddev = conf->mddev;
+	sector_t cp = READ_ONCE(mddev->recovery_cp);
+	int ret;
+
+	/* a clean array stays clean (a check or repair skipped with m
+	 * missing changes nothing), and a check never moves recovery_cp */
+	if (!READ_ONCE(mddev->degraded) || cp == MaxSector ||
+	    READ_ONCE(lo->consistent) ||
+	    test_bit(MD_RECOVERY_CHECK, &mddev->recovery) ||
+	    cp >= lo->dirty_cp)
+		return 0;
+	WRITE_ONCE(lo->dirty_cp, cp);
+	pr_warn("md/raid:%s: lost list: the resync is given up with %d members missing; rows past sector %llu stay checked before use\n",
+		mdname(mddev), mddev->degraded, (unsigned long long)cp);
+	/* both copies: a kernel that does not know the point must find no
+	 * good copy without it (the older copy would start it clean) */
+	ret = raidkm_lost_save(conf);
+	if (!ret)
+		ret = raidkm_lost_save(conf);
+	return ret;
+}
+
+/*
+ * The end of a sync pass.  @whole: a resync or repair that ran to the end
+ * without giving up.  If it began at or before the kept point, every row
+ * past it has been resynced: the point goes.
+ */
+void raidkm_lost_sync_end(struct r5conf *conf, bool whole)
+{
+	struct raidkm_lost *lo = conf->lost;
+
+	if (whole && lo->dirty_cp != MaxSector &&
+	    lo->pass_start <= lo->dirty_cp) {
+		sector_t old = lo->dirty_cp;
+
+		WRITE_ONCE(lo->dirty_cp, MaxSector);
+		if (raidkm_lost_save(conf))
+			WRITE_ONCE(lo->dirty_cp, old);	/* still on disk: keep checking */
+		else
+			pr_info("md/raid:%s: lost list: resync complete, every row is consistent again\n",
+				mdname(conf->mddev));
+	}
+	lo->pass_start = MaxSector;
+}
+
 /* ---- entries --------------------------------------------------------- */
 
 bool raidkm_lost_has(struct r5conf *conf, sector_t msect, int member)
@@ -340,6 +504,18 @@ bool raidkm_lost_has(struct r5conf *conf, sector_t msect, int member)
 }
 
 /* in memory only: the caller saves before anything depends on it */
+/* write records: every row counts as checked (the stash recovery put right
+ * or listed every stripe that may be torn) */
+void raidkm_lost_verified_all(struct r5conf *conf)
+{
+	struct raidkm_lost *lo = conf->lost;
+
+	if (lo && lo->verified) {
+		bitmap_fill(lo->verified, lo->nrows);
+		WRITE_ONCE(lo->consistent, true);
+	}
+}
+
 int raidkm_lost_add(struct r5conf *conf, sector_t msect, int member)
 {
 	struct raidkm_lost *lo = conf->lost;
@@ -535,9 +711,12 @@ int raidkm_lost_init(struct r5conf *conf)
 	for (i = 0; i < RK_LOST_VLOCKS; i++)
 		mutex_init(&lo->vlock[i]);
 	INIT_DELAYED_WORK(&lo->lazy, rk_lost_lazy_fn);
+	init_rwsem(&lo->vsem);
+	INIT_WORK(&lo->vclear, rk_lost_vclear_fn);
 	lo->region = raidkm_lost_start(conf);
 	lo->id = crc32c(0, mddev->uuid, sizeof(mddev->uuid));
 	lo->nrows = div_u64(mddev->dev_sectors, conf->chunk_sectors);
+	lo->dirty_cp = lo->pass_start = MaxSector;
 
 	rdev_for_each(rdev, mddev) {
 		if (rdev->raid_disk < 0 || !rdev->bdev)
@@ -586,6 +765,7 @@ void raidkm_lost_free(struct r5conf *conf)
 	if (!lo)
 		return;
 	cancel_delayed_work_sync(&lo->lazy);
+	cancel_work_sync(&lo->vclear);
 	if (lo->dirty)
 		raidkm_lost_save(conf);
 	/* deferred bios first: they may queue row checks */
@@ -624,10 +804,11 @@ ssize_t raidkm_lost_show(struct r5conf *conf, char *page)
 		       "checking %d\nrows_verified %lld\nrows_unverifiable %lld\n"
 		       "torn_blocks %lld\neio_reads %lld\ncleared %lld\n"
 		       "saves %lld\nsave_errors %lld\nrestored %lld\n"
-		       "restore_skipped %lld\n",
+		       "restore_skipped %lld\ndirty_cp %lld\nparked %lld\n",
 		       atomic_long_read(&lo->count), RK_LOST_MAX, lo->gen,
 		       (unsigned long long)lo->region,
-		       mddev->degraded && mddev->recovery_cp != MaxSector,
+		       mddev->degraded &&
+		       min(mddev->recovery_cp, lo->dirty_cp) != MaxSector,
 		       atomic64_read(&lo->rows_verified),
 		       atomic64_read(&lo->rows_unverifiable),
 		       atomic64_read(&lo->torn_blocks),
@@ -636,7 +817,9 @@ ssize_t raidkm_lost_show(struct r5conf *conf, char *page)
 		       atomic64_read(&lo->saves),
 		       atomic64_read(&lo->save_errors),
 		       atomic64_read(&lo->restored),
-		       atomic64_read(&lo->restore_skipped));
+		       atomic64_read(&lo->restore_skipped),
+		       lo->dirty_cp == MaxSector ? -1LL : (long long)lo->dirty_cp,
+		       atomic64_read(&lo->parked));
 	/* members whose copy is current as of an event count, and those back
 	 * to restore from */
 	for (i = 0; i < RK_LOST_MAXDISKS && n < PAGE_SIZE - 64; i++)

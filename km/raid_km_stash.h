@@ -64,6 +64,7 @@ struct md_rdev;
 #define RK_STASH_IO_REC		96		/* records per io unit */
 #define RK_STASH_MAGIC		0x48545352U	/* "RSTH" */
 #define RK_STASH_MAXDISKS	256
+#define RK_STASH_MAXEXT		8	/* stash devices (prototype) */
 
 /* the metadata-row map: two copies (ping-pong by seq) of RK_SMAP_NBLK
  * blocks, after the rings; rows per bit fixed at create (no resize) */
@@ -124,9 +125,28 @@ struct rk_stash_rec {
 	__le16	pd_idx;
 	u8	nent;		/* written data columns + parities */
 	u8	k;
-	__le32	pad;
+	__le32	rflags;		/* RK_STASH_R_* (0 before write records) */
 	struct rk_stash_ent e[];
 };
+
+/*
+ * Write records (RAIDKM_LAYOUT_STASH_REC, prototype: stash_test_rec): every
+ * write that changes a stripe in place leaves a record first, data or not,
+ * so that a dirty start with m members missing knows every stripe that may
+ * be torn.  A row record stands for a direct full-row write: @sector is the
+ * member sector of the row, one entry per generator column, new_h the xxh64
+ * of the whole column (chunk) as written.
+ */
+#define RK_STASH_R_ROW		1
+/*
+ * Two-phase records (stash_two_phase): an INTENT record (the stripe only,
+ * no entries) goes out with the RMW/RCW reads, and the member writes wait
+ * only for it; the full record (entries, hashes, stash data) goes out with
+ * the member writes, same rseq, and the write is acknowledged once it is on
+ * disk too.  A stripe whose newest record is an intent alone was torn
+ * (unacknowledged): listed and settled.
+ */
+#define RK_STASH_R_INTENT	2
 
 /* one io unit: a header block and its data blocks, on one member's ring */
 struct rk_stash_io {
@@ -146,9 +166,14 @@ struct rk_stash_io {
 	unsigned int		doff[RK_STASH_IO_DATA];
 	int			nsh;
 	struct rk_stash_sst	*sst[RK_STASH_IO_REC];
+	u8			sphase[RK_STASH_IO_REC];	/* 1: a full record
+						 * after an intent (bpending) */
 	atomic_t		unreleased;	/* records not yet released */
 	bool			submitted, done, released;
+	bool			only_full;	/* holds only data-less full records (may wait) */
+	ktime_t			t_open;
 	bool			failed;		/* the write failed: its floor is not on disk */
+	bool			ext;		/* on a stash device, not a member */
 	struct list_head	ring;		/* the member's ios, by pos; or
 						 * st->pool while free */
 	struct list_head	sub;		/* closed, to be issued */
@@ -165,6 +190,28 @@ struct rk_stash_sst {
 						 * yet complete (R5_StashRec) */
 	int			nio;
 	bool			finished;
+	bool			intent;		/* its intent went out first */
+	bool			noref;		/* holds no stripe reference: the stripe parks (raidkm_stash_kick) */
+	bool			b_issued;	/* and then its full record */
+	bool			with_data;	/* the full record carries data */
+	bool			fua;		/* a FUA bio in the write */
+	atomic_t		bpending;	/* full-record units not yet on
+						 * disk: the write's ack waits */
+	struct completion	*done;		/* row record: sh is NULL, the
+						 * writer waits for its units */
+	struct rk_stash_rec	*brec;		/* late full record (B_DUE):
+						 * built before the writes, its
+						 * new hashes and units after */
+	unsigned int		brbytes;
+	struct list_head	bretry;		/* st->b_retry: no ring room
+						 * after the writes went out */
+	bool			bhashed;	/* brec has its new hashes */
+	bool			acked_early;	/* its write was acked before
+						 * its full record was on disk:
+						 * a flush waits for it */
+	struct rk_stash_sst	*bnext;		/* the batch's next late record
+						 * (stash_b_offload) */
+	struct work_struct	bwork;		/* the first one's: builds them */
 	struct list_head	order;		/* st->unreleased, by rseq */
 	struct list_head	flush;		/* st->to_flush */
 	struct rk_stash_io	*io[];
@@ -175,6 +222,10 @@ struct rk_stash_ring {
 	struct list_head	ios;		/* not yet released, by pos */
 	struct rk_stash_io	*cur;		/* open, not yet submitted */
 	bool			wc;		/* volatile write cache */
+	/* row records, group commit: units closed and not yet done, and
+	 * row records waiting in cur for them */
+	atomic_t		busy;
+	bool			rec_waiting;
 };
 
 struct raidkm_stash {
@@ -192,6 +243,7 @@ struct raidkm_stash {
 						 * what recovery is sure to see */
 	u64			mfloor[RK_STASH_MAXDISKS]; /* per member, on disk */
 	struct list_head	unreleased;	/* sst by rseq */
+	struct list_head	park;		/* idle stripes, records in flight (device_lock) */
 	struct list_head	to_flush;	/* finished, data not yet flushed */
 	int			nflush;
 	bool			flushing;
@@ -201,9 +253,26 @@ struct raidkm_stash {
 	struct xarray		live;
 	/* stripe (member sector >> 3) -> the same, per 4 KiB stripe */
 	struct xarray		live_sh;
+	/*
+	 * write records: member row -> rseq of its newest direct row write's
+	 * record.  A stripe write into the row waits until the floor on
+	 * disk is past it (the row write durable): recovery checks a row
+	 * record by whole-chunk hashes, which a later stripe write in the
+	 * row would change.
+	 */
+	struct xarray		live_rrow;
 	unsigned long		live_prune;
 	wait_queue_head_t	wait;
 	struct work_struct	flush_work;
+	struct work_struct	rec_work;	/* issues waiting row records */
+	struct work_struct	run_work;	/* a flush barrier: sends every open unit */
+	struct work_struct	bretry_work;	/* places st->b_retry's records */
+	struct workqueue_struct	*bwq;		/* late full records off the md
+						 * workers (unbound) */
+	struct list_head	b_retry;	/* late full records with no room
+						 * yet (slock); each holds its
+						 * stripe */
+	struct delayed_work	full_dw;	/* sends units held for stash_full_lazy_us */
 	ktime_t			last_flush;
 	struct delayed_work	lazy;
 	struct workqueue_struct	*wq;
@@ -211,6 +280,11 @@ struct raidkm_stash {
 	bool			stopping;	/* raidkm_stash_free: no more work queued */
 	atomic_t		inflight;	/* ring writes not yet through endio */
 	bool			meta;		/* RAIDKM_LAYOUT_STASH_META */
+	bool			rec;		/* write records (STASH_REC) */
+	bool			start_dirty;	/* dirty when assembled: a
+						 * read-only start's recovery runs
+						 * later, after md may have called a
+						 * no-op resync done */
 	struct mutex		start_mutex;
 
 	atomic64_t		stripes;	/* stripe writes stashed */
@@ -221,8 +295,35 @@ struct raidkm_stash {
 	atomic64_t		rec_found;
 	atomic64_t		rec_applied_new;
 	atomic64_t		rec_applied_old;
+	atomic64_t		rec_applied_mixed;	/* v 3: parities at both versions */
 	atomic64_t		rec_unsolved;
 	atomic64_t		rec_ignored;
+	atomic64_t		rec_only;	/* stripe records without data */
+	atomic64_t		intents;	/* two-phase: intent records */
+	atomic64_t		late_b;		/* full records placed after the writes */
+	atomic64_t		old_pre;	/* old hashes taken at read completion, used */
+	atomic64_t		old_pre_bad;	/* TEST verify: such a hash was stale */
+	atomic_t		n_acked_early;	/* acked early, not yet released */
+	atomic64_t		rrow_waits;	/* stripe writes that waited for a row record's floor */
+	atomic64_t		rescued;	/* idle stripes with bios given one more pass
+						 * (do_release_stripe; 0 expected) */
+	atomic64_t		b_retries;	/* ... that found no room then */
+	atomic64_t		rec_intent_torn;	/* recovery: an intent alone */
+	atomic64_t		row_recs;	/* row records */
+	atomic64_t		rec_torn;	/* recovery: torn stripes settled */
+	atomic64_t		rec_rows_whole;	/* recovery: row records, row whole */
+	atomic64_t		rec_rows_torn;	/* recovery: row records, settled */
+
+	/*
+	 * Stash devices (prototype, stash_test_ext): every record and its
+	 * stash data go to each of these instead of the members' rings.
+	 * Their rings are st->ring[ext0 + e]; write side only, recovery
+	 * does not read them yet.
+	 */
+	int			next;
+	int			ext0;
+	struct file		*ext_file[RK_STASH_MAXEXT];
+	bool			ext_failed[RK_STASH_MAXEXT];
 
 	/* the metadata-row map (stash-meta) */
 	bool			map_on;
@@ -253,20 +354,60 @@ struct rk_stash_fix {
 	struct rk_stash_ent	e[RK_STASH_MAXDISKS];
 	/* the new data of a written column, by gidx; NULL: not available */
 	void			*stash[RK_STASH_MAXDISKS];
+	/*
+	 * Columns the record does not name, by gidx (rk_stash_expect):
+	 * xmode 0 = untouched since every live record (disk is right),
+	 * 1 = an older live record wrote it: disk must hash to xh, else
+	 * xstash (that record's stash data) if there, else unknown,
+	 * 2 = unknown (a live row write's chunk is not on disk).
+	 */
+	u8			xmode[RK_STASH_MAXDISKS];
+	u64			xh[RK_STASH_MAXDISKS];
+	void			*xstash[RK_STASH_MAXDISKS];
+	/* a written column without an old hash (RCW): its old version from
+	 * the live record before */
+	bool			xold_on[RK_STASH_MAXDISKS];
+	u64			xold[RK_STASH_MAXDISKS];
+	/* an intent alone (no entries): the present parities are taken as
+	 * they are on disk, so a spare one checks the stripe */
+	bool			intent;
 };
 
 sector_t raidkm_stash_reserve_sectors(int layout);
 int raidkm_stash_init(struct r5conf *conf);
 void raidkm_stash_free(struct r5conf *conf);
 int raidkm_stash_start(struct r5conf *conf);
+int raidkm_stash_prelist(struct r5conf *conf);
+bool raidkm_stash_rec_start_ok(struct r5conf *conf);
 int raidkm_stash_start_wait(struct r5conf *conf);
 int raidkm_stash_write_stripe(struct r5conf *conf, struct stripe_head *sh);
+void raidkm_stash_batch_tail(struct r5conf *conf, struct stripe_head **batch,
+			     int n);
 void raidkm_stash_run(struct r5conf *conf);
 void raidkm_stash_stripe_check_done(struct stripe_head *sh);
+bool raidkm_stash_ack_wait(struct stripe_head *sh);
+bool raidkm_stash_issue_md(void);
+bool raidkm_stash_old_at_read(void);
+bool raidkm_stash_test_pre_verify(void);
+bool raidkm_stash_park_busy(struct stripe_head *sh);
+bool raidkm_stash_park_idle_done(struct stripe_head *sh);
+struct list_head *raidkm_stash_park_list(struct r5conf *conf);
+/* raid_km.c: a unit of a no-reference record is on disk */
+bool raidkm_stash_kick_dec(struct stripe_head *sh, atomic_t *ctr,
+			   bool stashed);
+int raidkm_stash_flush_barrier(struct r5conf *conf, struct bio *bi);
 void raidkm_stash_quiesce(struct r5conf *conf, int quiesce);
+bool raidkm_stash_parked(struct r5conf *conf);
+void raidkm_stash_quiesce_kick(struct r5conf *conf);
 bool raidkm_stash_row_live(struct r5conf *conf, u64 row);
 bool raidkm_stash_stripe_live(struct r5conf *conf, sector_t sector);
 bool raidkm_stash_hold_data(struct stripe_head *sh);
+bool raidkm_stash_rec_on(struct r5conf *conf);
+struct rk_stash_sst *raidkm_stash_row_record(struct r5conf *conf,
+					     sector_t msect, int k, int m,
+					     const int *member, const u64 *hash);
+void raidkm_stash_row_record_done(struct r5conf *conf,
+				  struct rk_stash_sst *sst);
 ssize_t raidkm_stash_show(struct r5conf *conf, char *page);
 int raidkm_stash_map_defer(struct r5conf *conf, struct bio *bi);
 int raidkm_stash_map_seed(struct r5conf *conf, const char *page, size_t len);
@@ -278,13 +419,22 @@ u32 raidkm_crc32c_buf(const void *buf, unsigned int len);
 /* a block's version (rk_stash_ent): xxh64, never a CRC */
 #include <linux/xxhash.h>
 #define RK_STASH_HSEED	0x9e3779b97f4a7c15ULL
+extern bool raidkm_stash_test_nohash;	/* TEST ONLY: measures the hash cost */
 static inline u64 raidkm_stash_hash(const void *buf, size_t len)
 {
+	if (unlikely(READ_ONCE(raidkm_stash_test_nohash)))
+		return 0;
 	return xxh64(buf, len, RK_STASH_HSEED);
 }
 
 /* raid_km.c: solve and write one stripe from its record; 1 = new version,
- * 2 = old version, 0 = not solvable, -errno */
+ * 2 = old version, 3 = mixed (an old parity moved to the new version by
+ * the write's delta), 0 = not solvable, -errno */
+bool raidkm_stash_mixed_ok(void);
 int raidkm_stash_apply(struct r5conf *conf, struct rk_stash_fix *fx);
+/* raid_km.c: write records, a torn stripe or row made consistent again:
+ * 0, 1 = fewer than k columns readable, -errno */
+int raidkm_stash_settle(struct r5conf *conf, sector_t s, unsigned int sectors,
+			const int *member);
 
 #endif

@@ -509,6 +509,54 @@ tools/raidkm-stash-seed.sh /dev/md70      # superblocks, GDT, bitmaps, inode tab
 grep -o 'map [a-z]* rpb [0-9]* map_bits [0-9]*' /sys/block/md70/md/rk_stash
 ```
 
+#### All parity missing after a crash: the intent log (`--intent-log`, experimental)
+
+With m members missing at a dirty start (two dark racks on 8+2), no parity
+is left to check a row with, so the lost list refuses the start.  The intent
+log makes that start possible: before any write or discard goes to the
+members, a small entry (array range, length) goes to 1-4 log devices, and it
+dies once the write has returned (and, with volatile member caches, a member
+flush has followed).  At a dirty start raidkm lists the missing members'
+blocks of every stripe a live entry touches, rewrites the present parity of
+those stripes from their data, and knows every other row is whole.  Nothing
+is told apart by hash or by elimination: a stripe in the log is listed, the
+rest is consistent.
+
+```sh
+# three small devices, one per rack (64 MiB or more each; a partition is fine)
+mdadm --create /dev/md70 --level=raidkm --parity-count=2 --layout=rotating \
+      --raid-devices=10 --bitmap=internal --lost-list=stash-meta \
+      --intent-log=/dev/disk/by-partlabel/il-r1,/dev/disk/by-partlabel/il-r2,/dev/disk/by-partlabel/il-r3 \
+      /dev/nvme{0..9}n1
+# an existing array (stopped): add it at assembly
+mdadm --assemble /dev/md70 --update=intent-log --intent-log=<the same list> /dev/nvme{0..9}n1
+# every start names the devices (or: intent-log=<list> on the mdadm.conf ARRAY line)
+mdadm --assemble --run /dev/md70 --intent-log=<the same list> <members>
+```
+
+- The devices get a header (array UUID, the log's nonce); a device that is
+  not this array's log is left out, and the array starts on the others.  A
+  start needs only one log device that was current: two dark racks may take
+  two of the three.
+- Which devices are current is kept on the members (the lost list).  A log
+  device that fails a write stops being current before the write counts;
+  with none left the log goes off and writes go on without it.  A start
+  without the log devices records, before its first write, that the log is
+  no longer current: a later dirty start with m missing is refused until the
+  log is current again -- from the next start with its devices if the array
+  is clean then, else once that start's resync has finished.  A start that
+  is refused records nothing: name the devices and start again.
+- Cost: one small FUA write per group of writes to every log device; on
+  partitions of member drives (one per rack) rand-4K at 0.97-1.03x of stock
+  with rk_batch_flush, fsync 0.92-0.99x (GCP, 2026-11-29).
+- What it gives up: every block of a stripe in the log is listed, finished
+  writes included: about the stripes in flight (PLP members) or the last
+  il_flush_ms of writes (volatile caches) read `EIO` until a rack returns.
+  Never wrong data.
+- Not with a declustered layout, not during a reshape (refused), not for
+  REQ_NOWAIT writes.  `md/rk_lost` shows the log's state at a start in the
+  kernel log ("intent log ... live entries ... stripes settled").
+
 > **The exposure window is the thing to shorten.** A classic rebuild funnels
 > every reconstructed byte onto the one replacement disk, so rebuild time is
 > capped by a single disk's write speed no matter how wide the array — and the

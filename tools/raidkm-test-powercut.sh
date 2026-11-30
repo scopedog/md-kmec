@@ -74,6 +74,8 @@
 #   PC_CUTS          cuts per run                          (default 4)
 #   PC_MODES         replay modes                          (default "mark flush cache")
 #   PC_DEGRADED      1 = also assemble without a member    (default 1)
+#   PC_MISSING       members left out of that start        (default 1; 2 with
+#                    write records, --lost-list=...+rec: the two-rack case)
 #   PC_FORCE_DIRTY   1 = when md refuses the dirty degraded start, force it
 #                    (start_dirty_degraded=1) and judge that too (default 1)
 #   PC_SECONDS_MAX   max seconds between cuts              (default 4)
@@ -148,6 +150,7 @@ PC_ITER="${PC_ITER:-3}"
 PC_CUTS="${PC_CUTS:-4}"
 PC_MODES="${PC_MODES:-mark flush cache}"
 PC_DEGRADED="${PC_DEGRADED:-1}"
+PC_MISSING="${PC_MISSING:-1}"
 PC_SECONDS_MAX="${PC_SECONDS_MAX:-4}"
 PC_SEED="${PC_SEED:-$(date +%s)}"
 PC_SCENARIOS="${PC_SCENARIOS:-healthy rebuild}"
@@ -239,6 +242,10 @@ else
 	fi
 fi
 rk_load_modules || exit 1
+# PC_PARAMS="name=value ...": raidkm module parameters for this run (set after the load)
+for kv in ${PC_PARAMS:-}; do
+	echo "${kv#*=}" | sudo tee /sys/module/raidkm/parameters/${kv%%=*} >/dev/null || { echo "cannot set $kv"; exit 1; }
+done
 sudo modprobe md_mod 2>/dev/null
 
 # The discard knobs are module parameters: set for this run, put back on exit.
@@ -615,7 +622,11 @@ pc_check_cut() {	# pc_check_cut <tag> <mark> <mode> <cut> <seed>
 	tag="$1"
 	devs=($(pc_replay "$2" "$3" "$5")) || { rk_fail "$tag: replay"; return; }
 	miss=$(( RANDOM % PC_N ))
-	sub=(); for i in "${!devs[@]}"; do [ "$i" = "$miss" ] || sub+=("${devs[$i]}"); done
+	while [ $(echo $miss | wc -w) -lt "$PC_MISSING" ]; do
+		i=$(( RANDOM % PC_N ))
+		[[ " $miss " == *" $i "* ]] || miss="$miss $i"
+	done
+	sub=(); for i in "${!devs[@]}"; do [[ " $miss " == *" $i "* ]] || sub+=("${devs[$i]}"); done
 	if [ "$PC_LOST" = 1 ]; then
 		# the lost list: the start must go, and nothing it serves be wrong
 		if ! pc_assemble_degraded "${sub[@]}"; then
@@ -656,7 +667,10 @@ pc_check_cut() {	# pc_check_cut <tag> <mark> <mode> <cut> <seed>
 		# the member comes back with its data: what was listed is
 		# restored from it, and nothing may read as an error now
 		if [ "$cnt" -gt 0 ]; then
-			sudo "$MDADM" "$MD" --re-add "${devs[$miss]}" >/dev/null 2>&1
+			for i in $miss; do
+				sudo "$MDADM" "$MD" --re-add "${devs[$i]}" >/dev/null 2>&1
+				rk_wait_idle
+			done
 			rk_wait_idle
 			if pc_verify "$4" "$tag" >/dev/null; then
 				rk_pass "$tag: member $miss re-added: $cnt block(s) restored, oracle clean with no read error"
@@ -837,6 +851,10 @@ pc_run() {	# pc_run <scenario> <iter>
 }
 
 [ "${PC_LEVEL:-raidkm}" = 6 ] && { PC_M=2; PC_N=$((PC_K + 2)); PC_LAYOUT="stock raid6"; sudo modprobe raid456; }
+if ! [[ "$PC_MISSING" =~ ^[0-9]+$ ]] || [ "$PC_MISSING" -lt 1 ] || [ "$PC_MISSING" -gt "$PC_M" ]; then
+	echo "PC_MISSING=$PC_MISSING: must be 1..$PC_M (the members a start may miss)" >&2
+	exit 2
+fi
 echo "==== raidkm power-cut: $PC_K+$PC_M ($PC_LAYOUT) chunk ${CHUNK_KB}K, ${PC_MEMBER_MB} MiB members, seed $PC_SEED ${PC_CREATE_EXTRA:+($PC_CREATE_EXTRA)}$([ "$PC_DISCARD" != 0 ] && echo " discards $PC_DISCARD (members $PC_DISCARD_MEMBERS)")$([ "$PC_CSUM_NEG" = 1 ] && echo " CSUM NEG CONTROL") ===="
 sudo mkdir -p "$PC_DIR"
 PC_BLOCKS_SET="${PC_BLOCKS:-}"

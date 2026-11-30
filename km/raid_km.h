@@ -123,6 +123,12 @@ static inline bool is_raid6_math(int level)
 #define RAIDKM_LAYOUT_LOST	0x2000
 #define RAIDKM_LAYOUT_STASH	0x4000	/* lost list stash mode (needs LOST) */
 #define RAIDKM_LAYOUT_STASH_META 0x8000	/* the stash for metadata writes only */
+/* write records (needs STASH, never with DCL, whose fields share bits 16-30):
+ * every write leaves a stash record, so a dirty start may miss m members */
+#define RAIDKM_LAYOUT_STASH_REC	0x00010000
+/* intent log (needs LOST, never with DCL): its devices are given at assembly
+ * (mdadm --intent-log, md/raid_km-intent.c) */
+#define RAIDKM_LAYOUT_INTENT	0x00020000
 #define RAIDKM_LAYOUT_DCL_G(l)	(((l) >> 16) & 0xff)
 #define RAIDKM_LAYOUT_DCL_S(l)	(((l) >> 24) & 0x7f)
 /* bits [30:16] carry g and the spare-column count, valid ONLY with DCL set */
@@ -131,7 +137,8 @@ static inline bool is_raid6_math(int level)
 #define RAIDKM_LAYOUT_KNOWN	(RAIDKM_LAYOUT_M_MASK | RAIDKM_LAYOUT_ROTATING | \
 				 RAIDKM_LAYOUT_CSUM | RAIDKM_LAYOUT_ROWMAP | \
 				 RAIDKM_LAYOUT_SNAP | RAIDKM_LAYOUT_LOST | \
-				 RAIDKM_LAYOUT_STASH | RAIDKM_LAYOUT_STASH_META)
+				 RAIDKM_LAYOUT_STASH | RAIDKM_LAYOUT_STASH_META | \
+				 RAIDKM_LAYOUT_STASH_REC | RAIDKM_LAYOUT_INTENT)
 
 static inline int raidkm_layout_m(int layout)
 {
@@ -372,6 +379,7 @@ struct stripe_head {
 	short			hash_lock_index;
 	int			cpu;
 	int			bm_seq;		/* sequence number for bitmap flushes */
+	u64			il_seq;		/* intent log: newest entry of its writes (raid_km-intent.c) */
 	struct r5conf		*raid_conf;
 	struct r5worker_group	*group;
 
@@ -565,6 +573,9 @@ enum r5dev_flags {
 				 * the block before this write (RMW read it) */
 	R5_StashRec,		/* raidkm stash: in the stashed write's record,
 				 * its write not yet complete */
+	R5_StashOldPre,		/* raidkm stash: dev->stash_old was taken where
+				 * the block's read completed; good until the
+				 * page changes (raid_run_ops drops it) */
 };
 
 /*
@@ -644,6 +655,13 @@ enum {
 	STRIPE_STASHING,	/* stash mode: its stash is being written */
 	STRIPE_STASHED,		/* stash mode: stash on disk, parity then data */
 	STRIPE_STASH_WAIT,	/* stash mode: waits for ring room */
+	STRIPE_STASH_PARKED,	/* stash mode: idle, its record still in flight (raidkm_stash_kick_dec) */
+	STRIPE_STASH_GATED,	/* stash mode: this pass waits for its record: parks, HANDLE or not */
+	STRIPE_STASH_INTENT_DUE, /* stash mode: its intent goes out after the batch's bios (raidkm_stash_batch_tail) */
+	STRIPE_STASH_B_DUE,	/* stash mode: its full record goes out after the batch's bios */
+	STRIPE_IL_WAIT,		/* intent log: member writes held until its entry is durable (conf->il_list) */
+	STRIPE_LOST_PARK,	/* lost list: held until its row is checked
+				 * (raidkm_lost_stripe_park) */
 };
 
 #define STRIPE_EXPAND_SYNC_FLAGS \
@@ -951,6 +969,7 @@ struct r5conf {
 	struct list_head	hold_list; /* preread ready stripes */
 	struct list_head	delayed_list; /* stripes that have plugged requests */
 	struct list_head	bitmap_list; /* stripes delaying awaiting bitmap update */
+	struct list_head	il_list;     /* stripes whose writes wait for their intent entry */
 	struct bio		*retry_read_aligned; /* currently retrying aligned bios   */
 	unsigned int		retry_read_offset; /* sector offset into retry_read_aligned */
 	struct bio		*retry_read_aligned_list; /* aligned bios retry list  */
@@ -1201,6 +1220,7 @@ struct r5conf {
 	struct raidkm_rowmap	*rowmap;	/* RAIDKM_LAYOUT_ROWMAP, else NULL */
 	struct raidkm_lost	*lost;		/* RAIDKM_LAYOUT_LOST, else NULL */
 	struct raidkm_stash	*stash;		/* RAIDKM_LAYOUT_STASH, else NULL */
+	struct rk_il		*il;		/* intent log (mdadm --intent-log), else NULL */
 	struct raidkm_snap	*snap;		/* native snapshots (LAYOUT_SNAP) */
 	struct raidkm_csum_cache *csum;	/* demand-paged region-page cache;
 					 * non-NULL == native checksum on */

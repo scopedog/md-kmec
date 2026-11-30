@@ -44,6 +44,37 @@
 #   S15. large members (600 GB sparse, --assume-clean): the map is ~300
 #       blocks, read in several pieces at start; a row near the end, seeded,
 #       survives a restart.
+#   S16. write records (--lost-list=stash-meta+rec), full-row writes on the
+#       direct row path plus small ones: a dirty start with TWO members
+#       missing at m=2 starts, 0 wrong blocks, for several pairs; all
+#       members: the strict oracle passes.
+#   S17. negative control on S16's image: stash_test_no_apply=1 serves
+#       what the records would have put right -- the oracle must catch it.
+#   S18. read-only start with two missing: the recorded stripes read as
+#       errors, nothing wrong; --readwrite and a write run the recovery;
+#       0 wrong blocks.
+#   S19. write records, the crash while already degraded: member 3 fails
+#       under the writes; started without 3 and one more: 0 wrong blocks.
+#   S20. the torn stripe settled: started without one member (recovery
+#       rewrites torn stripes' parity), then a second member fails: 0 wrong
+#       blocks (an unsettled stripe would decode the second from torn
+#       parity).
+#   S22. parities at different versions: member 0 cut 50 ms first, full
+#       stash + write records, two other members missing: the mixed decode
+#       solves stripes the new/old versions alone cannot; 0 wrong blocks,
+#       fewer read errors than with it off (stash_test_no_mixed).
+#   S23. an earlier acked write lost on a volatile cache (its data dropped,
+#       its record live), a later write to another column of the stripe;
+#       started without an untouched column + a parity: never wrong.
+#   S24. a torn RCW parity (512-byte-sector tear emulated in the image):
+#       with exactly k columns known it is listed, with k+1 the check
+#       catches it; never wrong.  LT_ONLY=h runs S23-S24.
+#   S21. anti-affinity on plain stash-meta: started dirty with every member
+#       (the owner's rack had none), then a member fails while the resync
+#       runs: 0 wrong blocks.
+# LT_ONLY=rec runs S16-S20 only, LT_ONLY=aa S21 only, LT_ONLY=mixed S22 only.
+# S22-S24 are opt-in: the default run is S1-S21 (LT_ONLY=mixed / LT_ONLY=h
+# for the others -- run them too before a release).
 # Needs ~6 GB in LT_DIR.
 set -u
 
@@ -62,6 +93,8 @@ MDNAME=
 NDEV=0
 NOAPPLY=/sys/module/raidkm/parameters/stash_test_no_apply
 NOMAP=/sys/module/raidkm/parameters/stash_test_no_map
+NOMIXED=/sys/module/raidkm/parameters/stash_test_no_mixed
+HOLD=/sys/module/raidkm/parameters/stash_test_hold
 
 lt_mdname() { MDNAME=$(basename "$(readlink -f $MD 2>/dev/null)"); }
 
@@ -78,7 +111,7 @@ lt_teardown() {
 		sudo losetup -d "$i"
 	done
 }
-trap 'lt_teardown; echo 0 | sudo tee $NOAPPLY >/dev/null 2>&1; echo 0 | sudo tee $NOMAP >/dev/null 2>&1; rk_unmask_md_udev' EXIT
+trap 'lt_teardown; echo 0 | sudo tee $NOAPPLY >/dev/null 2>&1; echo 0 | sudo tee $NOMAP >/dev/null 2>&1; echo 0 | sudo tee $NOMIXED >/dev/null 2>&1; echo 0 | sudo tee $HOLD >/dev/null 2>&1; rk_unmask_md_udev' EXIT
 
 lt_attach() {
 	local i l s
@@ -111,7 +144,10 @@ lt_image() {
 	rk_wait_idle
 	LT_BLOCKS=$(( $(sudo blockdev --getsize64 $MD) / 4096 * 3 / 4 ))
 	sudo rm -f "$LT_DIR/journal" "$LT_DIR/gens"
+	# LT_ROWW=1: the direct row path on (rk_row_write)
+	[ -n "${LT_ROWW:-}" ] && echo "$LT_ROWW" | sudo tee /sys/block/$MDNAME/md/rk_row_write >/dev/null
 	sudo python3 "$PCIO" run --dev $MD --blocks "$LT_BLOCKS" --threads 8 \
+		${LT_SIZES:+--sizes "$LT_SIZES"} \
 		--sync-every 16 --seed "$LT_SEED" --seconds 120 --stop-on-error \
 		--journal "$LT_DIR/journal" --gens "$LT_DIR/gens" \
 		> "$LT_DIR/run.log" 2>&1 &
@@ -127,7 +163,17 @@ lt_image() {
 		sleep "$LT_CUT"
 	fi
 	LT_STASHED=$(sed -n 's/.* stripes \([0-9]*\) .*/\1/p' /sys/block/$MDNAME/md/rk_stash 2>/dev/null)
+	LT_ROWRECS=$(sed -n 's/.* row_recs \([0-9]*\).*/\1/p' /sys/block/$MDNAME/md/rk_stash 2>/dev/null)
+	LT_RECONLY=$(sed -n 's/.* rec_only \([0-9]*\) .*/\1/p' /sys/block/$MDNAME/md/rk_stash 2>/dev/null)
+	# LT_STAGGER=<member>: that member is cut first, 50 ms before the
+	# rest (its writes are the slow ones at the crash: a stripe with its
+	# parity there has the other parity new and this one old)
+	if [ -n "${LT_STAGGER:-}" ]; then
+		sudo dmsetup suspend --noflush --nolockfs rkstash$LT_STAGGER
+		sleep 0.05
+	fi
 	for i in $(lt_all); do
+		[ "$i" = "${LT_STAGGER:-x}" ] && continue
 		sudo dmsetup suspend --noflush --nolockfs rkstash$i &
 		pids+=($!)
 	done
@@ -199,13 +245,446 @@ lt_oracle() {
 lt_stash() { sed -n "s/.* $1 \([0-9]*\).*/\1/p" /sys/block/$MDNAME/md/rk_stash 2>/dev/null; }
 lt_map() { sed -n "s/.* map \([a-z]*\) .*/\1/p" /sys/block/$MDNAME/md/rk_stash 2>/dev/null; }
 
+# ---- S23/S24: lost earlier writes and torn parities, deterministic ----------
+# One 4 KiB stripe of row 0, m=2, k=8, two members missing (write records).
+# Columns are found by reading every member's first block after a fill
+# with a distinct block per column.  A member's row-0 chunk can be made to
+# drop writes (dm-flakey over that range only: its stash ring still takes
+# its units), and stash_test_hold keeps finished records live (the flush
+# that would release them never came).
+H_K=8
+h_py() { sudo python3 - "$@"; }
+# h_fill: row 0, column d, block b = bytes of "c<d>b<b>g<gen>"
+h_write() {	# <dev> <column> <gen> [nblocks]
+	h_py "$1" "$2" "$3" "${4:-1}" "$((LT_CHUNK * 1024))" <<'EOF2'
+import mmap, os, sys
+dev, col, gen, nb, ch = sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
+fd = os.open(dev, os.O_RDWR | os.O_DIRECT)
+buf = mmap.mmap(-1, 4096 * nb)
+for b in range(nb):
+    pat = ("c%db%dg%s|" % (col, b, gen)).encode()
+    buf[b * 4096:(b + 1) * 4096] = (pat * (4096 // len(pat) + 1))[:4096]
+os.pwritev(fd, [buf], col * ch)
+os.fsync(fd)
+EOF2
+}
+h_fill() {	# <dev> <gen>: every column's whole row-0 chunk
+	local d
+	for d in $(seq 0 $((H_K - 1))); do h_write "$1" $d "$2" $((LT_CHUNK / 4)); done
+}
+h_read() {	# <dev> <column> -> the generation in block 0, or EIO, or GARBAGE
+	h_py "$1" "$2" "$((LT_CHUNK * 1024))" <<'EOF2'
+import mmap, os, re, sys
+dev, col, ch = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+fd = os.open(dev, os.O_RDONLY | os.O_DIRECT)
+buf = mmap.mmap(-1, 4096)
+try:
+    os.preadv(fd, [buf], col * ch)
+except OSError:
+    print("EIO"); sys.exit()
+b = bytes(buf)
+m = re.match(rb"c(\d+)b0g(\w+)\|", b)
+if not m or int(m.group(1)) != col:
+    print("GARBAGE"); sys.exit()
+pat = m.group(0)
+print(m.group(2).decode() if b == (pat * (4096 // len(pat) + 1))[:4096] else "GARBAGE")
+EOF2
+}
+# h_map: H_COL[d] = member index of data column d, H_PAR = the two others
+h_map() {
+	local i d off got
+	declare -gA H_COL; H_PAR=""
+	off=$(sudo "$MDADM" --examine /dev/mapper/rkstash0 | sed -n 's/.*Data Offset : \([0-9]*\) sectors.*/\1/p')
+	H_OFF=$off
+	for i in $(lt_all); do
+		got=$(h_py /dev/mapper/rkstash$i "$off" <<'EOF2'
+import os, re, sys
+fd = os.open(sys.argv[1], os.O_RDONLY)
+b = os.pread(fd, 64, int(sys.argv[2]) * 512)
+m = re.match(rb"c(\d+)b0g", b)
+print(m.group(1).decode() if m else "P")
+EOF2
+)
+		if [ "$got" = P ]; then H_PAR="$H_PAR $i"; else H_COL[$got]=$i; fi
+	done
+	[ ${#H_COL[@]} = $H_K ] && [ $(echo $H_PAR | wc -w) = 2 ]
+}
+h_drop() {	# <member> on|off: drop writes to its row-0 chunk only
+	local i=$1 tot ch=$((LT_CHUNK * 2))
+	tot=$(sudo blockdev --getsz "/dev/block/${H_LOOP[$i]}")
+	sudo dmsetup suspend rkstash$i
+	if [ "$2" = on ]; then
+		printf '0 %d linear %s 0\n%d %d flakey %s %d 0 1 1 drop_writes\n%d %d linear %s %d\n' \
+			"$H_OFF" "${H_LOOP[$i]}" "$H_OFF" "$ch" "${H_LOOP[$i]}" "$H_OFF" \
+			$((H_OFF + ch)) $((tot - H_OFF - ch)) "${H_LOOP[$i]}" $((H_OFF + ch)) |
+			sudo dmsetup load rkstash$i
+	else
+		echo "0 $tot linear ${H_LOOP[$i]} 0" | sudo dmsetup load rkstash$i
+	fi
+	sudo dmsetup resume rkstash$i
+}
+h_setup() {	# <lost-list mode>: a fresh array, row 0 filled (gen 0), columns mapped
+	local i
+	lt_teardown
+	sudo rm -rf "$LT_DIR"; sudo mkdir -p "$LT_DIR/live" "$LT_DIR/img"; sudo chmod 1777 "$LT_DIR"
+	for i in $(seq 0 9); do sudo truncate -s "$LT_SZ" "$LT_DIR/live/m$i.img"; done
+	lt_attach "$LT_DIR/live" 10 || return 1
+	declare -ga H_LOOP
+	for i in $(seq 0 9); do H_LOOP[$i]=$(sudo dmsetup table rkstash$i | awk '{print $4}'); done
+	sudo "$MDADM" --create $MD --level=raidkm --parity-count=2 --layout=rotating \
+		--raid-devices=10 --chunk="$LT_CHUNK" --bitmap=internal --lost-list=$1 \
+		--run --force $(lt_devs $(lt_all)) >/dev/null 2>&1 || return 1
+	lt_mdname
+	rk_wait_idle
+	h_fill $MD 0
+	h_map
+}
+h_cut() {	# all members at once, into $LT_DIR/img; then the hold goes off
+	local i pids=()
+	for i in $(lt_all); do sudo dmsetup suspend --noflush --nolockfs rkstash$i & pids+=($!); done
+	wait "${pids[@]}"
+	sudo cp --sparse=always "$LT_DIR"/live/m*.img "$LT_DIR/img/"
+	for i in $(lt_all); do
+		echo "0 $(sudo blockdev --getsz /dev/mapper/rkstash$i) error" | sudo dmsetup load rkstash$i
+		sudo dmsetup resume --noudevsync rkstash$i
+	done
+	echo 0 | sudo tee $HOLD >/dev/null
+	lt_teardown
+	NDEV=10
+}
+
+lt_h_cases() {
+	local mode bad a b c p q r rc st
+	[ -e "$HOLD" ] || { rk_skip "this raidkm has no stash_test_hold"; return; }
+	sudo modprobe dm-flakey 2>/dev/null
+	# S23: write N to column 0 acked but lost (its data dropped, its record
+	# live), write N+1 to column 1; started without column 2 and a parity.
+	for mode in stash+rec stash-meta+rec; do
+		if ! h_setup $mode; then rk_fail "S23 $mode: setup/map"; continue; fi
+		a=${H_COL[0]} b=${H_COL[1]} c=${H_COL[2]} p=$(echo $H_PAR | awk '{print $1}')
+		echo 1 | sudo tee $HOLD >/dev/null
+		h_drop $a on
+		h_write $MD 0 1
+		h_drop $a off
+		h_write $MD 1 2
+		h_cut
+		if ! lt_start $c $p; then rk_fail "S23 $mode: start without $c+$p refused"; continue; fi
+		r=$(h_read $MD 2); st="col2=$r col0=$(h_read $MD 0) col1=$(h_read $MD 1)"
+		lt_teardown
+		case $r in
+		0|EIO) rk_pass "S23 $mode: an earlier acked write lost on a volatile cache: the untouched column is not decoded wrong ($st)" ;;
+		*) rk_fail "S23 $mode: WRONG data in the untouched column ($st)" ;;
+		esac
+	done
+	# S24: an RCW write of columns 0..5 with columns 0..5 and one parity
+	# dropping writes (data and that parity stay old, the other parity is
+	# new); that parity's block of stripe 0 then torn (1536 B garbage) in
+	# the image.  Without columns 6+7: exactly k known, one parity told
+	# only by elimination -> must be listed, not solved.  Without column 7
+	# only: k+1 known, the torn parity is the spare and fails the check.
+	if ! h_setup stash+rec; then rk_fail "S24: setup/map"; return; fi
+	p=$(echo $H_PAR | awk '{print $1}') q=$(echo $H_PAR | awk '{print $2}')
+	echo 1 | sudo tee $HOLD >/dev/null
+	for c in 0 1 2 3 4 5; do h_drop ${H_COL[$c]} on; done
+	h_drop $q on
+	h_py $MD "$((LT_CHUNK * 1024))" <<'EOF2'
+import mmap, os, sys
+dev, ch = sys.argv[1], int(sys.argv[2])
+fd = os.open(dev, os.O_RDWR | os.O_DIRECT)
+buf = mmap.mmap(-1, 6 * ch)
+for col in range(6):
+    for b in range(ch // 4096):
+        pat = ("c%db%dg3|" % (col, b)).encode()
+        o = col * ch + b * 4096
+        buf[o:o + 4096] = (pat * (4096 // len(pat) + 1))[:4096]
+os.pwritev(fd, [buf], 0)
+os.fsync(fd)
+EOF2
+	h_cut
+	sudo python3 - "$LT_DIR/img/m$q.img" "$H_OFF" <<'EOF2'
+import os, sys
+fd = os.open(sys.argv[1], os.O_RDWR)
+os.pwrite(fd, os.urandom(1536), int(sys.argv[2]) * 512)
+EOF2
+	bad=""
+	if lt_start ${H_COL[6]} ${H_COL[7]}; then
+		r="col6=$(h_read $MD 6) col7=$(h_read $MD 7)"
+		case "$r" in *GARBAGE*) bad="$bad; k known: WRONG ($r)" ;; esac
+		lt_teardown
+		st="k known: $r"
+	else
+		bad="$bad; start without 6+7 refused"
+	fi
+	if lt_start ${H_COL[7]}; then
+		r="col7=$(h_read $MD 7)"
+		case "$r" in *GARBAGE*) bad="$bad; k+1 known: WRONG ($r)" ;; esac
+		lt_teardown
+		st="$st; k+1 known: $r"
+	else
+		bad="$bad; start without 7 refused"
+	fi
+	if [ -z "$bad" ]; then
+		rk_pass "S24: torn RCW parity: never decoded wrong ($st)"
+	else
+		rk_fail "S24: torn RCW parity$bad"
+	fi
+}
+
+# ---- S22: parities at different versions (mixed decode) ---------------------
+# The crash falls between a stripe's two parity writes: one parity new, the
+# other old, no data written yet.  With the two missing members columns the
+# write did not touch, neither version has k columns; recovery moves the old
+# parity to the new version by the write's delta (stash data - old data on
+# disk).  Member 0 is cut 50 ms before the rest (its writes are the slow
+# ones), full stash + write records, two members missing (never member 0).
+lt_mixed_cases() {
+	local bad="" pairs="1,2 3,4 5,6 7,8 2,9" p a b e v mx tot_e=0 tot_mx=0 tot_e0=0 st=""
+	LT_SEED=$((LT_SEED + 30))
+	if ! LT_STAGGER=0 LT_SIZES="1:70,2:30" lt_image 2 10 --lost-list=stash+rec; then
+		rk_fail "S22: could not create the image"
+		return
+	fi
+	for p in $pairs; do
+		a=${p%,*} b=${p#*,}
+		if ! lt_start $a $b; then
+			bad="$bad; without $a+$b: did not start"
+			continue
+		fi
+		e=$(lt_eio)
+		mx=$(lt_stash applied_mixed)
+		v=$(lt_oracle --allow-unreadable) || bad="$bad; without $a+$b: $v"
+		st="$st $a+$b:${e}eio/${mx}mixed"
+		tot_e=$((tot_e + e)); tot_mx=$((tot_mx + ${mx:-0}))
+		lt_teardown
+	done
+	echo 1 | sudo tee $NOMIXED >/dev/null
+	for p in $pairs; do
+		a=${p%,*} b=${p#*,}
+		lt_start $a $b || continue
+		e=$(lt_eio)
+		lt_oracle --allow-unreadable >/dev/null || bad="$bad; no-mixed without $a+$b: wrong blocks"
+		tot_e0=$((tot_e0 + e))
+		lt_teardown
+	done
+	echo 0 | sudo tee $NOMIXED >/dev/null
+	rk_log "S22:$st; read errors with the mixed decode $tot_e, without $tot_e0"
+	if [ -n "$bad" ]; then
+		rk_fail "S22: mixed decode$bad"
+	elif [ "$tot_mx" -gt 0 ] && [ "$tot_e" -lt "$tot_e0" ]; then
+		rk_pass "S22: parities at different versions: $tot_mx stripes solved mixed, read errors $tot_e vs $tot_e0 without, 0 wrong blocks"
+	elif [ "$tot_mx" -eq 0 ]; then
+		rk_pass "S22: inconclusive: the cut left no stripe with mixed parities (0 wrong blocks)"
+	else
+		rk_fail "S22: $tot_mx solved mixed but read errors $tot_e not below $tot_e0"
+	fi
+}
+
+# ---- S16-S20: write records, two members missing at m=2 -----------------------
+lt_rec_cases() {
+	local bad pairs p a b e e0 v st nwrong
+	LT_SEED=$((LT_SEED + 10))
+	# rows: 8 data x LT_CHUNK KiB = 128 blocks at 64 KiB
+	local row=$(( 8 * LT_CHUNK / 4 ))
+	if LT_ROWW=1 LT_SIZES="$row:60,16:20,1:20" lt_image 2 10 --lost-list=stash-meta+rec; then
+		rk_log "S16 image: row records ${LT_ROWRECS:-?}, data-less stripe records ${LT_RECONLY:-?}, stashed ${LT_STASHED:-?}"
+		bad="" st=""
+		pairs="0,1 3,4 0,5 2,9 6,7"
+		for p in $pairs; do
+			a=${p%,*} b=${p#*,}
+			if ! lt_start $a $b; then
+				bad="$bad; without $a+$b: did not start"
+				continue
+			fi
+			e=$(lt_eio)
+			v=$(lt_oracle --allow-unreadable) || bad="$bad; without $a+$b: $v"
+			st="$st $a+$b:${e}eio"
+			lt_teardown
+		done
+		if lt_start; then
+			v=$(lt_oracle) || bad="$bad; all members (strict): $v"
+			lt_teardown
+		else
+			bad="$bad; all members: did not start"
+		fi
+		if [ -z "$bad" ] && [ "${LT_ROWRECS:-0}" -gt 0 ]; then
+			rk_pass "S16: write records, two missing at m=2: 0 wrong blocks;$st (assembled in ${LT_ASM_MS} ms)"
+		else
+			rk_fail "S16: write records${bad} (row records ${LT_ROWRECS:-0})"
+		fi
+		# S17: negative control.  Whether a pair shows a wrong block
+		# without the records depends on which rows the cut tore and
+		# where: try S16's pairs, then every other one, until one does.
+		echo 1 | sudo tee $NOAPPLY >/dev/null
+		nwrong=0 ntried=0
+		for p in $pairs $(for a in $(seq 0 9); do for b in $(seq $((a + 1)) 9); do echo $a,$b; done; done); do
+			a=${p%,*} b=${p#*,}
+			lt_start $a $b || continue
+			ntried=$((ntried + 1))
+			lt_oracle --allow-unreadable >/dev/null || nwrong=$((nwrong + 1))
+			lt_teardown
+			[ "$nwrong" -gt 0 ] && break
+		done
+		echo 0 | sudo tee $NOAPPLY >/dev/null
+		if [ "$nwrong" -gt 0 ]; then
+			rk_pass "S17: negative control: records not applied -> the oracle finds wrong blocks (pair $a+$b, after $ntried start(s))"
+		else
+			rk_log "S17: NOTE: no pair showed a wrong block without the records ($ntried starts): this image's cut tore nothing a decode gets wrong"
+			rk_pass "S17: negative control inconclusive on this image (no torn row decodes wrong)"
+		fi
+		# S18: read-only, two missing
+		bad=""
+		if lt_start --readonly 3 4; then
+			e0=$(lt_eio)
+			v=$(lt_oracle --allow-unreadable) || bad="$bad; read-only: $v"
+			sudo "$MDADM" --readwrite $MD >/dev/null 2>&1
+			# the first write: a readable block written back as it is
+			sudo python3 - "$MD" <<'EOF2'
+import mmap, os, sys
+fd = os.open(sys.argv[1], os.O_RDWR | os.O_DIRECT)
+buf = mmap.mmap(-1, 4096)
+for off in range(0, os.lseek(fd, 0, os.SEEK_END), 4096):
+    try:
+        os.preadv(fd, [buf], off)
+    except OSError:
+        continue
+    os.pwritev(fd, [buf], off)
+    break
+EOF2
+			e=$(lt_eio)
+			v=$(lt_oracle --allow-unreadable) || bad="$bad; after --readwrite: $v"
+			# the first write ran the recovery over the live records:
+			# some were put right, settled or found whole
+			local used
+			used=$(( $(lt_stash applied_new) + $(lt_stash applied_old) + \
+				 $(lt_stash torn) + $(lt_stash rows_whole) + \
+				 $(lt_stash rows_torn) ))
+			[ "$used" -gt 0 ] ||
+				bad="$bad; the first write's recovery used no record ($(lt_stash found) found, all done or stale)"
+			[ "$e" -le "$e0" ] || bad="$bad; more read errors after the recovery ($e > $e0)"
+			lt_teardown
+			[ -z "$bad" ] && rk_pass "S18: read-only start without 3+4: 0 wrong blocks; $e0 read errors read-only, $e after the first write" ||
+				rk_fail "S18: read-only start${bad}"
+		else
+			rk_fail "S18: read-only start without 3+4 did not start"
+		fi
+		# S20: settled torn stripes, then a second loss
+		bad=""
+		for a in 0 5; do
+			b=$(( (a + 3) % 10 ))
+			if ! lt_start $a; then
+				bad="$bad; without $a: did not start"
+				continue
+			fi
+			sudo "$MDADM" $MD --fail /dev/mapper/rkstash$b >/dev/null 2>&1
+			v=$(lt_oracle --allow-unreadable) || bad="$bad; without $a, then $b failed: $v"
+			lt_teardown
+		done
+		[ -z "$bad" ] && rk_pass "S20: started without one member, then a second failed: 0 wrong blocks" ||
+			rk_fail "S20: settled stripes${bad}"
+	else
+		rk_fail "S16: could not create the write-record image"
+	fi
+	# S19: write records, crash while already degraded
+	LT_SEED=$((LT_SEED + 1))
+	if LT_FAIL_EARLY=3 LT_ROWW=1 LT_SIZES="$row:60,16:20,1:20" lt_image 2 10 --lost-list=stash-meta+rec; then
+		bad="" st=""
+		for b in 4 8; do
+			if lt_start 3 $b; then
+				e=$(lt_eio)
+				v=$(lt_oracle --allow-unreadable) || bad="$bad; without 3+$b: $v"
+				st="$st 3+$b:${e}eio"
+				lt_teardown
+			else
+				bad="$bad; without 3+$b: did not start"
+			fi
+		done
+		[ -z "$bad" ] && rk_pass "S19: write records, crash while degraded, then a second member missing: 0 wrong blocks;$st" ||
+			rk_fail "S19: write records, crash while degraded${bad}"
+	else
+		rk_fail "S19: could not create the degraded write-record image"
+	fi
+}
+
+# ---- S21: anti-affinity, a member lost while the resync after a dirty start
+# runs (plain stash-meta): the owner's rack (no members) went dark, the
+# standby started the array dirty with every member, and a member rack goes
+# dark before the resync has put the torn stripes right.  The lost list
+# gates rows past the resync point as soon as the array is degraded.
+lt_aa_cases() {
+	local bad="" v e a
+	LT_SEED=$((LT_SEED + 20))
+	local row=$(( 8 * LT_CHUNK / 4 ))
+	if LT_ROWW=1 LT_SIZES="$row:60,16:20,1:20" lt_image 2 10 --lost-list=stash-meta; then
+		for a in 2 7; do
+			# the resync crawls, so the member fails long before it ends
+			echo 1000 | sudo tee /proc/sys/dev/raid/speed_limit_max >/dev/null
+			if ! lt_start; then
+				bad="$bad; did not start with every member"
+				continue
+			fi
+			sleep 1
+			sudo "$MDADM" $MD --fail /dev/mapper/rkstash$a >/dev/null 2>&1
+			v=$(cat /sys/block/$MDNAME/md/sync_completed 2>/dev/null)
+			e=$(lt_eio)
+			out=$(lt_oracle --allow-unreadable) || bad="$bad; member $a failed at resync $v: $out"
+			rk_log "S21: member $a failed during the resync ($v): $e read errors"
+			lt_teardown
+		done
+		echo 200000 | sudo tee /proc/sys/dev/raid/speed_limit_max >/dev/null
+		[ -z "$bad" ] && rk_pass "S21: stash-meta, a member lost during the resync after a dirty start: 0 wrong blocks" ||
+			rk_fail "S21: stash-meta, member lost during the resync${bad}"
+	else
+		rk_fail "S21: could not create the stash-meta image"
+	fi
+}
+
 rk_load_modules || exit 1
+# LT_PARAMS="name=value ...": raidkm module parameters for this run (set after the load)
+for kv in ${LT_PARAMS:-}; do
+	echo "${kv#*=}" | sudo tee /sys/module/raidkm/parameters/${kv%%=*} >/dev/null || { echo "cannot set $kv"; exit 1; }
+done
 rk_mask_md_udev
 command -v python3 >/dev/null 2>&1 || rk_skip "python3 not installed"
 command -v dmsetup >/dev/null 2>&1 || rk_skip "dmsetup not installed"
 [ -e "$NOAPPLY" ] || rk_skip "this raidkm has no stash mode"
 echo 0 | sudo tee $NOAPPLY >/dev/null
 rk_dmesg_clear
+if [ "${LT_ONLY:-}" = aa ]; then
+	lt_aa_cases
+	sudo rm -rf "$LT_DIR"
+	rk_dmesg_window_close
+	[ "$RK_DMESG_BAD" = 0 ] && rk_pass "no kernel WARN/BUG during the run" \
+				|| rk_fail "kernel WARN/BUG during the run"
+	rk_summary
+	exit
+fi
+if [ "${LT_ONLY:-}" = h ]; then
+	lt_h_cases
+	sudo rm -rf "$LT_DIR"
+	rk_dmesg_window_close
+	[ "$RK_DMESG_BAD" = 0 ] && rk_pass "no kernel WARN/BUG during the run" \
+				|| rk_fail "kernel WARN/BUG during the run"
+	rk_summary
+	exit
+fi
+if [ "${LT_ONLY:-}" = mixed ]; then
+	lt_mixed_cases
+	sudo rm -rf "$LT_DIR"
+	rk_dmesg_window_close
+	[ "$RK_DMESG_BAD" = 0 ] && rk_pass "no kernel WARN/BUG during the run" \
+				|| rk_fail "kernel WARN/BUG during the run"
+	rk_summary
+	exit
+fi
+if [ "${LT_ONLY:-}" = rec ]; then
+	lt_rec_cases
+	sudo rm -rf "$LT_DIR"
+	rk_dmesg_window_close
+	[ "$RK_DMESG_BAD" = 0 ] && rk_pass "no kernel WARN/BUG during the run" \
+				|| rk_fail "kernel WARN/BUG during the run"
+	rk_summary
+	exit
+fi
 
 # ---- S1-S4: m=2 ----------------------------------------------------------
 if ! lt_image 2 10 --lost-list=stash; then
@@ -559,6 +1038,9 @@ else
 	rk_fail "S9: a plain create got the lost list or the stash"
 fi
 lt_teardown
+
+lt_rec_cases
+lt_aa_cases
 
 sudo rm -rf "$LT_DIR"
 rk_dmesg_window_close

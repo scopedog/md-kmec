@@ -101,7 +101,7 @@ SMOKE=(functional degraded row-dread-wide row-csum declustered-populate-window
        declustered-populate-window@default_dcl_row_rebuild=0 declustered-degraded replace
        scrub-badblocks degraded-trust-disk row-rebuild-load wide-row row-write
        row-sync tunables rowmap snap snap-persist fast-decode journal ppl-refused
-       lost stash)
+       lost stash intent-log)
 # <suite>@<param>=<value>: run the suite with a raidkm module parameter set for
 # new arrays, restored afterwards.  replace@default_row_rebuild=0 covers the
 # 4 KiB stripe-cache rebuild that row rebuild falls back to.
@@ -134,7 +134,10 @@ NIGHTLY=("${QUICK[@]}" faultinject xfstests mdadm-suite)
 # mdadm's own test harness)
 STOP_ALL=(declustered-multi declustered-crash mdadm-suite)
 # per-suite wall-clock limits for suites longer than --suite-timeout's default
-declare -A SUITE_TIMEOUTS=([faultinject]=7200 [xfstests]=10800 [mdadm-suite]=7200)
+# (stash: with write records, S16-S24 add crash images; 2400 s ran out on a
+# GCP c3-standard-22 with pd-ssd scratch, 2026-11-30)
+declare -A SUITE_TIMEOUTS=([faultinject]=7200 [xfstests]=10800 [mdadm-suite]=7200
+			   [stash]=4800)
 
 TIER=smoke
 SUITES_ARG=

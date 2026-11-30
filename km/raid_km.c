@@ -68,6 +68,7 @@
 #include "raid_km_rowmap.h"
 #include "raid_km_snap.h"
 #include "raid_km_lost.h"
+#include "raid_km_intent.h"
 #include "raid0.h"
 #include "md-bitmap.h"
 #include "raid_km-log.h"
@@ -1106,6 +1107,20 @@ static void raid5_wakeup_stripe_thread(struct stripe_head *sh)
 	}
 }
 
+/* bios on the stripe: queued, or done and not yet returned */
+static bool raidkm_sh_has_bios(struct stripe_head *sh)
+{
+	int i;
+
+	for (i = 0; i < sh->disks; i++) {
+		struct r5dev *dev = &sh->dev[i];
+
+		if (dev->towrite || dev->written || dev->toread || dev->read)
+			return true;
+	}
+	return false;
+}
+
 static void do_release_stripe(struct r5conf *conf, struct stripe_head *sh,
 			      struct list_head *temp_inactive_list)
 	__must_hold(&conf->device_lock)
@@ -1115,6 +1130,64 @@ static void do_release_stripe(struct r5conf *conf, struct stripe_head *sh,
 
 	BUG_ON(!list_empty(&sh->lru));
 	BUG_ON(atomic_read(&conf->active_stripes)==0);
+
+	/*
+	 * Stash mode: a stripe with bios on it is never idle -- going
+	 * inactive, init_stripe would drop them (their callers wait for
+	 * ever).  A record's completion that finishes it without a pass
+	 * (raidkm_stash_kick_dec) must not leave its bios behind: one more
+	 * pass.  (A GATED stripe waits for its record by design: it parks
+	 * below, and its kick hands it back.)
+	 */
+	if (unlikely(conf->stash) && !test_bit(STRIPE_HANDLE, &sh->state) &&
+	    !test_bit(STRIPE_STASH_GATED, &sh->state) &&
+	    raidkm_sh_has_bios(sh)) {
+		atomic64_inc(&conf->stash->rescued);
+		set_bit(STRIPE_HANDLE, &sh->state);
+	}
+
+	/*
+	 * Stash mode: an idle stripe whose record (intent or full record,
+	 * holding no reference) is still in flight parks off the inactive
+	 * lists -- it must not be reused -- until raidkm_stash_kick_dec()
+	 * (device_lock, as here) unparks it.
+	 */
+	/* a pass that waited for its record, which has since landed: the
+	 * kick came before the pass marked itself GATED (both under
+	 * device_lock, so one of them sees the other) -- due a pass */
+	if (unlikely(conf->stash) && !test_bit(STRIPE_HANDLE, &sh->state) &&
+	    test_bit(STRIPE_STASH_GATED, &sh->state) &&
+	    !raidkm_stash_park_busy(sh))
+		set_bit(STRIPE_HANDLE, &sh->state);
+	if (unlikely(conf->stash) && !test_bit(STRIPE_HANDLE, &sh->state) &&
+	    raidkm_stash_park_idle_done(sh))
+		/* its record is on disk, but not finished: one more pass
+		 * (check_done) -- never inactive with a record */
+		set_bit(STRIPE_HANDLE, &sh->state);
+	if (unlikely(conf->stash) &&
+	    (!test_bit(STRIPE_HANDLE, &sh->state) ||
+	     (test_bit(STRIPE_STASH_GATED, &sh->state) &&
+	      !stripe_operations_active(sh))) &&
+	    raidkm_stash_park_busy(sh)) {
+		/* the record's count drops under device_lock (with its
+		 * kick, raidkm_stash_kick_dec): busy here means the kick is
+		 * still to come.  A GATED pass parks with HANDLE set too:
+		 * re-handled it would only wait again (raid5d spinning);
+		 * not with an async op still running (its completion handles
+		 * the stripe) */
+		set_bit(STRIPE_STASH_PARKED, &sh->state);
+		{
+			BUG_ON(stripe_operations_active(sh));
+			if (test_and_clear_bit(STRIPE_PREREAD_ACTIVE,
+					       &sh->state) &&
+			    atomic_dec_return(&conf->preread_active_stripes) <
+			    IO_THRESHOLD)
+				md_wakeup_thread(conf->mddev->thread);
+			atomic_dec(&conf->active_stripes);
+			list_add_tail(&sh->lru, raidkm_stash_park_list(conf));
+			return;
+		}
+	}
 
 	if (r5c_is_writeback(conf->log))
 		for (i = sh->disks; i--; )
@@ -1158,9 +1231,21 @@ static void do_release_stripe(struct r5conf *conf, struct stripe_head *sh,
 		else if (test_bit(STRIPE_BIT_DELAY, &sh->state) &&
 			   sh->bm_seq - conf->seq_write > 0)
 			list_add_tail(&sh->lru, &conf->bitmap_list);
+		/* intent log: its writes wait for its entry (the unit's
+		 * completion wakes raid5d, raidkm_il_activate) */
+		else if (unlikely(test_bit(STRIPE_IL_WAIT, &sh->state)) &&
+			 READ_ONCE(sh->il_seq) > raidkm_il_durable(conf)) {
+			list_add_tail(&sh->lru, &conf->il_list);
+			/* the unit may have landed since: it only wakes
+			 * raid5d for a list it sees non-empty */
+			smp_mb();
+			if (READ_ONCE(sh->il_seq) <= raidkm_il_durable(conf))
+				md_wakeup_thread(conf->mddev->thread);
+		}
 		else {
 			clear_bit(STRIPE_DELAYED, &sh->state);
 			clear_bit(STRIPE_BIT_DELAY, &sh->state);
+			clear_bit(STRIPE_IL_WAIT, &sh->state);
 			if (conf->worker_cnt_per_group == 0) {
 				if (stripe_is_lowprio(sh))
 					list_add_tail(&sh->lru,
@@ -1305,6 +1390,64 @@ static int release_stripe_list(struct r5conf *conf,
 	}
 
 	return count;
+}
+
+/*
+ * Stash mode: one unit of a record of @sh that holds no stripe reference is
+ * on disk; @ctr counts the record's units.  Only the last one does
+ * anything, and only what the stripe needs:
+ *  - parked (idle, count 0): back to active with a reference of ours; its
+ *    record is finished here if it can be (raidkm_stash_stripe_check_done),
+ *    else -- or if the pass that parked it was waiting (GATED) -- it is due
+ *    a pass (HANDLE);
+ *  - active and waiting for the record (GATED): due a pass;
+ *  - active otherwise: nothing -- its own passes go on, check_done runs in
+ *    them, and do_release_stripe never lets it go inactive with a record.
+ * The last count drops under device_lock, which parking also holds: the
+ * stripe is either parked already (we unpark it) or sees the count at 0
+ * when it is released.  @stashed: set STRIPE_STASHED with it.  Any context
+ * (bio completion).  True: the last unit.
+ */
+bool raidkm_stash_kick_dec(struct stripe_head *sh, atomic_t *ctr,
+			   bool stashed)
+{
+	struct r5conf *conf = sh->raid_conf;
+	unsigned long flags;
+	bool unparked = false;
+
+	/* not the last unit: no lock (the global one, per completion) */
+	if (atomic_add_unless(ctr, -1, 1))
+		return false;
+	spin_lock_irqsave(&conf->device_lock, flags);
+	if (!atomic_dec_and_test(ctr)) {
+		spin_unlock_irqrestore(&conf->device_lock, flags);
+		return false;
+	}
+	if (stashed)
+		set_bit(STRIPE_STASHED, &sh->state);
+	if (test_and_clear_bit(STRIPE_STASH_PARKED, &sh->state) &&
+	    !atomic_read(&sh->count)) {
+		/* as find_get_stripe takes a parked stripe */
+		list_del_init(&sh->lru);
+		atomic_inc(&conf->active_stripes);
+		atomic_inc(&sh->count);
+		unparked = true;
+	} else if (test_bit(STRIPE_STASH_GATED, &sh->state)) {
+		set_bit(STRIPE_HANDLE, &sh->state);
+	}
+	spin_unlock_irqrestore(&conf->device_lock, flags);
+	if (unparked) {
+		/* our reference keeps it: finish the record without a pass */
+		if (!test_bit(STRIPE_STASH_GATED, &sh->state))
+			raidkm_stash_stripe_check_done(sh);
+		/* a record left, a pass waiting, or bios still on it (the
+		 * record can finish before they go back): a pass */
+		if (sh->stash_st || test_bit(STRIPE_STASH_GATED, &sh->state) ||
+		    raidkm_sh_has_bios(sh))
+			set_bit(STRIPE_HANDLE, &sh->state);
+		raid5_release_stripe(sh);
+	}
+	return true;
 }
 
 void raid5_release_stripe(struct stripe_head *sh)
@@ -1621,7 +1764,10 @@ static struct stripe_head *find_get_stripe(struct r5conf *conf,
 
 	spin_lock(&conf->device_lock);
 	if (!atomic_read(&sh->count)) {
-		if (!test_bit(STRIPE_HANDLE, &sh->state))
+		/* a parked stripe counts as inactive, HANDLE or not (a kick
+		 * may have set it already) */
+		if (test_and_clear_bit(STRIPE_STASH_PARKED, &sh->state) ||
+		    !test_bit(STRIPE_HANDLE, &sh->state))
 			atomic_inc(&conf->active_stripes);
 		BUG_ON(list_empty(&sh->lru) &&
 		       !test_bit(STRIPE_EXPANDING, &sh->state));
@@ -1762,6 +1908,9 @@ struct stripe_request_ctx {
 
 	/* the request had REQ_PREFLUSH, cleared after the first stripe_head */
 	bool do_flush;
+
+	/* intent log: the bio's entry (0: none) */
+	u64 il_seq;
 
 	/*
 	 * bitmap to track stripe sectors that have been added to stripes;
@@ -5113,6 +5262,8 @@ static void raidkm_csum_cache_free(struct r5conf *conf)
 	conf->csum = NULL;
 }
 
+static bool raidkm_il_hold(struct r5conf *conf, struct stripe_head *head);
+
 static void ops_run_io(struct stripe_head *sh, struct stripe_head_state *s)
 {
 	struct r5conf *conf = sh->raid_conf;
@@ -5120,7 +5271,7 @@ static void ops_run_io(struct stripe_head *sh, struct stripe_head_state *s)
 	struct stripe_head *head_sh = sh;
 	struct bio_list pending_bios = BIO_EMPTY_LIST;
 	struct r5dev *dev;
-	bool should_defer, defer_reads, hold_data;
+	bool should_defer, defer_reads, hold_data, il_hold, il_held = false;
 	int sort_mode;
 
 	might_sleep();
@@ -5129,6 +5280,9 @@ static void ops_run_io(struct stripe_head *sh, struct stripe_head_state *s)
 		return;
 	/* stash mode: parity first, data once the parity is on disk */
 	hold_data = unlikely(conf->stash) && raidkm_stash_hold_data(sh);
+	/* intent log: member writes only once the entry is durable; reads
+	 * (RMW) go now, so the entry's write overlaps them */
+	il_hold = unlikely(conf->il) && raidkm_il_hold(conf, head_sh);
 
 	/*
 	 * Deferred, stripe-sector-ordered submission (sysfs rk_bio_sort):
@@ -5167,6 +5321,10 @@ static void ops_run_io(struct stripe_head *sh, struct stripe_head_state *s)
 		if (hold_data && !is_parity_disk(sh, i) &&
 		    test_bit(R5_Wantwrite, &sh->dev[i].flags))
 			continue;
+		if (il_hold && test_bit(R5_Wantwrite, &sh->dev[i].flags)) {
+			il_held = true;
+			continue;
+		}
 		if (test_and_clear_bit(R5_Wantwrite, &sh->dev[i].flags)) {
 			op = REQ_OP_WRITE;
 			if (test_and_clear_bit(R5_WantFUA, &sh->dev[i].flags))
@@ -5416,6 +5574,18 @@ again:
 	}
 
 	raidkm_row_wguard_drop(conf, head_sh);
+
+	/* intent log: writes held -- handled again once the entry is on
+	 * disk (do_release_stripe parks it on il_list until then) */
+	if (il_held) {
+		set_bit(STRIPE_IL_WAIT, &head_sh->state);
+		set_bit(STRIPE_HANDLE, &head_sh->state);
+		raidkm_il_count_park(conf);
+	} else if (unlikely(conf->il)) {
+		/* nothing held now (a parked stripe picked up again whose
+		 * writes then went): it must not park for a later entry */
+		clear_bit(STRIPE_IL_WAIT, &head_sh->state);
+	}
 
 	if (should_defer && !bio_list_empty(&pending_bios))
 		defer_issue_bios(conf, head_sh->sector, &pending_bios);
@@ -7336,6 +7506,23 @@ static void ops_run_check_pq(struct stripe_head *sh, struct raid5_percpu *percpu
 			   &sh->ops.zero_sum_result, percpu->spare_page, 0, &submit);
 }
 
+/* every page of the stripe (and of its batch) may change: no old hash
+ * taken at read completion is good any more */
+static void raidkm_stash_drop_pre(struct stripe_head *sh)
+{
+	struct stripe_head *s = sh;
+	int i;
+
+	do {
+		for (i = 0; i < s->disks; i++)
+			clear_bit(R5_StashOldPre, &s->dev[i].flags);
+		if (!sh->batch_head)
+			break;
+		s = list_first_entry(&s->batch_list, struct stripe_head,
+				     batch_list);
+	} while (s != sh);
+}
+
 static void raid_run_ops(struct stripe_head *sh, unsigned long ops_request)
 {
 	int overlap_clear = 0, i, disks = sh->disks;
@@ -7343,6 +7530,14 @@ static void raid_run_ops(struct stripe_head *sh, unsigned long ops_request)
 	struct r5conf *conf = sh->raid_conf;
 	int level = conf->effective_level;
 	struct raid5_percpu *percpu;
+
+	/* anything that writes the stripe's pages: the old hashes taken at
+	 * read completion are stale (note_old already took this write's) */
+	if (unlikely(conf->stash) &&
+	    (ops_request & (BIT(STRIPE_OP_COMPUTE_BLK) | BIT(STRIPE_OP_PREXOR) |
+			    BIT(STRIPE_OP_BIODRAIN) | BIT(STRIPE_OP_RECONSTRUCT) |
+			    BIT(STRIPE_OP_PARTIAL_PARITY))))
+		raidkm_stash_drop_pre(sh);
 
 	local_lock(&conf->percpu->lock);
 	percpu = this_cpu_ptr(conf->percpu);
@@ -7793,6 +7988,34 @@ static void shrink_stripes(struct r5conf *conf)
 	conf->slab_cache = NULL;
 }
 
+/*
+ * Stash mode, a read just completed (completion context, any CPU): the hash
+ * of a block a write here may change by RMW -- a parity, or a data block
+ * with a write queued -- while the page holds what the member holds.  The
+ * md worker's pass then uses it (raidkm_stash_note_old) instead of hashing.
+ * It is good until the page changes: note_old takes it, raid_run_ops drops
+ * it for every op that writes pages, handle_stripe_expansion for its copies.
+ */
+static void raidkm_stash_old_at_read_end(struct stripe_head *sh, int i)
+{
+	struct r5dev *dev = &sh->dev[i];
+	void *a;
+
+	if (!raidkm_stash_old_at_read() ||
+	    test_bit(STRIPE_SYNCING, &sh->state) ||
+	    test_bit(R5_InJournal, &dev->flags) ||
+	    test_bit(R5_CsumPending, &dev->flags) ||
+	    test_bit(R5_ReadError, &dev->flags) ||
+	    (!is_parity_disk(sh, i) && !READ_ONCE(dev->towrite)))
+		return;
+	a = kmap_local_page(dev->page);
+	dev->stash_old = raidkm_stash_hash((u8 *)a + dev->offset,
+				RAID5_STRIPE_SIZE(sh->raid_conf));
+	kunmap_local(a);
+	smp_mb__before_atomic();		/* the hash before the flag */
+	set_bit(R5_StashOldPre, &dev->flags);
+}
+
 static void raid5_end_read_request(struct bio * bi)
 {
 	struct stripe_head *sh = bi->bi_private;
@@ -7886,6 +8109,8 @@ static void raid5_end_read_request(struct bio * bi)
 			if (defer)
 				set_bit(R5_CsumPending, &sh->dev[i].flags);
 		}
+		if (unlikely(conf->stash))
+			raidkm_stash_old_at_read_end(sh, i);
 		set_bit(R5_UPTODATE, &sh->dev[i].flags);
 		if (test_bit(R5_ReadError, &sh->dev[i].flags)) {
 			/* Note that this cannot happen on a
@@ -8123,15 +8348,23 @@ static void raid5_error(struct mddev *mddev, struct md_rdev *rdev)
 {
 	struct r5conf *conf = mddev->private;
 	unsigned long flags;
+	bool was_in_sync;
+
 	pr_debug("raid456: error called\n");
 
 	pr_crit("md/raid:%s: Disk failure on %pg, disabling device.\n",
 		mdname(mddev), rdev->bdev);
 
 	spin_lock_irqsave(&conf->device_lock, flags);
+	was_in_sync = test_bit(In_sync, &rdev->flags) &&
+		      !test_bit(Faulty, &rdev->flags);
 	set_bit(Faulty, &rdev->flags);
 	clear_bit(In_sync, &rdev->flags);
 	mddev->degraded = raid5_calc_degraded(conf);
+	/* lost list: rows checked with this member present are not
+	 * checked for its loss (a spare or a member behind took no part) */
+	if (conf->lost && was_in_sync)
+		raidkm_lost_note_failure(conf);
 
 	if (has_failed(conf)) {
 		set_bit(MD_BROKEN, &conf->mddev->flags);
@@ -8677,21 +8910,41 @@ static inline bool delay_towrite(struct r5conf *conf,
  */
 static void raidkm_stash_note_old(struct stripe_head *sh, bool rmw)
 {
+	struct raidkm_stash *st = sh->raid_conf->stash;
+	bool verify = raidkm_stash_test_pre_verify();
 	int i;
 
 	for (i = 0; i < sh->disks; i++) {
 		struct r5dev *dev = &sh->dev[i];
+		/* taken at read completion (raidkm_stash_old_at_read_end);
+		 * consumed here either way */
+		bool pre = test_and_clear_bit(R5_StashOldPre, &dev->flags);
 		void *a;
+		u64 h;
 
 		clear_bit(R5_StashOld, &dev->flags);
 		if (!rmw || (!is_parity_disk(sh, i) && !dev->towrite) ||
 		    !test_bit(R5_UPTODATE, &dev->flags) ||
 		    test_bit(R5_Wantcompute, &dev->flags))
 			continue;
+		if (pre && !verify) {
+			atomic64_inc(&st->old_pre);
+			set_bit(R5_StashOld, &dev->flags);
+			continue;
+		}
 		a = kmap_local_page(dev->page);
-		dev->stash_old = raidkm_stash_hash((u8 *)a + dev->offset,
-					   RAID5_STRIPE_SIZE(sh->raid_conf));
+		h = raidkm_stash_hash((u8 *)a + dev->offset,
+				      RAID5_STRIPE_SIZE(sh->raid_conf));
 		kunmap_local(a);
+		if (pre) {
+			atomic64_inc(&st->old_pre);
+			if (h != dev->stash_old) {
+				atomic64_inc(&st->old_pre_bad);
+				WARN_ONCE(1, "raidkm stash: stale old hash taken at read completion (sector %llu dev %d)\n",
+					  (unsigned long long)sh->sector, i);
+			}
+		}
+		dev->stash_old = h;
 		set_bit(R5_StashOld, &dev->flags);
 	}
 }
@@ -10046,6 +10299,11 @@ static int handle_stripe_dirtying(struct r5conf *conf,
 	int rmw = 0, rcw = 0, i;
 	sector_t recovery_cp = conf->mddev->recovery_cp;
 
+	/* lost list: past a resync md gave up, parity is not trusted
+	 * either (raidkm_lost_sync_skip) */
+	if (unlikely(conf->lost))
+		recovery_cp = min(recovery_cp, READ_ONCE(conf->lost->dirty_cp));
+
 	/*
 	 * Stash mode: one stashed write per stripe at a time.  md lets the
 	 * next write start once the parity is written, while the data still
@@ -10055,8 +10313,14 @@ static int handle_stripe_dirtying(struct r5conf *conf,
 	 * from it).  Its completion handles the stripe again.
 	 */
 	if (unlikely(conf->stash)) {
-		if (sh->stash_st)
+		/* (an intent alone is this write's own: it goes on) */
+		if (sh->stash_st &&
+		    !(sh->stash_st->intent && !sh->stash_st->b_issued)) {
+			/* no stash reference (noref): it parks until the
+			 * record is on disk, not spin through the lists */
+			set_bit(STRIPE_STASH_GATED, &sh->state);
 			return 0;
+		}
 		/*
 		 * Nor while an earlier write to the stripe, stashed or not, is
 		 * still out (its bios not returned): md lets the next write
@@ -10924,6 +11188,7 @@ static void handle_stripe_expansion(struct r5conf *conf, struct stripe_head *sh)
 					  &submit);
 
 			set_bit(R5_Expanded, &sh2->dev[dd_idx].flags);
+			clear_bit(R5_StashOldPre, &sh2->dev[dd_idx].flags);
 			set_bit(R5_UPTODATE, &sh2->dev[dd_idx].flags);
 			/* destination is ready once every DATA slot has been
 			 * copied in; skip all parity slots (m for raidkm — the
@@ -11308,6 +11573,15 @@ static bool raidkm_csum_sync_reread(struct r5conf *conf, struct stripe_head *sh)
 	return true;
 }
 
+static bool raidkm_lost_stripe_untrusted(struct r5conf *conf,
+					 struct stripe_head *sh,
+					 struct stripe_head_state *s);
+static bool raidkm_lost_stripe_park(struct r5conf *conf,
+				    struct stripe_head *sh);
+static void raidkm_lost_fail_listed_reads(struct r5conf *conf,
+					  struct stripe_head *sh,
+					  struct stripe_head_state *s);
+
 static void handle_stripe(struct stripe_head *sh)
 {
 	struct stripe_head_state s;
@@ -11318,6 +11592,7 @@ static void handle_stripe(struct stripe_head *sh)
 	struct r5dev *pdev, *qdev;
 
 	clear_bit(STRIPE_HANDLE, &sh->state);
+	clear_bit(STRIPE_STASH_GATED, &sh->state);
 
 	/*
 	 * handle_stripe should not continue handle the batched stripe, only
@@ -11383,6 +11658,15 @@ static void handle_stripe(struct stripe_head *sh)
 		/* There is nothing for the blocked_rdev to block */
 		rdev_dec_pending(s.blocked_rdev, conf->mddev);
 		s.blocked_rdev = NULL;
+	}
+
+	/* lost list: nothing is computed from parity that may be torn
+	 * (raidkm_lost_stripe_untrusted), and a listed block is not served */
+	if (unlikely(conf->lost) && s.failed) {
+		if (raidkm_lost_stripe_untrusted(conf, sh, &s) &&
+		    raidkm_lost_stripe_park(conf, sh))
+			goto finish;
+		raidkm_lost_fail_listed_reads(conf, sh, &s);
 	}
 
 	/*
@@ -11516,7 +11800,8 @@ static void handle_stripe(struct stripe_head *sh)
 	    (s.q_failed || ((test_bit(R5_Insync, &qdev->flags)
 			     && !test_bit(R5_LOCKED, &qdev->flags)
 			     && (test_bit(R5_UPTODATE, &qdev->flags) ||
-				 test_bit(R5_Discard, &qdev->flags))))))
+				 test_bit(R5_Discard, &qdev->flags))))) &&
+	    !(unlikely(conf->stash) && raidkm_stash_ack_wait(sh)))
 		handle_stripe_clean_event(conf, sh, disks);
 
 	if (s.just_cached)
@@ -11550,7 +11835,10 @@ static void handle_stripe(struct stripe_head *sh)
 	 * 3/ A r5c cache log write is in flight.
 	 */
 
-	if (!sh->reconstruct_state && !sh->check_state && !sh->log_io) {
+	/* (stash mode: the union's stash_st is not a journal io unit -- an
+	 * intent record is on it from the read pass on) */
+	if (!sh->reconstruct_state && !sh->check_state &&
+	    (!sh->log_io || conf->stash)) {
 		if (!r5c_is_writeback(conf->log)) {
 			if (s.to_write)
 				handle_stripe_dirtying(conf, sh, &s, disks);
@@ -11860,6 +12148,42 @@ static void activate_bit_delay(struct r5conf *conf,
 		hash = sh->hash_lock_index;
 		__release_stripe(conf, sh, &temp_inactive_list[hash]);
 	}
+}
+
+/* intent log: stripes whose entry is now durable go back to handling */
+static void raidkm_il_activate(struct r5conf *conf,
+			       struct list_head *temp_inactive_list)
+	__must_hold(&conf->device_lock)
+{
+	struct stripe_head *sh, *t;
+	u64 d = raidkm_il_durable(conf);
+
+	list_for_each_entry_safe(sh, t, &conf->il_list, lru) {
+		int hash;
+
+		if (READ_ONCE(sh->il_seq) > d)
+			continue;
+		list_del_init(&sh->lru);
+		atomic_inc(&sh->count);
+		hash = sh->hash_lock_index;
+		__release_stripe(conf, sh, &temp_inactive_list[hash]);
+	}
+}
+
+/* intent log: hold this pass's member writes?  The newest entry of the
+ * stripe and of every stripe batched with it must be durable first. */
+static bool raidkm_il_hold(struct r5conf *conf, struct stripe_head *head)
+{
+	u64 need = READ_ONCE(head->il_seq), d = raidkm_il_durable(conf);
+	struct stripe_head *s;
+
+	if (head->batch_head)
+		list_for_each_entry(s, &head->batch_list, batch_list)
+			need = max(need, READ_ONCE(s->il_seq));
+	if (need <= d)
+		return false;
+	raidkm_il_stripe_note(&head->il_seq, need);
+	return true;
 }
 
 static int in_chunk_boundary(struct mddev *mddev, struct bio *bio)
@@ -15136,6 +15460,12 @@ struct raidkm_row_wctx {
 	unsigned char		**dst;		/* = src + k */
 	struct bvec_iter	*it;		/* k: each data chunk in the bio */
 	u32			*crc;		/* k: native checksum, block so far */
+	/* write records (stash): each column's xxh64, the record's handle */
+	bool			rec;
+	struct xxh64_state	*xh;		/* k */
+	u64			*hash;		/* k + m */
+	int			*rmember;	/* k + m: slot per column */
+	struct rk_stash_sst	*rsst;
 	struct raidkm_row_wmember mw[];		/* k + m, by generator row */
 };
 
@@ -15155,6 +15485,9 @@ static void raidkm_row_wctx_free(struct raidkm_row_wctx *w)
 	kfree(w->src);
 	kfree(w->it);
 	kfree(w->crc);
+	kfree(w->xh);
+	kfree(w->hash);
+	kfree(w->rmember);
 	kfree(w);
 }
 
@@ -15180,7 +15513,11 @@ static struct raidkm_row_wctx *raidkm_row_wctx_alloc(struct r5conf *conf,
 	w->src = kcalloc(k + m, sizeof(*w->src), gfp);
 	w->it = kcalloc(k, sizeof(*w->it), gfp);
 	w->crc = kcalloc(k, sizeof(*w->crc), gfp);
-	if (!w->pbuf || !w->src || !w->it || !w->crc)
+	w->xh = kcalloc(k, sizeof(*w->xh), gfp);
+	w->hash = kcalloc(k + m, sizeof(*w->hash), gfp);
+	w->rmember = kcalloc(k + m, sizeof(*w->rmember), gfp);
+	if (!w->pbuf || !w->src || !w->it || !w->crc || !w->xh || !w->hash ||
+	    !w->rmember)
 		goto fail;
 	w->dst = w->src + k;
 	for (i = 0; i < m; i++)
@@ -15427,12 +15764,19 @@ static bool raidkm_row_write_lock(struct r5conf *conf,
 		spin_lock_irq(conf->hash_locks + h);
 		sh = __find_stripe(conf, sect, conf->generation, 0);
 		/* in use: referenced, or queued for handling on a list with
-		 * a zero count */
+		 * a zero count; or, stash mode, parked with its record in
+		 * flight (zero count, no HANDLE) or holding a record or bios
+		 * -- clearing its pages would leave its written bios for good
+		 * (the clean event needs the parity up to date) */
 		if (sh && (atomic_read(&sh->count) || sh->batch_head ||
 			   test_bit(STRIPE_HANDLE, &sh->state) ||
 			   test_bit(STRIPE_DELAYED, &sh->state) ||
 			   test_bit(STRIPE_BIT_DELAY, &sh->state) ||
-			   test_bit(STRIPE_ROW_SYNC, &sh->state)))
+			   test_bit(STRIPE_IL_WAIT, &sh->state) ||
+			   test_bit(STRIPE_ROW_SYNC, &sh->state) ||
+			   (conf->stash &&
+			    (test_bit(STRIPE_STASH_PARKED, &sh->state) ||
+			     sh->stash_st || raidkm_sh_has_bios(sh)))))
 			busy = true;
 		else if (sh)
 			for (i = 0; i < sh->disks; i++)
@@ -15510,6 +15854,9 @@ static void raidkm_row_write_done(struct work_struct *work)
 		rdev_dec_pending(rdev, mddev);
 		w->mw[i].rdev = NULL;
 	}
+	/* write records: the row's record may go once the floor passes it */
+	raidkm_stash_row_record_done(conf, w->rsst);
+	w->rsst = NULL;
 	/* the members hold the new row: row readers may use it again ... */
 	atomic_dec(&w->bucket->inflight);
 	/* ... and the stripe cache may have it back */
@@ -15593,6 +15940,10 @@ static void raidkm_row_write_submit(struct work_struct *work)
 		mddev->bitmap_ops->unplug(mddev, true);
 	/* ... and so is its row map state */
 	raidkm_rowmap_wait_row(w->conf, w->msect);
+	/* ... and, write records, the row's record */
+	w->rsst = w->rec ? raidkm_stash_row_record(w->conf, w->msect, w->k,
+						   w->m, w->rmember, w->hash) :
+			   NULL;
 	atomic_set(&w->pending, w->k + w->m - w->nmissing);
 	blk_start_plug(&plug);
 	for (i = 0; i <= last; i++) {
@@ -15818,10 +16169,13 @@ static void raidkm_row_write_go(struct mddev *mddev,
 	 * pass CRCs the data as it goes: a block's CRC chains over the runs
 	 * that make it up, and is stored when the block is complete.
 	 */
+	w->rec = raidkm_stash_rec_on(conf);
 	for (i = 0; i < k; i++) {
 		w->it[i] = raid_bio->bi_iter;
 		bio_advance_iter(raid_bio, &w->it[i], w->base + i * len);
 		w->crc[i] = 0;
+		if (w->rec)
+			xxh64_reset(&w->xh[i], RK_STASH_HSEED);
 	}
 	for (done = 0; done < len; ) {
 		unsigned int run = len - done;
@@ -15841,6 +16195,9 @@ static void raidkm_row_write_go(struct mddev *mddev,
 		if (conf->csum)
 			for (i = 0; i < k; i++)
 				w->crc[i] = raidkm_crc32c(w->crc[i], w->src[i], run);
+		if (w->rec)
+			for (i = 0; i < k; i++)
+				xxh64_update(&w->xh[i], w->src[i], run);
 		for (i = 0; i < k; i++)
 			bio_advance_iter_single(raid_bio, &w->it[i], run);
 		done += run;
@@ -15859,6 +16216,14 @@ static void raidkm_row_write_go(struct mddev *mddev,
 	for (i = 0; i < m; i++)
 		raidkm_row_csum_store(conf, w->mw[k + i].disk, w->msect,
 				      w->pbuf[i].addr, len);
+	if (w->rec) {
+		for (i = 0; i < k; i++)
+			w->hash[i] = xxh64_digest(&w->xh[i]);
+		for (i = 0; i < m; i++)
+			w->hash[k + i] = raidkm_stash_hash(w->pbuf[i].addr, len);
+		for (i = 0; i < k + m; i++)
+			w->rmember[i] = w->mw[i].disk;
+	}
 
 	/*
 	 * Write-intent bitmap: md core counted the caller's bio already, over
@@ -15908,7 +16273,7 @@ static void raidkm_row_write_go(struct mddev *mddev,
  * row path.
  */
 static bool raidkm_row_write_bio(struct mddev *mddev, struct r5conf *conf,
-				 struct bio *bi)
+				 struct bio *bi, u64 ils)
 {
 	unsigned int rowsz = conf->chunk_sectors * (conf->raid_disks - conf->m);
 	struct raidkm_row_wctx *w[RK_ROW_WRITE_BIO_ROWS];
@@ -15927,6 +16292,10 @@ static bool raidkm_row_write_bio(struct mddev *mddev, struct r5conf *conf,
 			return false;
 		}
 	}
+	/* intent log: the member writes only once the entry is durable (it
+	 * went out at bio entry, so the preps above overlapped it) */
+	if (ils)
+		raidkm_il_wait(conf, ils);
 	for (i = 0; i < n; i++)
 		raidkm_row_write_go(mddev, w[i]);
 	return true;
@@ -15948,7 +16317,8 @@ static bool raidkm_lost_gating(struct r5conf *conf)
 	struct mddev *mddev = conf->mddev;
 
 	return conf->lost && READ_ONCE(mddev->degraded) &&
-	       READ_ONCE(mddev->recovery_cp) != MaxSector;
+	       min(READ_ONCE(mddev->recovery_cp),
+		   READ_ONCE(conf->lost->dirty_cp)) != MaxSector;
 }
 
 /* @row (member row) still needs its check */
@@ -15956,10 +16326,13 @@ static bool raidkm_lost_row_unchecked(struct r5conf *conf, u64 row)
 {
 	struct raidkm_lost *lo = conf->lost;
 
-	if (row >= lo->nrows || test_bit(row, lo->verified))
+	if (row >= lo->nrows)
+		return false;
+	if (!raidkm_lost_marks_stale(lo) && test_bit(row, lo->verified))
 		return false;
 	return (sector_t)(row + 1) * conf->chunk_sectors >
-	       READ_ONCE(conf->mddev->recovery_cp);
+	       min(READ_ONCE(conf->mddev->recovery_cp),
+		   READ_ONCE(lo->dirty_cp));
 }
 
 /* testing only: call every row checked without reading it, to show the
@@ -16167,8 +16540,10 @@ record:
  * later write to the row passes the gate and waits for the check.  Bounded:
  * a write that cannot land (a member gone with it) is checked as it is.
  */
+/* @skip: a stripe (its sector) not to wait for -- held by the caller
+ * (raidkm_lost_stripe_park), so its writes cannot land; MaxSector = none */
 static void raidkm_lost_settle(struct r5conf *conf, u64 row, sector_t off,
-			       sector_t len)
+			       sector_t len, sector_t skip)
 {
 	struct raidkm_row_bucket *b =
 		raidkm_row_bucket(conf, (sector_t)row * conf->chunk_sectors, 0);
@@ -16194,7 +16569,9 @@ static void raidkm_lost_settle(struct r5conf *conf, u64 row, sector_t off,
 
 		spin_lock_irq(conf->hash_locks + hash);
 		sh = __find_stripe(conf, sct, conf->generation, 0);
-		if (sh)
+		/* the caller's own stripe and other held ones cannot land
+		 * their writes until their checks are done */
+		if (sh && sct != skip && !test_bit(STRIPE_LOST_PARK, &sh->state))
 			for (i = 0; i < sh->disks && !busy; i++)
 				busy = READ_ONCE(sh->dev[i].towrite) ||
 				       READ_ONCE(sh->dev[i].written);
@@ -16208,7 +16585,7 @@ static void raidkm_lost_settle(struct r5conf *conf, u64 row, sector_t off,
 
 static void raidkm_lost_row_settle(struct r5conf *conf, u64 row)
 {
-	raidkm_lost_settle(conf, row, 0, conf->chunk_sectors);
+	raidkm_lost_settle(conf, row, 0, conf->chunk_sectors, MaxSector);
 }
 
 static void rk_lost_vw_free(struct rk_lost_vw *w)
@@ -16250,7 +16627,7 @@ static int rk_lost_vw_alloc(struct rk_lost_vw *w, unsigned int span)
 /* check [@off0, +@len0) of member row @row; a block it lists is on disk
  * before it returns 0 */
 static int raidkm_lost_check(struct r5conf *conf, u64 row, sector_t off0,
-			     sector_t len0)
+			     sector_t len0, sector_t skip)
 {
 	struct mddev *mddev = conf->mddev;
 	int n = conf->raid_disks, m = conf->m, k = n - m, i, ret, added = 0;
@@ -16263,7 +16640,7 @@ static int raidkm_lost_check(struct r5conf *conf, u64 row, sector_t off0,
 
 	if (lost_test_no_check)
 		return 0;
-	raidkm_lost_settle(conf, row, off0, len0);
+	raidkm_lost_settle(conf, row, off0, len0, skip);
 	w = kvzalloc(sizeof(*w) + 2 * k * k + k * 32, GFP_NOIO);
 	if (!w)
 		return -ENOMEM;
@@ -16305,7 +16682,7 @@ static int raidkm_lost_check(struct r5conf *conf, u64 row, sector_t off0,
 		int g0;
 
 		if (tries)
-			raidkm_lost_settle(conf, row, off0, len0);
+			raidkm_lost_settle(conf, row, off0, len0, skip);
 		g0 = atomic_read(&bk->gen);
 		w->nents = 0;
 		added = 0;
@@ -16343,7 +16720,7 @@ out:
 
 static int raidkm_lost_verify_row(struct r5conf *conf, u64 row)
 {
-	return raidkm_lost_check(conf, row, 0, conf->chunk_sectors);
+	return raidkm_lost_check(conf, row, 0, conf->chunk_sectors, MaxSector);
 }
 
 static int rk_lost_rw4k(struct md_rdev *rdev, sector_t msect, struct page *pg,
@@ -16387,6 +16764,10 @@ int raidkm_stash_apply(struct r5conf *conf, struct rk_stash_fix *fx)
 	int *srow = NULL;
 	u64 known = 0, wrote = 0;	/* stash_debug only, columns < 64 */
 	struct raidkm_row_wctx *w = NULL;
+	/* mixed version (v 3): the write's delta per data column, and the
+	 * old-version parities moved to the new version */
+	struct page **delta = NULL, **conv = NULL, *zero = NULL;
+	int elim, nall;
 
 	if (!lo || !lo->gen_matrix || conf->dcl || fx->nent > n || pd >= n)
 		return 0;
@@ -16446,11 +16827,119 @@ int raidkm_stash_apply(struct r5conf *conf, struct rk_stash_fix *fx)
 		if (c[i].ok)
 			c[i].h = raidkm_stash_hash(page_address(c[i].pg), 4096);
 	}
-	for (v = 1; v <= 2 && !ret; v++) {
+	/*
+	 * v 1: every column at the new version (stash data, new parity);
+	 * v 2: every column at the old one.  v 3, mixed: the crash fell
+	 * between two parity writes (one new, one old) -- neither version
+	 * alone has k columns when the missing members are columns the
+	 * write did not touch.  A parity still at the old version is moved
+	 * to the new one by the write's delta (P' = P + g * (D' - D) over
+	 * the written columns), which needs every written column's new
+	 * block (stash) and old block (on disk: with parity first, no data
+	 * write has started while a parity is still old).
+	 */
+	for (v = 1; v <= 3 && !ret; v++) {
 		unsigned char *b = mat, *inv = mat + k * k, *tbuf = mat + 2 * k * k;
 		bool bad = false;
 
 		known = 0;
+		elim = 0;
+		nall = 0;
+		if (v == 3) {
+			bool can = raidkm_stash_mixed_ok(), any = false;
+			unsigned char **dsrc = data;	/* scratch until decode */
+
+			for (i = 0; i < k && can; i++) {
+				const struct rk_stash_ent *e = c[i].e;
+
+				if (!e)
+					continue;
+				if (!fx->stash[i] || !c[i].ok)
+					can = false;
+				else if (e->flags & RK_STASH_E_OLD)
+					can = c[i].h == le64_to_cpu(e->old_h);
+				else if (fx->xold_on[i])
+					can = c[i].h == fx->xold[i];
+				else if (c[i].h == le64_to_cpu(e->new_h))
+					can = false;
+				else
+					elim++;	/* old because not new */
+			}
+			for (i = k; i < n && can; i++)
+				if (c[i].e && c[i].ok &&
+				    c[i].h != le64_to_cpu(c[i].e->new_h))
+					any = true;
+			if (!can || !any)
+				continue;
+			if (!delta) {
+				delta = kcalloc(k, sizeof(*delta), GFP_KERNEL);
+				conv = kcalloc(n, sizeof(*conv), GFP_KERNEL);
+				zero = alloc_page(GFP_KERNEL | __GFP_ZERO);
+				if (!delta || !conv || !zero) {
+					ret = -ENOMEM;
+					break;
+				}
+			}
+			for (d = 0; d < k; d++) {
+				u64 *x;
+				const u64 *nw, *od;
+				int q;
+
+				if (!c[d].e) {
+					dsrc[d] = page_address(zero);
+					continue;
+				}
+				if (!delta[d])
+					delta[d] = alloc_page(GFP_KERNEL);
+				if (!delta[d]) {
+					ret = -ENOMEM;
+					break;
+				}
+				x = page_address(delta[d]);
+				nw = fx->stash[d];
+				od = page_address(c[d].pg);
+				for (q = 0; q < 4096 / 8; q++)
+					x[q] = nw[q] ^ od[q];
+				dsrc[d] = page_address(delta[d]);
+			}
+			if (ret)
+				break;
+			for (i = k; i < n; i++) {
+				const struct rk_stash_ent *e = c[i].e;
+				u64 *x, *p;
+				int q;
+
+				if (!e || !c[i].ok ||
+				    c[i].h == le64_to_cpu(e->new_h) ||
+				    ((e->flags & RK_STASH_E_OLD) &&
+				     c[i].h != le64_to_cpu(e->old_h)))
+					continue;
+				/*
+				 * RCW: no old hash, so "old because not new" --
+				 * which a torn parity also is on a member whose
+				 * 4 KiB write can tear (512-byte sectors).
+				 * Counted: such a solve needs a column to spare
+				 * for the check below.
+				 */
+				if (!(e->flags & RK_STASH_E_OLD))
+					elim++;
+				if (!conv[i])
+					conv[i] = alloc_page(GFP_KERNEL);
+				if (!conv[i]) {
+					ret = -ENOMEM;
+					break;
+				}
+				raidkm_ec_row(lo->gen_matrix + i * k, k, dsrc,
+					      page_address(conv[i]), 4096, NULL,
+					      NULL, tbuf, false, NULL, 0, NULL);
+				x = page_address(conv[i]);
+				p = page_address(c[i].pg);
+				for (q = 0; q < 4096 / 8; q++)
+					x[q] ^= p[q];
+			}
+			if (ret)
+				break;
+		}
 
 		nk = 0;
 		for (i = 0; i < n; i++) {
@@ -16459,18 +16948,43 @@ int raidkm_stash_apply(struct r5conf *conf, struct rk_stash_fix *fx)
 			void *disk = c[i].ok ? page_address(c[i].pg) : NULL;
 
 			if (i < k && !e) {
-				val = disk;		/* untouched column */
+				/* untouched by this write; an older live record
+				 * may still say what it must hold */
+				if (fx->xmode[i] == 2)
+					val = NULL;
+				else if (fx->xmode[i] == 1)
+					val = disk && c[i].h == fx->xh[i] ? disk :
+					      fx->xstash[i];
+				else
+					val = disk;
+			} else if (!e && fx->intent) {
+				/* a parity, an intent alone: as on disk (the
+				 * solve's spare column checks it) */
+				val = disk;
+			} else if (e && v == 3) {
+				if (i < k)
+					val = fx->stash[i];
+				else if (disk &&
+					 c[i].h == le64_to_cpu(e->new_h))
+					val = disk;
+				else if (conv[i])
+					val = page_address(conv[i]);
 			} else if (e && v == 1) {
 				if (i < k && fx->stash[i])
 					val = fx->stash[i];
 				else if (disk &&
 					 c[i].h == le64_to_cpu(e->new_h))
 					val = disk;
-			} else if (e && (e->flags & RK_STASH_E_OLD) && disk &&
-				   c[i].h == le64_to_cpu(e->old_h)) {
+			} else if (e && disk &&
+				   (((e->flags & RK_STASH_E_OLD) &&
+				     c[i].h == le64_to_cpu(e->old_h)) ||
+				    (i < k && !(e->flags & RK_STASH_E_OLD) &&
+				     fx->xold_on[i] && c[i].h == fx->xold[i]))) {
 				val = disk;
 			}
 			c[i].known = val;
+			if (val)
+				nall++;
 			if (val && i < 64)
 				known |= 1ULL << i;
 			if (val && nk < k) {
@@ -16480,6 +16994,10 @@ int raidkm_stash_apply(struct r5conf *conf, struct rk_stash_fix *fx)
 			}
 		}
 		if (nk < k)
+			continue;
+		/* a version told only by elimination is trusted only with a
+		 * known column left over to check the solve against */
+		if (elim && nall <= k)
 			continue;
 		for (j = 0; j < k; j++)
 			for (d = 0; d < k; d++)
@@ -16574,6 +17092,16 @@ out:
 	for (d = 0; dec && d < k; d++)
 		if (dec[d])
 			__free_page(dec[d]);
+	for (d = 0; delta && d < k; d++)
+		if (delta[d])
+			__free_page(delta[d]);
+	for (i = 0; conv && i < n; i++)
+		if (conv[i])
+			__free_page(conv[i]);
+	kfree(delta);
+	kfree(conv);
+	if (zero)
+		__free_page(zero);
 	if (chk)
 		__free_page(chk);
 	kfree(mat);
@@ -16585,6 +17113,172 @@ out:
 	return ret;
 }
 
+
+/*
+ * Write records: a stripe or row recovery found torn (its record could not
+ * solve it) is made consistent again in place -- the data columns stay as
+ * they are on disk (a missing one: as decoded now; the caller lists it),
+ * and every present parity is rewritten from them.  Otherwise a later loss
+ * of another member would be decoded from the torn parity, silently wrong,
+ * once no record points at the stripe any more.  @member: slot per
+ * generator column (k data, then m parity).  0, or 1 when fewer than k
+ * columns, or not every present data column, could be read for some block
+ * (that block is left as it is: the caller's list or checks cover it),
+ * or -errno.
+ */
+int raidkm_stash_settle(struct r5conf *conf, sector_t s, unsigned int sectors,
+			const int *member)
+{
+	struct raidkm_lost *lo = conf->lost;
+	struct mddev *mddev = conf->mddev;
+	int n = conf->raid_disks, m = conf->m, k = n - m;
+	int i, j, d, nk, ret = 0;
+	struct md_rdev **rdev = NULL;
+	struct page **pg = NULL, **dec = NULL, *chk = NULL;
+	unsigned char *mat = NULL, **src = NULL, **data = NULL;
+	bool *ok = NULL;
+	int *srow = NULL;
+	struct raidkm_row_wctx *w = NULL;
+	unsigned int b;
+
+	if (!lo || !lo->gen_matrix || conf->dcl)
+		return 1;
+	rdev = kcalloc(n, sizeof(*rdev), GFP_KERNEL);
+	pg = kcalloc(n, sizeof(*pg), GFP_KERNEL);
+	ok = kcalloc(n, sizeof(*ok), GFP_KERNEL);
+	dec = kcalloc(k, sizeof(*dec), GFP_KERNEL);
+	src = kcalloc(k, sizeof(*src), GFP_KERNEL);
+	data = kcalloc(k, sizeof(*data), GFP_KERNEL);
+	srow = kcalloc(k, sizeof(*srow), GFP_KERNEL);
+	mat = kmalloc(2 * k * k + k * 32, GFP_KERNEL);
+	chk = alloc_page(GFP_KERNEL);
+	w = kzalloc(sizeof(*w), GFP_KERNEL);
+	if (!rdev || !pg || !ok || !dec || !src || !data || !srow || !mat ||
+	    !chk || !w) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	w->row = div_u64(s, conf->chunk_sectors);
+	w->msect = (sector_t)w->row * conf->chunk_sectors;
+	atomic_inc(&conf->row_writes);
+	smp_mb__after_atomic();
+	while (!raidkm_row_write_lock(conf, w))
+		msleep(1);
+	for (i = 0; i < n; i++) {
+		struct md_rdev *rd;
+
+		rcu_read_lock();
+		rd = READ_ONCE(conf->disks[member[i]].rdev);
+		if (rd && (test_bit(Faulty, &rd->flags) || !rd->bdev ||
+			   !raidkm_row_member_ok(rd, s, s + sectors)))
+			rd = NULL;
+		if (rd)
+			atomic_inc(&rd->nr_pending);
+		rcu_read_unlock();
+		rdev[i] = rd;
+		if (rd && !(pg[i] = alloc_page(GFP_KERNEL))) {
+			ret = -ENOMEM;
+			goto out;
+		}
+	}
+	for (b = 0; b < sectors; b += 8) {
+		unsigned char *bm = mat, *inv = mat + k * k, *tbuf = mat + 2 * k * k;
+		sector_t bs = s + b;
+		bool alldata = true;
+
+		nk = 0;
+		for (i = 0; i < n; i++) {
+			ok[i] = rdev[i] && !rk_has_badblock(rdev[i], bs, 8) &&
+				!rk_lost_rw4k(rdev[i], bs, pg[i], REQ_OP_READ);
+			if (i < k && !ok[i])
+				alldata = false;
+			if (ok[i] && nk < k) {
+				srow[nk] = i;
+				src[nk] = page_address(pg[i]);
+				nk++;
+			}
+		}
+		if (nk < k) {
+			ret = 1;
+			continue;
+		}
+		/* a present data column that could not be read: its decode
+		 * may come from torn parity, and parity rewritten to match
+		 * would serve that decode once the member is lost -- leave
+		 * the block to the caller's checks */
+		for (d = 0; d < k; d++)
+			if (rdev[d] && !ok[d])
+				break;
+		if (d < k) {
+			ret = 1;
+			continue;
+		}
+		if (!alldata) {
+			for (j = 0; j < k; j++)
+				for (d = 0; d < k; d++)
+					bm[j * k + d] =
+						lo->gen_matrix[srow[j] * k + d];
+			if (gf_invert_matrix(bm, inv, k) < 0) {
+				ret = 1;
+				continue;
+			}
+		}
+		for (d = 0; d < k; d++) {
+			if (ok[d]) {
+				data[d] = page_address(pg[d]);
+				continue;
+			}
+			if (!dec[d] && !(dec[d] = alloc_page(GFP_KERNEL))) {
+				ret = -ENOMEM;
+				goto out;
+			}
+			data[d] = page_address(dec[d]);
+			raidkm_ec_row(inv + d * k, k, src, data[d], 4096,
+				      NULL, NULL, tbuf, false, NULL, 0, NULL);
+		}
+		for (i = k; i < n; i++) {
+			if (!rdev[i])
+				continue;
+			raidkm_ec_row(lo->gen_matrix + i * k, k, data,
+				      page_address(chk), 4096, NULL, NULL, tbuf,
+				      false, NULL, 0, NULL);
+			if (ok[i] && !memcmp(page_address(chk),
+					     page_address(pg[i]), 4096))
+				continue;
+			if (rk_lost_rw4k(rdev[i], bs, chk,
+					 REQ_OP_WRITE | REQ_FUA | REQ_SYNC))
+				md_error(mddev, rdev[i]);
+		}
+	}
+out:
+	for (i = 0; rdev && i < n; i++) {
+		if (pg && pg[i])
+			__free_page(pg[i]);
+		if (rdev[i])
+			rdev_dec_pending(rdev[i], mddev);
+	}
+	if (w) {
+		if (w->wslot) {
+			raidkm_row_write_unlock(conf, w);
+			raidkm_row_write_unfence(conf);
+		}
+		kfree(w);
+	}
+	for (d = 0; dec && d < k; d++)
+		if (dec[d])
+			__free_page(dec[d]);
+	if (chk)
+		__free_page(chk);
+	kfree(mat);
+	kfree(srow);
+	kfree(data);
+	kfree(src);
+	kfree(dec);
+	kfree(ok);
+	kfree(pg);
+	kfree(rdev);
+	return ret;
+}
 
 /* one 4 KiB block of a member, synchronously (worker context) */
 static int rk_lost_rw4k(struct md_rdev *rdev, sector_t msect, struct page *pg,
@@ -16776,6 +17470,8 @@ static bool rk_lost_spans_done(struct r5conf *conf, u64 row, sector_t lo,
 	sector_t b;
 	bool done = true;
 
+	if (raidkm_lost_marks_stale(conf->lost))
+		return false;
 	rcu_read_lock();
 	sp = xa_load(&conf->lost->spans, row);
 	for (b = lo >> 3; b < (hi + 7) >> 3 && done; b++)
@@ -16821,8 +17517,27 @@ struct rk_lost_job {
 	bool			verify, restore;
 	sector_t		off, len;	/* span check: len != 0 */
 	int			ret;
+	int			epoch;		/* lo->vepoch at the start */
 	struct completion	done;
 };
+
+/* a check done: its mark, unless a member failed since it began */
+static void rk_lost_job_mark(struct r5conf *conf, struct rk_lost_job *j)
+{
+	struct raidkm_lost *lo = conf->lost;
+
+	down_read(&lo->vsem);
+	if (atomic_read(&lo->vepoch) == j->epoch) {
+		if (j->len) {
+			rk_lost_spans_mark(conf, j->row, j->off,
+					   j->off + j->len);
+		} else {
+			set_bit(j->row, lo->verified);
+			rk_lost_spans_drop(conf, j->row);
+		}
+	}
+	up_read(&lo->vsem);
+}
 
 static void rk_lost_job_fn(struct work_struct *work)
 {
@@ -16830,7 +17545,8 @@ static void rk_lost_job_fn(struct work_struct *work)
 	unsigned int noio = memalloc_noio_save();
 
 	if (j->len)
-		j->ret = raidkm_lost_check(j->conf, j->row, j->off, j->len);
+		j->ret = raidkm_lost_check(j->conf, j->row, j->off, j->len,
+					   MaxSector);
 	else
 		j->ret = j->verify ? raidkm_lost_verify_row(j->conf, j->row) : 0;
 	/* a block the check just listed for a returning member is restored
@@ -16893,6 +17609,160 @@ static void raidkm_lost_run_job(struct raidkm_lost *lo, struct rk_lost_job *j)
 }
 
 /*
+ * A block the stripe machine computes from parity -- a read error, or a
+ * member that failed after the bio passed its row's gate -- is only right
+ * if the stripe is not torn.  In a row past the resync point that has not
+ * been checked with the members there now (or at all: a dirty array with
+ * every member is never gated), it may be.  md would serve the computed
+ * block and write it back over the bad sector.  The stripe is held
+ * instead, its row is checked with the members that can be read (the
+ * erroring block counts as missing), and then it goes on: a torn block is
+ * listed (its reads fail), anything else is computed from parity that is
+ * known to agree.
+ */
+static bool raidkm_lost_stripe_untrusted(struct r5conf *conf,
+					 struct stripe_head *sh,
+					 struct stripe_head_state *s)
+{
+	struct raidkm_lost *lo = conf->lost;
+	unsigned int cs = conf->chunk_sectors;
+	u64 row = div_u64(sh->sector, cs);
+	sector_t off = sh->sector - (sector_t)row * cs;
+	int i;
+
+	if (!s->failed || conf->dcl || row >= lo->nrows ||
+	    sh->check_state || sh->reconstruct_state ||
+	    test_bit(STRIPE_COMPUTE_RUN, &sh->state))
+		return false;
+	if ((sector_t)(row + 1) * cs <=
+	    min(READ_ONCE(conf->mddev->recovery_cp), READ_ONCE(lo->dirty_cp)))
+		return false;			/* resynced: parity agrees */
+	if (!raidkm_lost_marks_stale(lo) &&
+	    (test_bit(row, lo->verified) ||
+	     rk_lost_spans_done(conf, row, off, off + 8)))
+		return false;			/* checked with these members */
+	for (i = 0; i < s->failed && i < RAIDKM_MAX_M; i++)
+		if (!is_parity_disk(sh, s->failed_num[i]))
+			return true;		/* a data block to compute */
+	return false;				/* parity from data: always right */
+}
+
+struct rk_lost_parked {
+	struct work_struct	work;
+	struct r5conf		*conf;
+	struct stripe_head	*sh;
+};
+
+static void rk_lost_parked_fn(struct work_struct *work)
+{
+	struct rk_lost_parked *p = container_of(work, struct rk_lost_parked,
+						work);
+	struct r5conf *conf = p->conf;
+	struct raidkm_lost *lo = conf->lost;
+	struct stripe_head *sh = p->sh;
+	u64 row = div_u64(sh->sector, conf->chunk_sectors);
+	struct mutex *l = &lo->vlock[row & (RK_LOST_VLOCKS - 1)];
+	unsigned int noio = memalloc_noio_save();
+	struct rk_lost_job j = { .conf = conf, .row = row, .verify = true };
+	int ret = 0, i;
+
+	mutex_lock(l);
+	j.epoch = atomic_read(&lo->vepoch);
+	if (raidkm_lost_marks_stale(lo) || !test_bit(row, lo->verified)) {
+		ret = raidkm_lost_check(conf, row, 0, conf->chunk_sectors,
+					sh->sector);
+		if (!ret)
+			rk_lost_job_mark(conf, &j);
+	}
+	mutex_unlock(l);
+	if (ret) {
+		/* not checked: what would be computed is listed instead */
+		for (i = 0; i < sh->disks; i++)
+			if (!is_parity_disk(sh, i) &&
+			    (!test_bit(R5_Insync, &sh->dev[i].flags) ||
+			     test_bit(R5_ReadError, &sh->dev[i].flags)) &&
+			    raidkm_lost_add(conf, sh->sector, i))
+				break;
+		if (raidkm_lost_save(conf))
+			pr_err_ratelimited("md/raid:%s: lost list: cannot check or list the stripe at %llu (%d)\n",
+					   mdname(conf->mddev),
+					   (unsigned long long)sh->sector, ret);
+		/* marked checked for this stripe only: its blocks are listed
+		 * (under the epoch rule: a member failing since makes it go) */
+		j.off = sh->sector - (sector_t)row * conf->chunk_sectors;
+		j.len = 8;
+		mutex_lock(l);
+		rk_lost_job_mark(conf, &j);
+		mutex_unlock(l);
+	}
+	memalloc_noio_restore(noio);
+	atomic64_inc(&lo->parked);
+	clear_bit(STRIPE_LOST_PARK, &sh->state);
+	set_bit(STRIPE_HANDLE, &sh->state);
+	raid5_release_stripe(sh);
+	kfree(p);
+}
+
+/* hold @sh (a reference) until its row is checked; true = held */
+static bool raidkm_lost_stripe_park(struct r5conf *conf, struct stripe_head *sh)
+{
+	struct rk_lost_parked *p;
+
+	if (test_and_set_bit(STRIPE_LOST_PARK, &sh->state))
+		return true;			/* already waiting */
+	p = kmalloc(sizeof(*p), GFP_NOIO);
+	if (!p) {
+		clear_bit(STRIPE_LOST_PARK, &sh->state);
+		set_bit(STRIPE_HANDLE, &sh->state);	/* try again */
+		return true;
+	}
+	INIT_WORK(&p->work, rk_lost_parked_fn);
+	p->conf = conf;
+	p->sh = sh;
+	atomic_inc(&sh->count);
+	queue_work(conf->lost->wq, &p->work);
+	return true;
+}
+
+/* reads of a listed block the stripe would compute: they fail */
+static void raidkm_lost_fail_listed_reads(struct r5conf *conf,
+					  struct stripe_head *sh,
+					  struct stripe_head_state *s)
+{
+	int f, i;
+
+	if (!atomic_long_read(&conf->lost->count))
+		return;
+	for (f = 0; f < s->failed && f < RAIDKM_MAX_M; f++) {
+		struct bio *bi;
+
+		i = s->failed_num[f];
+		if (is_parity_disk(sh, i) ||
+		    test_bit(R5_Wantfill, &sh->dev[i].flags) ||
+		    test_bit(R5_UPTODATE, &sh->dev[i].flags) ||
+		    !raidkm_lost_has(conf, sh->sector, i))
+			continue;
+		spin_lock_irq(&sh->stripe_lock);
+		bi = sh->dev[i].toread;
+		sh->dev[i].toread = NULL;
+		spin_unlock_irq(&sh->stripe_lock);
+		if (test_and_clear_bit(R5_Overlap, &sh->dev[i].flags))
+			wake_up_bit(&sh->dev[i].flags, R5_Overlap);
+		if (bi)
+			s->to_read--;
+		while (bi && bi->bi_iter.bi_sector <
+		       sh->dev[i].sector + RAID5_STRIPE_SECTORS(conf)) {
+			struct bio *nextbi = r5_next_bio(conf, bi,
+							 sh->dev[i].sector);
+
+			atomic64_inc(&conf->lost->eio_reads);
+			bio_io_error(bi);
+			bi = nextbi;
+		}
+	}
+}
+
+/*
  * Check @row once.  The check runs on lo->wq: a caller inside the array's
  * own submit_bio (raid5_make_request) has current->bio_list set, so reads
  * it submitted itself would not go out until it returned.
@@ -16906,6 +17776,7 @@ static int raidkm_lost_gate_row(struct r5conf *conf, u64 row)
 
 	mutex_lock(l);
 	j.len = 0;
+	j.epoch = atomic_read(&lo->vepoch);
 	j.verify = raidkm_lost_gating(conf) &&
 		   raidkm_lost_row_unchecked(conf, row);
 	j.restore = raidkm_lost_row_restorable(conf, row);
@@ -16917,8 +17788,7 @@ static int raidkm_lost_gate_row(struct r5conf *conf, u64 row)
 		raidkm_lost_run_job(lo, &j);
 		ret = j.ret;
 		if (!ret && j.verify) {
-			set_bit(row, lo->verified);
-			rk_lost_spans_drop(conf, row);
+			rk_lost_job_mark(conf, &j);
 			atomic64_inc(&lo->rows_verified);
 		}
 	}
@@ -16941,6 +17811,7 @@ static int raidkm_lost_gate_span(struct r5conf *conf, u64 row, sector_t off,
 	int ret = 0;
 
 	mutex_lock(l);
+	j.epoch = atomic_read(&lo->vepoch);
 	if (raidkm_lost_gating(conf) && raidkm_lost_row_unchecked(conf, row) &&
 	    !rk_lost_spans_done(conf, row, off, off + len)) {
 		INIT_WORK_ONSTACK(&j.work, rk_lost_job_fn);
@@ -16954,7 +17825,7 @@ static int raidkm_lost_gate_span(struct r5conf *conf, u64 row, sector_t off,
 		raidkm_lost_run_job(lo, &j);
 		ret = j.ret;
 		if (!ret)
-			rk_lost_spans_mark(conf, row, off, off + len);
+			rk_lost_job_mark(conf, &j);
 	}
 	mutex_unlock(l);
 	return ret;
@@ -17206,6 +18077,7 @@ static void raidkm_lost_gate_ahead(struct r5conf *conf, u64 r0, u64 rmax)
 
 		if (!mutex_trylock(l))
 			continue;
+		j[nj].epoch = atomic_read(&lo->vepoch);
 		v = raidkm_lost_gating(conf) && raidkm_lost_row_unchecked(conf, r);
 		rs = raidkm_lost_row_restorable(conf, r);
 		if (!v && !rs) {
@@ -17225,8 +18097,7 @@ static void raidkm_lost_gate_ahead(struct r5conf *conf, u64 r0, u64 rmax)
 	for (i = 0; i < nj; i++) {
 		wait_for_completion(&j[i].done);
 		if (!j[i].ret && j[i].verify) {
-			set_bit(j[i].row, lo->verified);
-			rk_lost_spans_drop(conf, j[i].row);
+			rk_lost_job_mark(conf, &j[i]);
 			atomic64_inc(&lo->rows_verified);
 		}
 		mutex_unlock(held[i]);
@@ -17501,7 +18372,7 @@ static void release_stripe_plug(struct mddev *mddev,
  */
 static void raidkm_discard_stripe(struct r5conf *conf, struct bio *bi,
 				  sector_t logical_sector, int grp,
-				  struct raidkm_csum_disc *disc)
+				  struct raidkm_csum_disc *disc, u64 ils)
 {
 	struct mddev *mddev = conf->mddev;
 	struct stripe_head *sh;
@@ -17514,6 +18385,9 @@ again:
 		raidkm_csum_wait_clears(conf->csum);
 	sh = raid5_get_active_stripe(conf, NULL, logical_sector,
 				     grp, 0);
+	/* intent log: its member discards wait for the entry (ops_run_io) */
+	if (ils)
+		raidkm_il_stripe_note(&sh->il_seq, ils);
 	set_bit(R5_Overlap, &sh->dev[sh->pd_idx].flags);
 	if (test_bit(STRIPE_SYNCING, &sh->state)) {
 		raid5_release_stripe(sh);
@@ -17673,6 +18547,7 @@ static void make_discard_request(struct mddev *mddev, struct bio *bi)
 	struct raidkm_csum_disc *disc = NULL;
 	bool pass_down, mark_u;
 	int stripe_sectors, ngroups, grp;
+	u64 ils = 0;
 
 	/*
 	 * We need to handle this when io_uring supports discard/trim.  The bio
@@ -17808,11 +18683,19 @@ static void make_discard_request(struct mddev *mddev, struct bio *bi)
 	logical_sector = first_stripe * conf->chunk_sectors;
 	last_sector = last_stripe * conf->chunk_sectors;
 
+	/* intent log: a discard tears stripes as a write does -- an entry
+	 * for the full stripes it trims, durable before any member trim */
+	if (unlikely(conf->il)) {
+		ils = raidkm_il_note(conf, first_stripe * stripe_sectors,
+				     (last_stripe - first_stripe) *
+				     stripe_sectors);
+		raidkm_il_track(conf, bi, ils);
+	}
 	for (; logical_sector < last_sector;
 	     logical_sector += RAID5_STRIPE_SECTORS(conf)) {
 		for (grp = 0; grp < ngroups; grp++)
 			raidkm_discard_stripe(conf, bi, logical_sector, grp,
-					      disc);
+					      disc, ils);
 		/* attached in every group: a write of these blocks now
 		 * waits for the discard, and its CRC is the one to keep */
 		if (disc)
@@ -18116,6 +18999,9 @@ static enum stripe_result make_stripe_request(struct mddev *mddev,
 		goto out_release;
 	}
 
+	/* before the bio is on the stripe: no pass may write it first */
+	if (ctx->il_seq)
+		raidkm_il_stripe_note(&sh->il_seq, ctx->il_seq);
 	if (!add_all_stripe_bios(conf, ctx, sh, bi, rw, previous)) {
 		ret = STRIPE_RETRY;
 		goto out;
@@ -18293,9 +19179,18 @@ static bool raid5_make_request(struct mddev *mddev, struct bio * bi)
 	const int rw = bio_data_dir(bi);
 	enum stripe_result res = STRIPE_SUCCESS;
 	int s, stripe_cnt;
+	u64 ils = 0;
 
 	if (unlikely(bi->bi_opf & REQ_PREFLUSH)) {
-		int ret = log_handle_flush_request(conf, bi);
+		int ret;
+
+		/* early acks: the full records of acked writes first */
+		if (unlikely(conf->stash) &&
+		    raidkm_stash_flush_barrier(conf, bi)) {
+			bio_wouldblock_error(bi);
+			return true;
+		}
+		ret = log_handle_flush_request(conf, bi);
 
 		if (ret == 0)
 			return true;
@@ -18418,10 +19313,19 @@ static bool raid5_make_request(struct mddev *mddev, struct bio * bi)
 		raidkm_rowmap_note_write(conf, bi->bi_iter.bi_sector,
 					 bio_sectors(bi));
 
+	/* intent log: the entry goes out now, before any member write of
+	 * this bio (stripe path: ops_run_io holds; row path: waits below) */
+	if (unlikely(conf->il) && rw == WRITE && bio_sectors(bi)) {
+		ils = raidkm_il_note(conf, bi->bi_iter.bi_sector,
+				     bio_sectors(bi));
+		/* the entry dies when the clone returns */
+		raidkm_il_track(conf, bi, ils);
+	}
+
 	/* a bio of whole rows may go to the row layer, all of it -- before
 	 * the stripe path's context is set up, which it does not need */
 	if (rw == WRITE && raidkm_row_write_ok(mddev, conf, bi) &&
-	    raidkm_row_write_bio(mddev, conf, bi)) {
+	    raidkm_row_write_bio(mddev, conf, bi, ils)) {
 		md_write_end(mddev);
 		bio_endio(bi);
 		return true;
@@ -18437,6 +19341,7 @@ static bool raid5_make_request(struct mddev *mddev, struct bio * bi)
 	memset(ctx, 0, conf->ctx_size);
 	ctx->first_sector = logical_sector;
 	ctx->last_sector = bio_end_sector(bi);
+	ctx->il_seq = ils;
 	/*
 	 * if r5l_handle_flush_request() didn't clear REQ_PREFLUSH,
 	 * we need to flush journal device
@@ -21696,6 +22601,17 @@ static sector_t raid5_sync_request(struct mddev *mddev, sector_t sector_nr,
 				conf->csum_fullsync = conf->csum_nobitmap =
 					false;
 		}
+		if (unlikely(conf->lost)) {
+			bool whole = mddev->curr_resync >= max_sector &&
+				!test_bit(MD_RECOVERY_INTR, &mddev->recovery) &&
+				test_bit(MD_RECOVERY_SYNC, &mddev->recovery) &&
+				!test_bit(MD_RECOVERY_CHECK, &mddev->recovery) &&
+				!conf->csum_sync_skipped;
+
+			raidkm_lost_sync_end(conf, whole);
+			if (whole && unlikely(conf->il))
+				raidkm_il_resynced(conf);
+		}
 		conf->csum_sync_skipped = false;
 		if (mddev->bitmap)
 			mddev->bitmap_ops->close_sync(mddev);
@@ -21728,6 +22644,9 @@ static sector_t raid5_sync_request(struct mddev *mddev, sector_t sector_nr,
 
 	if (test_bit(MD_RECOVERY_RESHAPE, &mddev->recovery))
 		return reshape_request(mddev, sector_nr, skipped);
+
+	if (unlikely(conf->lost) && conf->lost->pass_start == MaxSector)
+		conf->lost->pass_start = sector_nr;	/* raidkm_lost_sync_end */
 
 	/* Declustered Phase 4: a copy-from-spare rebalance rides md's RECOVER
 	 * for the added replacement — intercept ONLY a genuine RECOVER pass.
@@ -21803,6 +22722,16 @@ static sector_t raid5_sync_request(struct mddev *mddev, sector_t sector_nr,
 	if (mddev->degraded >= conf->max_degraded &&
 	    test_bit(MD_RECOVERY_SYNC, &mddev->recovery)) {
 		sector_t rv = mddev->dev_sectors - sector_nr;
+
+		/* lost list: the rows past the resync point stay checked
+		 * after md records the array clean -- kept on disk first */
+		if (unlikely(conf->lost) &&
+		    raidkm_lost_sync_skip(conf, sector_nr)) {
+			pr_err("md/raid:%s: lost list: cannot keep the resync point; the pass is frozen\n",
+			       mdname(mddev));
+			set_bit(MD_RECOVERY_FROZEN, &mddev->recovery);
+			return 0;
+		}
 		/* nothing re-derived: the CRCs still lag (csum_fullsync) */
 		conf->csum_sync_skipped = true;
 		*skipped = 1;
@@ -22195,6 +23124,8 @@ static int  retry_aligned_read(struct r5conf *conf, struct bio *raid_bio,
 
 		set_bit(R5_ReadNoMerge, &sh->dev[dd_idx].flags);
 		handle_stripe(sh);
+		if (unlikely(conf->stash))
+			raidkm_stash_batch_tail(conf, &sh, 1);
 		raid5_release_stripe(sh);
 		handled++;
 	}
@@ -22224,6 +23155,11 @@ static int handle_active_stripes(struct r5conf *conf, int group,
 			if (!list_empty(temp_inactive_list + i))
 				break;
 		if (i == NR_STRIPE_HASH_LOCKS) {
+			/* stash: an idle group worker leaves the units to the
+			 * thread that filled them (raidkm_stash_issue_md) */
+			if (worker && unlikely(conf->stash) &&
+			    raidkm_stash_issue_md())
+				return batch_size;
 			spin_unlock_irq(&conf->device_lock);
 			log_flush_stripe_to_raid(conf);
 			spin_lock_irq(&conf->device_lock);
@@ -22252,6 +23188,11 @@ static int handle_active_stripes(struct r5conf *conf, int group,
 			flush = false;
 	for (i = 0; i < batch_size; i++)
 		handle_stripe(batch[i]);
+	/* stash: the batch's bios go, then its late intents/full records
+	 * (the batch tail flushes the plug only with records due; the
+	 * per-batch flush below applies to a stash array as to any other) */
+	if (unlikely(conf->stash))
+		raidkm_stash_batch_tail(conf, batch, batch_size);
 	log_write_stripe_run(conf);
 	/*
 	 * rk_batch_flush: the worker's plug holds every member bio it has
@@ -22549,6 +23490,8 @@ static void raid5d(struct md_thread *thread)
 						   conf->temp_inactive_list);
 			}
 		}
+		if (unlikely(conf->il) && !list_empty(&conf->il_list))
+			raidkm_il_activate(conf, conf->temp_inactive_list);
 		raid5_activate_delayed(conf);
 
 		while ((bio = remove_bio_from_retry(conf, &offset))) {
@@ -24976,6 +25919,7 @@ static void free_conf(struct r5conf *conf)
 
 	log_exit(conf);
 	raidkm_snap_free(conf);
+	raidkm_il_free(conf);
 	raidkm_stash_free(conf);
 	raidkm_lost_free(conf);
 	raidkm_rowmap_free(conf);
@@ -25120,6 +26064,20 @@ static struct r5conf *setup_conf(struct mddev *mddev)
 			pr_warn("md/raid:%s: raidkm layout 0x%x has unknown bits (known mask 0x%x)\n",
 				mdname(mddev), mddev->new_layout,
 				rkm_known);
+			return ERR_PTR(-EINVAL);
+		}
+		if (!raidkm_layout_is_dcl(mddev->new_layout) &&
+		    (mddev->new_layout & RAIDKM_LAYOUT_STASH_REC) &&
+		    !(mddev->new_layout & RAIDKM_LAYOUT_STASH)) {
+			pr_warn("md/raid:%s: raidkm layout 0x%x: write records without the stash\n",
+				mdname(mddev), mddev->new_layout);
+			return ERR_PTR(-EINVAL);
+		}
+		if (!raidkm_layout_is_dcl(mddev->new_layout) &&
+		    (mddev->new_layout & RAIDKM_LAYOUT_INTENT) &&
+		    !(mddev->new_layout & RAIDKM_LAYOUT_LOST)) {
+			pr_warn("md/raid:%s: raidkm layout 0x%x: the intent log needs the lost list\n",
+				mdname(mddev), mddev->new_layout);
 			return ERR_PTR(-EINVAL);
 		}
 		if ((mddev->new_layout & RAIDKM_LAYOUT_STASH_META) &&
@@ -25280,6 +26238,7 @@ static struct r5conf *setup_conf(struct mddev *mddev)
 	INIT_LIST_HEAD(&conf->hold_list);
 	INIT_LIST_HEAD(&conf->delayed_list);
 	INIT_LIST_HEAD(&conf->bitmap_list);
+	INIT_LIST_HEAD(&conf->il_list);
 	init_llist_head(&conf->released_stripes);
 	atomic_set(&conf->active_stripes, 0);
 	atomic_set(&conf->preread_active_stripes, 0);
@@ -26008,6 +26967,12 @@ static int raid5_set_limits(struct mddev *mddev)
 	    lim.max_discard_sectors < (stripe >> 9) ||
 	    lim.discard_granularity < stripe)
 		lim.max_hw_discard_sectors = 0;
+	/* write records: a discard would change stripes without a record
+	 * (its blocks have no version to hash): no discard */
+	if (conf->level == RAID_KM_LEVEL &&
+	    !raidkm_layout_is_dcl(mddev->new_layout) &&
+	    (mddev->new_layout & RAIDKM_LAYOUT_STASH_REC))
+		lim.max_hw_discard_sectors = 0;
 
 	/*
 	 * Requests require having a bitmap for each stripe.
@@ -26076,6 +27041,133 @@ static bool raidkm_lost_was_active(struct r5conf *conf, int slot)
 		return false;	/* every survivor holds the same roles */
 	}
 	return false;
+}
+
+/*
+ * Intent log recovery (prototype): every stripe a live entry touches may
+ * be torn.  Its data blocks on members that are missing (or not in sync)
+ * go on the lost list -- in-flight data and the neighbours it may have
+ * cost -- and every other stripe is whole, so no row check is needed.
+ * Then each listed stripe is settled (raidkm_stash_settle: every present
+ * parity rewritten from the data as it is, a missing column as decoded now
+ * -- listed), so a member lost later is not decoded from torn parity.
+ *
+ * With every member present nothing is listed, but the stripes are settled
+ * all the same (a resync of just them): otherwise members lost before md's
+ * resync reaches them -- m of them, on the running array -- would leave
+ * the lost list's row check nothing to check with, and it would list every
+ * missing block past the resync point.  Settled, the whole array is
+ * consistent and no row needs a check.
+ */
+static bool rk_il_missing(struct r5conf *conf, int i)
+{
+	struct md_rdev *rd = READ_ONCE(conf->disks[i].rdev);
+
+	return !rd || test_bit(Faulty, &rd->flags) ||
+	       !test_bit(In_sync, &rd->flags);
+}
+
+int raidkm_il_list(struct r5conf *conf)
+{
+	int n = conf->raid_disks, m = conf->m, k = n - m, i, g, dd, ret = 0;
+	unsigned int ss = RAID5_STRIPE_SECTORS(conf), sectors;
+	unsigned long e = 0, listed = 0, stripes = 0, settled = 0, serr = 0;
+	int map[RAIDKM_MAX_STRIPE_DISKS];
+	sector_t last_settled = MaxSector;
+	struct stripe_head *sh;
+	bool miss[RAIDKM_MAX_STRIPE_DISKS] = { };
+	bool any = false, ro = conf->mddev->ro;
+	bool can_settle = !conf->dcl &&
+		raidkm_layout_is_rotating(conf->mddev->new_layout);
+	sector_t s;
+
+	if (n > RAIDKM_MAX_STRIPE_DISKS)
+		return -EINVAL;
+	for (i = 0; i < n; i++) {
+		miss[i] = rk_il_missing(conf, i);
+		any |= miss[i];
+	}
+	/* read-only with nothing to list: the ranges stay for the first
+	 * write (rk_il_rw_fn), which settles */
+	if (ro && conf->lost && !any)
+		return 0;
+	/* nothing missing and no settle: md's resync covers the stripes,
+	 * and the row checks stay for members lost before it ends */
+	if (!conf->lost || (!any && !can_settle)) {
+		if (!ro)
+			raidkm_il_live_done(conf);
+		return 0;
+	}
+	sh = kzalloc(struct_size(sh, dev, n), GFP_KERNEL);
+	if (!sh)
+		return -ENOMEM;
+	sh->raid_conf = conf;
+	sh->disks = n;
+	while (raidkm_il_live(conf, e++, &s, &sectors)) {
+		sector_t end = s + sectors;
+
+		for (s = round_down(s, ss); s < end && !ret; s += ss) {
+			sector_t msect = raid5_compute_sector(conf, s, 0, &dd, sh);
+			int r;
+
+			stripes++;
+			for (i = 0; i < n; i++) {
+				if (!miss[i] || is_parity_disk(sh, i))
+					continue;
+				ret = raidkm_lost_add(conf, msect, i);
+				if (ret)
+					break;
+				listed++;
+			}
+			if (ret || ro || msect == last_settled || !can_settle)
+				continue;
+			/* rotating layout: data g at pd + m + g, parity j at
+			 * pd + j (as the write records' recovery) */
+			for (i = 0; i < n; i++)
+				map[i] = i < k ? (sh->pd_idx + m + i) % n :
+						 (sh->pd_idx + i - k) % n;
+			r = raidkm_stash_settle(conf, msect, ss, map);
+			if (r)		/* -errno, or 1: not every block settled */
+				serr++;
+			else
+				settled++;
+			last_settled = msect;
+			/* a member lost meanwhile: settle decoded its blocks
+			 * from what may be torn parity -- list them, and its
+			 * blocks in every later stripe */
+			for (g = 0; g < k && !ret; g++) {
+				i = map[g];
+				if (miss[i] || !rk_il_missing(conf, i))
+					continue;
+				miss[i] = any = true;
+				ret = raidkm_lost_add(conf, msect, i);
+				listed++;
+			}
+		}
+		if (ret)
+			break;
+	}
+	kfree(sh);
+	if (!ro)
+		raidkm_il_live_done(conf);
+	if (ret)
+		return ret;
+	/* every other stripe is whole -- but only if the log is complete
+	 * and every listed stripe settled: otherwise the lost list's row
+	 * checks stay (they can only list too much) */
+	/* every row consistent only if every logged stripe was settled --
+	 * or with m members missing, where no settle is possible and no
+	 * further member can be lost (the listed blocks cover the rest).
+	 * Not after a read-only pass at fewer than m missing: the first
+	 * write's re-run (rk_il_rw_fn) settles and marks. */
+	if (raidkm_il_start_ok(conf) && !serr &&
+	    ((can_settle && !ro) || conf->mddev->degraded >= conf->m))
+		raidkm_lost_verified_all(conf);
+	if (!ro)
+		ret = raidkm_lost_save(conf);
+	pr_warn("md/raid:%s: intent log: %lu live entries, %lu stripes, %lu blocks of missing members listed (EIO until they return), %lu stripes settled, %lu settle errors\n",
+		mdname(conf->mddev), e - 1, stripes, listed, settled, serr);
+	return ret;
 }
 
 /* the dirty degraded start: a missing member that dropped out with the
@@ -26459,6 +27551,10 @@ static int raid5_run(struct mddev *mddev)
 			ret = raidkm_lost_matrix(conf);
 		if (ret)
 			goto abort;
+		/* a resync md gave up with members missing: still dirty
+		 * from there (raidkm_lost_sync_skip) */
+		if (conf->lost->dirty_cp < mddev->recovery_cp)
+			mddev->recovery_cp = conf->lost->dirty_cp;
 		/* members assembled behind, for a bitmap recovery: back with
 		 * their own data */
 		rdev_for_each(rdev, mddev)
@@ -26483,13 +27579,23 @@ static int raid5_run(struct mddev *mddev)
 		if (ret)
 			goto abort;
 	}
+	/* intent log: its devices from mdadm (raidkm_il_init) */
+	if (conf->level == RAID_KM_LEVEL) {
+		ret = raidkm_il_init(conf);
+		if (ret)
+			goto abort;
+	}
 
 	if (mddev->degraded > dirty_parity_disks &&
 	    mddev->recovery_cp != MaxSector) {
 		if (test_bit(MD_HAS_PPL, &mddev->flags))
 			pr_crit("md/raid:%s: starting dirty degraded array with PPL.\n",
 				mdname(mddev));
-		else if (conf->lost && mddev->degraded < conf->m &&
+		else if (conf->lost &&
+			 (mddev->degraded < conf->m ||
+			  (mddev->degraded == conf->m &&
+			   (raidkm_stash_rec_start_ok(conf) ||
+			    raidkm_il_start_ok(conf)))) &&
 			 raidkm_lost_start_missing(conf))
 			pr_warn("md/raid:%s: starting dirty degraded array: each row past the resync point is checked against every parity before its first use; blocks that cannot be rebuilt read as errors (md/rk_lost)\n",
 				mdname(mddev));
@@ -26503,6 +27609,19 @@ static int raid5_run(struct mddev *mddev)
 		}
 	}
 
+	/* intent log: the stripes of live entries are listed before anything
+	 * reads them (the scan ran in raidkm_il_init) */
+	if (conf->il && mddev->recovery_cp != MaxSector) {
+		ret = raidkm_il_list(conf);
+		if (ret) {
+			pr_err("md/raid:%s: intent log: cannot list (%d)\n",
+			       mdname(mddev), ret);
+			goto abort;
+		}
+	} else if (conf->il) {
+		raidkm_il_live_done(conf);
+	}
+
 	/* stash mode: a dirty array's half-written stripes put right from
 	 * the stash before anything else touches them (read-only: before the
 	 * first write, raidkm_lost_bio) */
@@ -26510,6 +27629,15 @@ static int raid5_run(struct mddev *mddev)
 		ret = raidkm_stash_start(conf);
 		if (ret) {
 			pr_err("md/raid:%s: stash: cannot start (%d)\n",
+			       mdname(mddev), ret);
+			goto abort;
+		}
+	} else if (conf->stash) {
+		/* write records, read-only and degraded: the recorded
+		 * stripes read as lost until the first write */
+		ret = raidkm_stash_prelist(conf);
+		if (ret) {
+			pr_err("md/raid:%s: stash: cannot start read-only (%d)\n",
 			       mdname(mddev), ret);
 			goto abort;
 		}
@@ -26691,6 +27819,14 @@ static int raid5_spare_active(struct mddev *mddev)
 	spin_lock_irqsave(&conf->device_lock, flags);
 	mddev->degraded = raid5_calc_degraded(conf);
 	spin_unlock_irqrestore(&conf->device_lock, flags);
+	/* lost list: a member back, and rows past a resync md gave up
+	 * still unresynced -- resync them now that there is parity to do
+	 * it with (raidkm_lost_sync_end then drops the point) */
+	if (conf->lost && mddev->degraded < conf->max_degraded &&
+	    conf->lost->dirty_cp < mddev->recovery_cp) {
+		mddev->recovery_cp = conf->lost->dirty_cp;
+		set_bit(MD_SB_CHANGE_DEVS, &mddev->sb_flags);
+	}
 	print_raid5_conf(conf);
 	return count;
 }
@@ -27487,6 +28623,13 @@ static int raid5_start_reshape(struct mddev *mddev)
 	 * again from 0 at once, and the back-off has to carry over that.
 	 * An assembled array starts with a fresh conf. */
 	conf->reshape_retry_ms = 0;
+	/* intent log: a retried bio's clone carries our end_io wrapper,
+	 * which the reshape-retry path does not know */
+	if (conf->il) {
+		pr_err("md/raid:%s: intent log: a reshape is not supported with it\n",
+		       mdname(mddev));
+		return -EBUSY;
+	}
 	if (conf->dcl)
 		return raidkm_dcl_start_reshape(mddev);
 	int i;
@@ -27907,13 +29050,17 @@ static void raid5_quiesce(struct mddev *mddev, int quiesce)
 		 * quiesce started and reverts to slow (locked) path.
 		 */
 		smp_store_release(&conf->quiesce, 2);
+		if (conf->stash)
+			raidkm_stash_quiesce_kick(conf);
 		/* row writes too: their completion work still uses its
 		 * context and conf after the stripes are released
-		 * (raidkm_row_write_done) */
+		 * (raidkm_row_write_done); and stash-parked stripes, out of
+		 * active_stripes with their record in flight */
 		wait_event_cmd(conf->wait_for_quiescent,
 				    atomic_read(&conf->active_stripes) == 0 &&
 				    atomic_read(&conf->active_aligned_reads) == 0 &&
-				    atomic_read(&conf->row_writes) == 0,
+				    atomic_read(&conf->row_writes) == 0 &&
+				    !raidkm_stash_parked(conf),
 				    unlock_all_device_hash_locks_irq(conf),
 				    lock_all_device_hash_locks_irq(conf));
 		conf->quiesce = 1;
