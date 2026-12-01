@@ -629,6 +629,18 @@ pc_check_cut() {	# pc_check_cut <tag> <mark> <mode> <cut> <seed>
 	sub=(); for i in "${!devs[@]}"; do [[ " $miss " == *" $i "* ]] || sub+=("${devs[$i]}"); done
 	if [ "$PC_LOST" = 1 ]; then
 		# the lost list: the start must go, and nothing it serves be wrong
+		# with more than half of m missing the check cannot tell every torn
+		# stripe: refused, unless the write records or the intent log know
+		if [ $((2 * PC_MISSING)) -gt "$PC_M" ] &&
+		   [[ "${PC_CREATE_EXTRA:-}" != *stash*rec* && "${PC_CREATE_EXTRA:-}" != *intent-log* ]]; then
+			if pc_assemble_degraded "${sub[@]}"; then
+				rk_fail "$tag: without member $miss: more than half of m missing STARTED"
+			else
+				rk_pass "$tag: without member $miss: refused (more than half of m missing)"
+			fi
+			pc_detach_copies
+			return
+		fi
 		if ! pc_assemble_degraded "${sub[@]}"; then
 			rk_fail "$tag: without member $miss: lost list, but the dirty degraded start was refused"
 			pc_detach_copies

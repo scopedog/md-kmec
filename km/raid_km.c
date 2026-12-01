@@ -8127,6 +8127,8 @@ static void raid5_end_read_request(struct bio * bi)
 			clear_bit(R5_ReWrite, &sh->dev[i].flags);
 		} else if (test_bit(R5_ReadNoMerge, &sh->dev[i].flags))
 			clear_bit(R5_ReadNoMerge, &sh->dev[i].flags);
+		if (unlikely(test_bit(R5_LostRetry, &sh->dev[i].flags)))
+			clear_bit(R5_LostRetry, &sh->dev[i].flags);
 
 		if (test_bit(R5_InJournal, &sh->dev[i].flags))
 			/*
@@ -9381,12 +9383,16 @@ handle_failed_stripe(struct r5conf *conf, struct stripe_head *sh,
 		     struct stripe_head_state *s, int disks)
 {
 	int i;
+	/* lost list full: few enough failed, but nothing may be computed here
+	 * -- the members are not to blame */
+	bool refuse = conf->lost && s->failed <= raidkm_sh_m(sh);
+
 	BUG_ON(sh->batch_head);
 	for (i = disks; i--; ) {
 		struct bio *bi;
 		bool bitmap_end = false;
 
-		if (test_bit(R5_ReadError, &sh->dev[i].flags)) {
+		if (test_bit(R5_ReadError, &sh->dev[i].flags) && !refuse) {
 			struct md_rdev *rdev =
 				conf->disks[raidkm_sh_pdisk(conf, sh, i)].rdev;
 
@@ -9457,7 +9463,7 @@ handle_failed_stripe(struct r5conf *conf, struct stripe_head *sh,
 		 * the data has not reached the cache yet.
 		 */
 		if (!test_bit(R5_Wantfill, &sh->dev[i].flags) &&
-		    s->failed > raidkm_sh_m(sh) &&
+		    (s->failed > raidkm_sh_m(sh) || refuse) &&
 		    (!test_bit(R5_Insync, &sh->dev[i].flags) ||
 		      test_bit(R5_ReadError, &sh->dev[i].flags))) {
 			spin_lock_irq(&sh->stripe_lock);
@@ -11590,6 +11596,7 @@ static void handle_stripe(struct stripe_head *sh)
 	int prexor;
 	int disks = sh->disks;
 	struct r5dev *pdev, *qdev;
+	bool lost_refuse = false;
 
 	clear_bit(STRIPE_HANDLE, &sh->state);
 	clear_bit(STRIPE_STASH_GATED, &sh->state);
@@ -11663,10 +11670,19 @@ static void handle_stripe(struct stripe_head *sh)
 	/* lost list: nothing is computed from parity that may be torn
 	 * (raidkm_lost_stripe_untrusted), and a listed block is not served */
 	if (unlikely(conf->lost) && s.failed) {
-		if (raidkm_lost_stripe_untrusted(conf, sh, &s) &&
-		    raidkm_lost_stripe_park(conf, sh))
-			goto finish;
+		if (raidkm_lost_stripe_untrusted(conf, sh, &s)) {
+			/* not in the middle of its writes: their end handles it */
+			if (s.locked)
+				goto finish;
+			/* a full list takes no entry for the block: nothing
+			 * may be computed from this stripe */
+			lost_refuse = raidkm_lost_full(conf);
+			if (!lost_refuse && raidkm_lost_stripe_park(conf, sh))
+				goto finish;
+		}
 		raidkm_lost_fail_listed_reads(conf, sh, &s);
+	} else if (unlikely(test_bit(STRIPE_LOST_OK, &sh->state))) {
+		clear_bit(STRIPE_LOST_OK, &sh->state);
 	}
 
 	/*
@@ -11699,7 +11715,7 @@ static void handle_stripe(struct stripe_head *sh)
 	 * When journal device failed (log_failed), we will only process
 	 * the stripe if there is data need write to raid disks
 	 */
-	if (s.failed > raidkm_sh_m(sh) ||
+	if (s.failed > raidkm_sh_m(sh) || lost_refuse ||
 	    (s.log_failed && s.injournal == 0)) {
 		sh->check_state = 0;
 		sh->reconstruct_state = 0;
@@ -11708,6 +11724,10 @@ static void handle_stripe(struct stripe_head *sh)
 			handle_failed_stripe(conf, sh, &s, disks);
 		if (s.syncing + s.replacing)
 			handle_failed_sync(conf, sh, &s);
+		/* few enough failed to compute: not from this stripe.  Only
+		 * reads of its readable blocks are left */
+		if (lost_refuse)
+			s.to_write = s.written = s.non_overwrite = 0;
 	}
 
 	/* Now we check to see if any write operations have recently
@@ -16294,8 +16314,17 @@ static bool raidkm_row_write_bio(struct mddev *mddev, struct r5conf *conf,
 	}
 	/* intent log: the member writes only once the entry is durable (it
 	 * went out at bio entry, so the preps above overlapped it) */
-	if (ils)
+	if (ils) {
 		raidkm_il_wait(conf, ils);
+		/* every member failed while we waited and the entry is on no
+		 * log: a member that only looked dead must not get the row.
+		 * The stripe cache fails the bio (nothing is written) */
+		if (raidkm_il_dead(conf)) {
+			for (i = 0; i < n; i++)
+				raidkm_row_write_unprep(conf, w[i]);
+			return false;
+		}
+	}
 	for (i = 0; i < n; i++)
 		raidkm_row_write_go(mddev, w[i]);
 	return true;
@@ -16326,7 +16355,7 @@ static bool raidkm_lost_row_unchecked(struct r5conf *conf, u64 row)
 {
 	struct raidkm_lost *lo = conf->lost;
 
-	if (row >= lo->nrows)
+	if (row >= lo->nrows || READ_ONCE(lo->consistent))
 		return false;
 	if (!raidkm_lost_marks_stale(lo) && test_bit(row, lo->verified))
 		return false;
@@ -16341,6 +16370,11 @@ static bool lost_test_no_check;
 module_param(lost_test_no_check, bool, 0644);
 MODULE_PARM_DESC(lost_test_no_check,
 		 "TESTING ONLY: skip the lost list's row check (serves what a forced dirty degraded start would)");
+
+static unsigned int lost_test_parked_ms;
+module_param(lost_test_parked_ms, uint, 0644);
+MODULE_PARM_DESC(lost_test_parked_ms,
+		 "TESTING ONLY: wait this long before the row of a held stripe is checked (a test clears a read error there)");
 
 /* the generator every encode and decode uses (raidkm_row_decode's) */
 static int raidkm_lost_matrix(struct r5conf *conf)
@@ -16365,6 +16399,19 @@ struct rk_lost_rdio {
 	int			col;
 };
 
+/*
+ * What a check found of one 4 KiB stripe (@off in its row): @cons = every
+ * column that read was compared and they agree, with enough of them to
+ * tell; @unread = the members that are there and could not be read.  Unlike
+ * the whole mark this holds for now only: an unread one may be readable
+ * later and was not compared.
+ */
+struct rk_lost_one {
+	sector_t		off;
+	bool			cons;
+	DECLARE_BITMAP(unread, RAIDKM_MAX_STRIPE_DISKS);
+};
+
 /* one row check: columns in generator order (data 0..k-1, then parity) */
 struct rk_lost_vw {
 	struct r5conf		*conf;
@@ -16383,6 +16430,12 @@ struct rk_lost_vw {
 	void			*chk;
 	unsigned int		span;			/* bytes per buffer */
 	unsigned char		*b, *inv, *tbuf;	/* k*k, k*k, k*32 */
+	/* per 4 KiB stripe of the row (span_longs longs each): found whole
+	 * by this pass, and by an earlier check */
+	unsigned long		*wmap, *prior;
+	struct rk_lost_one	*one;		/* NULL, or a block to tell more of */
+	/* checked before by this session (a write may have gone through) */
+	unsigned long		*seen;
 	/* what the check found, added only once the row held still */
 	struct { sector_t msect; int member; } *ents;
 	int			nents, maxents;
@@ -16404,8 +16457,16 @@ static void rk_lost_endio(struct bio *bio)
  * Check member sectors [base + off, + len) of the row.  The missing data
  * columns are rebuilt from the first k columns that read, and every other
  * column that read is re-encoded and compared, per 4 KiB block.  A block
- * where any comparison fails -- or that has no column left to compare with
- * -- goes on the list for every data column that could not be read.
+ * where any comparison fails -- or that has too few columns left to compare
+ * with -- goes on the list for every data column that could not be read.
+ *
+ * Too few: fewer than the u data columns to rebuild.  A torn write of one
+ * block leaves a difference in some of the parities and none in the others.
+ * u rebuilt columns can hide it only if it misses fewer than u parities and
+ * touches at most u (any u, and u + 1, rows of the generator's columns are
+ * independent): with u + s parities left that needs s < u.  Then (m = 3 and
+ * two missing: s = 1) some torn stripes agree with every column there is and
+ * would be rebuilt as blocks that were never written.
  * Returns how many blocks were added, or -errno.  Worker context.
  */
 static int raidkm_lost_verify_span(struct rk_lost_vw *w, sector_t base,
@@ -16417,7 +16478,8 @@ static int raidkm_lost_verify_span(struct rk_lost_vw *w, sector_t base,
 	size_t bytes = (size_t)len << 9;
 	sector_t s0 = base + off;
 	unsigned int b, nblk = len >> 3;
-	bool miss_data = false;
+	bool listed = true, rderr = false, gone = false, few = false;
+	int nmiss = 0;
 	DECLARE_BITMAP(torn, 256);
 
 	bitmap_zero(torn, 256);
@@ -16457,14 +16519,42 @@ static int raidkm_lost_verify_span(struct rk_lost_vw *w, sector_t base,
 	wait_for_completion_io(&w->done);
 
 	for (i = 0; i < n; i++) {
-		if (i < k && !w->ok[i])
-			miss_data = true;
+		if (i < k && !w->ok[i]) {
+			nmiss++;
+			if (!w->rdev[i] ||
+			    !raidkm_row_member_ok(w->rdev[i], s0, s0 + len))
+				gone = true;
+			/* the log listed this member's torn blocks already */
+			if (!raidkm_lost_log_has(conf, w->member[i]))
+				listed = false;
+		}
 		nok += w->ok[i];
+		if (!w->ok[i] && w->rdev[i] &&
+		    raidkm_row_member_ok(w->rdev[i], s0, s0 + len))
+			rderr = true;	/* a read error, or a bad block */
 	}
-	if (!miss_data)
-		return 0;	/* every data column is on disk as it is */
-	if (nok < k + 1)
+	/* every data column read (nmiss 0): nothing to list, but the stripes
+	 * that agree with the parities are found whole, for a read error in
+	 * them later (rk_lost_parked_fn) */
+	if (rderr && len > 8) {
+		/* a read error fails its column for the whole span: judge
+		 * block by block, for the blocks it did not hit */
+		for (b = 0; b < nblk; b++) {
+			int r = raidkm_lost_verify_span(w, base, off + b * 8, 8);
+
+			if (r < 0)
+				return r;
+			added += r;
+		}
+		return added;
+	}
+	if (nok < k + nmiss && !listed)
 		goto unverifiable;
+	if (nok < k + 1) {
+		if (listed && nok == k)
+			return 0;	/* nothing to compare, nothing to add */
+		goto unverifiable;
+	}
 
 	for (i = 0; i < n && nsrc < k; i++)
 		if (w->ok[i]) {
@@ -16515,10 +16605,37 @@ unverifiable:
 	bitmap_fill(torn, nblk);
 record:
 	for (b = 0; b < nblk; b++) {
-		if (!test_bit(b, torn))
+		unsigned int sb = (off >> 3) + b;
+
+		if (test_bit(sb, w->prior))
+			continue;	/* whole: nothing to list */
+		/*
+		 * A member that is missing is decoded from any columns there
+		 * are -- also from one that could not be read now, and so was
+		 * not compared, once it can be.
+		 */
+		few = gone && rderr && !listed && !test_bit(b, torn);
+		if (w->one && w->one->off >> 3 == sb && !test_bit(b, torn) &&
+		    nok >= k + nmiss && (len == 8 || !rderr)) {
+			w->one->cons = true;
+			for (i = 0; i < n; i++)
+				if (!w->ok[i] && w->rdev[i] &&
+				    raidkm_row_member_ok(w->rdev[i], s0, s0 + len))
+					__set_bit(w->member[i], w->one->unread);
+		}
+		if (!test_bit(b, torn) && !few) {
+			/* whole: every column compared.  One that is there and
+			 * could not be read now may be readable later, and it
+			 * was never compared (a missing one is rebuilt first) */
+			if (nok >= k + nmiss && !rderr)
+				__set_bit(sb, w->wmap);
 			continue;
+		}
 		for (d = 0; d < k; d++) {
 			if (w->ok[d])
+				continue;
+			if (few && w->rdev[d] &&
+			    raidkm_row_member_ok(w->rdev[d], s0, s0 + len))
 				continue;
 			if (WARN_ON_ONCE(w->nents >= w->maxents))
 				return -ENOSPC;
@@ -16624,10 +16741,90 @@ static int rk_lost_vw_alloc(struct rk_lost_vw *w, unsigned int span)
 	return w->chk ? 0 : -ENOMEM;
 }
 
+/* the row's marks, made if there are none yet (its vlock held, vsem read) */
+static struct rk_lost_spans *rk_lost_spans_get(struct r5conf *conf, u64 row)
+{
+	struct raidkm_lost *lo = conf->lost;
+	struct rk_lost_spans *sp = xa_load(&lo->spans, row);
+
+	if (sp)
+		return sp;
+	sp = kzalloc(struct_size(sp, bits, 2 * lo->span_longs), GFP_NOIO);
+	if (!sp || xa_is_err(xa_store(&lo->spans, row, sp, GFP_NOIO))) {
+		kfree(sp);
+		return NULL;
+	}
+	return sp;
+}
+
+/* the row's stripes found whole so far -> @map; all of [@lo, @hi) is? */
+static bool rk_lost_whole_get(struct r5conf *conf, u64 row, unsigned long *map,
+			      sector_t lo, sector_t hi)
+{
+	struct raidkm_lost *l = conf->lost;
+	struct rk_lost_spans *sp;
+
+	bitmap_zero(map, l->span_longs * BITS_PER_LONG);
+	if (test_bit(row, l->whole)) {
+		bitmap_fill(map, l->span_longs * BITS_PER_LONG);
+		return true;
+	}
+	rcu_read_lock();
+	sp = xa_load(&l->spans, row);
+	if (sp)
+		bitmap_copy(map, sp->bits + l->span_longs,
+			    l->span_longs * BITS_PER_LONG);
+	rcu_read_unlock();
+	return find_next_zero_bit(map, (hi + 7) >> 3, lo >> 3) >= (hi + 7) >> 3;
+}
+
+/* the row's stripes this session checked before -> @map */
+static void rk_lost_seen_get(struct r5conf *conf, u64 row, unsigned long *map)
+{
+	struct raidkm_lost *l = conf->lost;
+	struct rk_lost_spans *sp;
+
+	if (raidkm_lost_marks_stale(l) || test_bit(row, l->verified)) {
+		bitmap_fill(map, l->span_longs * BITS_PER_LONG);
+		return;
+	}
+	bitmap_zero(map, l->span_longs * BITS_PER_LONG);
+	rcu_read_lock();
+	sp = xa_load(&l->spans, row);
+	if (sp)
+		bitmap_copy(map, sp->bits, l->span_longs * BITS_PER_LONG);
+	rcu_read_unlock();
+}
+
+/* @map: stripes found whole (the caller holds the row's vlock) */
+static void rk_lost_whole_set(struct r5conf *conf, u64 row,
+			      const unsigned long *map, unsigned long *prior)
+{
+	struct raidkm_lost *l = conf->lost;
+	unsigned int bits = l->span_longs * BITS_PER_LONG;
+	unsigned int nblk = conf->chunk_sectors >> 3;
+	struct rk_lost_spans *sp;
+
+	if (bitmap_empty(map, bits))
+		return;
+	down_read(&l->vsem);
+	bitmap_or(prior, prior, map, bits);
+	if (find_first_zero_bit(prior, nblk) >= nblk) {
+		set_bit(row, l->whole);
+	} else {
+		sp = rk_lost_spans_get(conf, row);
+		if (sp)
+			bitmap_or(sp->bits + l->span_longs,
+				  sp->bits + l->span_longs, map, bits);
+	}
+	up_read(&l->vsem);
+}
+
 /* check [@off0, +@len0) of member row @row; a block it lists is on disk
  * before it returns 0 */
 static int raidkm_lost_check(struct r5conf *conf, u64 row, sector_t off0,
-			     sector_t len0, sector_t skip)
+			     sector_t len0, sector_t skip,
+			     struct rk_lost_one *one)
 {
 	struct mddev *mddev = conf->mddev;
 	int n = conf->raid_disks, m = conf->m, k = n - m, i, ret, added = 0;
@@ -16636,12 +16833,16 @@ static int raidkm_lost_check(struct r5conf *conf, u64 row, sector_t off0,
 	struct rk_lost_vw *w;
 	u64 r = row;
 	int pd = conf->rotating ? n - 1 - (int)do_div(r, n) : k;
+	bool still = false;
 	int tries;
 
-	if (lost_test_no_check)
+	if (lost_test_no_check || READ_ONCE(conf->lost->consistent) ||
+	    test_bit(row, conf->lost->whole))
 		return 0;
 	raidkm_lost_settle(conf, row, off0, len0, skip);
-	w = kvzalloc(sizeof(*w) + 2 * k * k + k * 32, GFP_NOIO);
+	w = kvzalloc(sizeof(*w) + 2 * k * k + k * 32 +
+		     3 * conf->lost->span_longs * sizeof(long) + sizeof(long),
+		     GFP_NOIO);
 	if (!w)
 		return -ENOMEM;
 	w->conf = conf;
@@ -16651,6 +16852,15 @@ static int raidkm_lost_check(struct r5conf *conf, u64 row, sector_t off0,
 	w->b = (unsigned char *)(w + 1);
 	w->inv = w->b + k * k;
 	w->tbuf = w->inv + k * k;
+	w->wmap = PTR_ALIGN((unsigned long *)(w->tbuf + k * 32), sizeof(long));
+	w->prior = w->wmap + conf->lost->span_longs;
+	w->seen = w->prior + conf->lost->span_longs;
+	w->one = one;
+	rk_lost_seen_get(conf, row, w->seen);
+	if (rk_lost_whole_get(conf, row, w->prior, off0, off0 + len0)) {
+		kvfree(w);
+		return 0;
+	}
 	rcu_read_lock();
 	for (i = 0; i < n; i++) {
 		struct md_rdev *rdev;
@@ -16684,7 +16894,14 @@ static int raidkm_lost_check(struct r5conf *conf, u64 row, sector_t off0,
 		if (tries)
 			raidkm_lost_settle(conf, row, off0, len0, skip);
 		g0 = atomic_read(&bk->gen);
+		smp_rmb();
+		still = !atomic_read(&bk->inflight);
 		w->nents = 0;
+		if (one) {
+			one->cons = false;
+			bitmap_zero(one->unread, RAIDKM_MAX_STRIPE_DISKS);
+		}
+		bitmap_zero(w->wmap, conf->lost->span_longs * BITS_PER_LONG);
 		added = 0;
 		for (off = off0; off < off0 + len0; off += span) {
 			ret = raidkm_lost_verify_span(w, base, off,
@@ -16693,18 +16910,32 @@ static int raidkm_lost_check(struct r5conf *conf, u64 row, sector_t off0,
 				goto out;
 			added += ret;
 		}
-		if (!added || len0 < conf->chunk_sectors ||
-		    (atomic_read(&bk->gen) == g0 &&
-		     !atomic_read(&bk->inflight)))
+		smp_rmb();
+		still = still && atomic_read(&bk->gen) == g0 &&
+			!atomic_read(&bk->inflight);
+		if (!added || still || len0 < conf->chunk_sectors)
 			break;
 	}
+	/* a write may have been under way (here or in a row that shares the
+	 * bucket): a torn stripe can agree in the middle of one.  Listing is
+	 * safe all the same, marking it whole for good is not.  @one is the
+	 * held stripe, where no write can be: it is referenced with nothing
+	 * locked, so the stripe cache does not write it and the row path does
+	 * not get its row. */
+	if (!still)
+		bitmap_zero(w->wmap, conf->lost->span_longs * BITS_PER_LONG);
 	for (i = 0; i < w->nents; i++) {
 		ret = raidkm_lost_add(conf, w->ents[i].msect,
-				      w->ents[i].member);
-		if (ret)
+				      w->ents[i].member,
+				      test_bit((w->ents[i].msect - base) >> 3,
+					       w->seen) ? RK_LOST_LATER :
+							  RK_LOST_FIRST);
+		if (ret < 0)
 			goto out;
 	}
 	ret = added ? raidkm_lost_save(conf) : 0;
+	if (!ret)
+		rk_lost_whole_set(conf, row, w->wmap, w->prior);
 	if (added)
 		pr_warn_ratelimited("md/raid:%s: lost list: row %llu: %d block(s) cannot be rebuilt (half-written stripes)\n",
 				    mdname(mddev), (unsigned long long)row, added);
@@ -16720,7 +16951,8 @@ out:
 
 static int raidkm_lost_verify_row(struct r5conf *conf, u64 row)
 {
-	return raidkm_lost_check(conf, row, 0, conf->chunk_sectors, MaxSector);
+	return raidkm_lost_check(conf, row, 0, conf->chunk_sectors, MaxSector,
+				 NULL);
 }
 
 static int rk_lost_rw4k(struct md_rdev *rdev, sector_t msect, struct page *pg,
@@ -17484,19 +17716,11 @@ static bool rk_lost_spans_done(struct r5conf *conf, u64 row, sector_t lo,
 static void rk_lost_spans_mark(struct r5conf *conf, u64 row, sector_t lo,
 			       sector_t hi)
 {
-	struct raidkm_lost *lo_ = conf->lost;
-	struct rk_lost_spans *sp = xa_load(&lo_->spans, row);
+	struct rk_lost_spans *sp = rk_lost_spans_get(conf, row);
 	sector_t b;
 
-	if (!sp) {
-		sp = kzalloc(struct_size(sp, bits,
-				BITS_TO_LONGS(conf->chunk_sectors >> 3)),
-			     GFP_NOIO);
-		if (!sp || xa_is_err(xa_store(&lo_->spans, row, sp, GFP_NOIO))) {
-			kfree(sp);
-			return;		/* only costs a check again */
-		}
-	}
+	if (!sp)
+		return;		/* only costs a check again */
 	for (b = lo >> 3; b < (hi + 7) >> 3; b++)
 		set_bit(b, sp->bits);
 }
@@ -17504,10 +17728,16 @@ static void rk_lost_spans_mark(struct r5conf *conf, u64 row, sector_t lo,
 /* the whole row is checked: its stripe marks go (under the row's lock) */
 static void rk_lost_spans_drop(struct r5conf *conf, u64 row)
 {
-	struct rk_lost_spans *sp = xa_erase(&conf->lost->spans, row);
+	struct raidkm_lost *lo = conf->lost;
+	struct rk_lost_spans *sp = xa_load(&lo->spans, row);
 
-	if (sp)
-		kfree_rcu(sp, rcu);
+	/* found whole in part: kept for the checks after a member failure */
+	if (!sp || (!test_bit(row, lo->whole) &&
+		    !bitmap_empty(sp->bits + lo->span_longs,
+				  lo->span_longs * BITS_PER_LONG)))
+		return;
+	xa_erase(&lo->spans, row);
+	kfree_rcu(sp, rcu);
 }
 
 struct rk_lost_job {
@@ -17546,7 +17776,7 @@ static void rk_lost_job_fn(struct work_struct *work)
 
 	if (j->len)
 		j->ret = raidkm_lost_check(j->conf, j->row, j->off, j->len,
-					   MaxSector);
+					   MaxSector, NULL);
 	else
 		j->ret = j->verify ? raidkm_lost_verify_row(j->conf, j->row) : 0;
 	/* a block the check just listed for a returning member is restored
@@ -17608,6 +17838,31 @@ static void raidkm_lost_run_job(struct raidkm_lost *lo, struct rk_lost_job *j)
 	destroy_work_on_stack(&j->work);
 }
 
+/* the member in column @i is there and in sync (its block failed to read) */
+static bool rk_lost_col_readable(struct r5conf *conf, int i)
+{
+	struct md_rdev *rd = READ_ONCE(conf->disks[i].rdev);
+
+	return rd && test_bit(In_sync, &rd->flags) &&
+	       !test_bit(Faulty, &rd->flags);
+}
+
+/* the 4 KiB stripe at @off of @row was found whole (raidkm_lost_check) */
+static bool rk_lost_sh_whole(struct r5conf *conf, u64 row, sector_t off)
+{
+	struct raidkm_lost *lo = conf->lost;
+	struct rk_lost_spans *sp;
+	bool ret;
+
+	if (READ_ONCE(lo->consistent) || test_bit(row, lo->whole))
+		return true;
+	rcu_read_lock();
+	sp = xa_load(&lo->spans, row);
+	ret = sp && test_bit(off >> 3, sp->bits + lo->span_longs);
+	rcu_read_unlock();
+	return ret;
+}
+
 /*
  * A block the stripe machine computes from parity -- a read error, or a
  * member that failed after the bio passed its row's gate -- is only right
@@ -17620,6 +17875,8 @@ static void raidkm_lost_run_job(struct raidkm_lost *lo, struct rk_lost_job *j)
  * listed (its reads fail), anything else is computed from parity that is
  * known to agree.
  */
+static bool rk_lost_still_ok(struct stripe_head *sh);
+
 static bool raidkm_lost_stripe_untrusted(struct r5conf *conf,
 					 struct stripe_head *sh,
 					 struct stripe_head_state *s)
@@ -17628,6 +17885,7 @@ static bool raidkm_lost_stripe_untrusted(struct r5conf *conf,
 	unsigned int cs = conf->chunk_sectors;
 	u64 row = div_u64(sh->sector, cs);
 	sector_t off = sh->sector - (sector_t)row * cs;
+	bool checked;
 	int i;
 
 	if (!s->failed || conf->dcl || row >= lo->nrows ||
@@ -17637,13 +17895,31 @@ static bool raidkm_lost_stripe_untrusted(struct r5conf *conf,
 	if ((sector_t)(row + 1) * cs <=
 	    min(READ_ONCE(conf->mddev->recovery_cp), READ_ONCE(lo->dirty_cp)))
 		return false;			/* resynced: parity agrees */
-	if (!raidkm_lost_marks_stale(lo) &&
-	    (test_bit(row, lo->verified) ||
-	     rk_lost_spans_done(conf, row, off, off + 8)))
-		return false;			/* checked with these members */
-	for (i = 0; i < s->failed && i < RAIDKM_MAX_M; i++)
-		if (!is_parity_disk(sh, s->failed_num[i]))
+	if (READ_ONCE(lo->consistent))
+		return false;
+	if (test_bit(STRIPE_LOST_OK, &sh->state)) {
+		if (rk_lost_still_ok(sh))
+			return false;
+		clear_bit(STRIPE_LOST_OK, &sh->state);
+	}
+	checked = !raidkm_lost_marks_stale(lo) &&
+		  (test_bit(row, lo->verified) ||
+		   rk_lost_spans_done(conf, row, off, off + 8));
+	for (i = 0; i < s->failed && i < RAIDKM_MAX_M; i++) {
+		int f = s->failed_num[i];
+
+		if (is_parity_disk(sh, f))
+			continue;
+		if (!checked)
 			return true;		/* a data block to compute */
+		/* the check listed what the members missing then lost; a
+		 * block of a member that was read then and cannot be now is
+		 * right only in a stripe found whole */
+		if (rk_lost_col_readable(conf, f) &&
+		    !rk_lost_sh_whole(conf, row, off) &&
+		    !raidkm_lost_get(conf, sh->sector, f))
+			return true;
+	}
 	return false;				/* parity from data: always right */
 }
 
@@ -17652,6 +17928,95 @@ struct rk_lost_parked {
 	struct r5conf		*conf;
 	struct stripe_head	*sh;
 };
+
+/*
+ * Column @i of the held stripe had a read error, and there is no parity to
+ * rebuild it from.  If its member reads the block now, the data was never
+ * lost: the stripe reads it again (true), instead of listing it for good.
+ * Once: an error again is listed, so the stripe is not held for ever.  Not
+ * with native checksums, where the read error may be a mismatch.
+ */
+static bool rk_lost_reread(struct r5conf *conf, struct stripe_head *sh, int i)
+{
+	struct r5dev *dev = &sh->dev[i];
+	struct md_rdev *rdev;
+	struct page *pg;
+	bool ok = false;
+
+	if (conf->csum || !test_bit(R5_ReadError, &dev->flags) ||
+	    test_bit(R5_UPTODATE, &dev->flags) ||
+	    test_bit(R5_LOCKED, &dev->flags) ||
+	    test_bit(R5_IntegrityHeal, &dev->flags) ||
+	    test_and_set_bit(R5_LostRetry, &dev->flags))
+		return false;
+	rcu_read_lock();
+	rdev = READ_ONCE(conf->disks[i].rdev);
+	if (rdev && test_bit(In_sync, &rdev->flags) &&
+	    !test_bit(Faulty, &rdev->flags))
+		atomic_inc(&rdev->nr_pending);
+	else
+		rdev = NULL;
+	rcu_read_unlock();
+	if (!rdev)
+		return false;
+	pg = alloc_page(GFP_NOIO);
+	if (pg) {
+		ok = !rk_has_badblock(rdev, sh->sector, 8) &&
+		     !rk_lost_rw4k(rdev, sh->sector, pg, REQ_OP_READ);
+		__free_page(pg);
+	}
+	rdev_dec_pending(rdev, conf->mddev);
+	if (ok) {
+		clear_bit(R5_ReWrite, &dev->flags);
+		clear_bit(R5_ReadError, &dev->flags);
+	}
+	return ok;
+}
+
+/*
+ * The check found the stripe's readable columns consistent.  If every column
+ * it could not read is one the stripe takes as failed too (a bad sector),
+ * the stripe computes it from columns that were all compared.  They are
+ * marked: should one count as readable again before it is rewritten, the
+ * stripe is checked again.
+ */
+static bool rk_lost_allow(struct stripe_head *sh, const struct rk_lost_one *one)
+{
+	int i;
+
+	if (!one->cons)
+		return false;
+	for (i = 0; i < sh->disks; i++)
+		if (test_bit(i, one->unread) &&
+		    test_bit(R5_Insync, &sh->dev[i].flags) &&
+		    !test_bit(R5_ReadError, &sh->dev[i].flags))
+			return false;
+	for (i = 0; i < sh->disks; i++) {
+		if (test_bit(i, one->unread))
+			set_bit(R5_LostUnread, &sh->dev[i].flags);
+		else
+			clear_bit(R5_LostUnread, &sh->dev[i].flags);
+	}
+	set_bit(STRIPE_LOST_OK, &sh->state);
+	return true;
+}
+
+/* is STRIPE_LOST_OK still so?  Nothing failed but what the check did not
+ * read, and nothing of that counts as readable. */
+static bool rk_lost_still_ok(struct stripe_head *sh)
+{
+	int i;
+
+	for (i = 0; i < sh->disks; i++) {
+		bool failed = !test_bit(R5_Insync, &sh->dev[i].flags) ||
+			      test_bit(R5_ReadError, &sh->dev[i].flags);
+
+		if (test_bit(R5_LostUnread, &sh->dev[i].flags) && !failed &&
+		    !test_bit(R5_UPTODATE, &sh->dev[i].flags))
+			return false;
+	}
+	return true;
+}
 
 static void rk_lost_parked_fn(struct work_struct *work)
 {
@@ -17664,25 +18029,55 @@ static void rk_lost_parked_fn(struct work_struct *work)
 	struct mutex *l = &lo->vlock[row & (RK_LOST_VLOCKS - 1)];
 	unsigned int noio = memalloc_noio_save();
 	struct rk_lost_job j = { .conf = conf, .row = row, .verify = true };
-	int ret = 0, i;
+	sector_t off = sh->sector - (sector_t)row * conf->chunk_sectors;
+	struct rk_lost_one one = { .off = off };
+	int ret = 0, i, nlist = 0;
 
+	if (unlikely(READ_ONCE(lost_test_parked_ms)))
+		msleep(READ_ONCE(lost_test_parked_ms));
 	mutex_lock(l);
 	j.epoch = atomic_read(&lo->vepoch);
-	if (raidkm_lost_marks_stale(lo) || !test_bit(row, lo->verified)) {
+	if (raidkm_lost_marks_stale(lo) || !test_bit(row, lo->verified) ||
+	    !rk_lost_sh_whole(conf, row, off)) {
 		ret = raidkm_lost_check(conf, row, 0, conf->chunk_sectors,
-					sh->sector);
+					sh->sector, &one);
 		if (!ret)
 			rk_lost_job_mark(conf, &j);
 	}
 	mutex_unlock(l);
+	if (!ret && !rk_lost_sh_whole(conf, row, off) &&
+	    !rk_lost_allow(sh, &one)) {
+		/* a torn stripe (or nothing left to compare): a block that
+		 * cannot be read here has no parity to come from */
+		for (i = 0; i < sh->disks; i++)
+			if (!is_parity_disk(sh, i) &&
+			    (!test_bit(R5_Insync, &sh->dev[i].flags) ||
+			     test_bit(R5_ReadError, &sh->dev[i].flags)) &&
+			    rk_lost_col_readable(conf, i) &&
+			    !raidkm_lost_get(conf, sh->sector, i)) {
+				if (rk_lost_reread(conf, sh, i))
+					continue;
+				if (raidkm_lost_add(conf, sh->sector, i,
+						    RK_LOST_LATER) < 0) {
+					ret = -ENOSPC;
+					break;
+				}
+				nlist++;
+			}
+		if (!ret && nlist)
+			ret = raidkm_lost_save(conf);
+	}
 	if (ret) {
+		bool full = false;
+
 		/* not checked: what would be computed is listed instead */
 		for (i = 0; i < sh->disks; i++)
 			if (!is_parity_disk(sh, i) &&
 			    (!test_bit(R5_Insync, &sh->dev[i].flags) ||
 			     test_bit(R5_ReadError, &sh->dev[i].flags)) &&
-			    raidkm_lost_add(conf, sh->sector, i))
-				break;
+			    raidkm_lost_add(conf, sh->sector, i,
+					    RK_LOST_LATER) < 0)
+				full = true;
 		if (raidkm_lost_save(conf))
 			pr_err_ratelimited("md/raid:%s: lost list: cannot check or list the stripe at %llu (%d)\n",
 					   mdname(conf->mddev),
@@ -17691,9 +18086,13 @@ static void rk_lost_parked_fn(struct work_struct *work)
 		 * (under the epoch rule: a member failing since makes it go) */
 		j.off = sh->sector - (sector_t)row * conf->chunk_sectors;
 		j.len = 8;
-		mutex_lock(l);
-		rk_lost_job_mark(conf, &j);
-		mutex_unlock(l);
+		/* a block that did not fit stays unchecked: with the list full
+		 * the stripe is refused (handle_stripe) */
+		if (!full) {
+			mutex_lock(l);
+			rk_lost_job_mark(conf, &j);
+			mutex_unlock(l);
+		}
 	}
 	memalloc_noio_restore(noio);
 	atomic64_inc(&lo->parked);
@@ -22719,7 +23118,8 @@ static sector_t raid5_sync_request(struct mddev *mddev, sector_t sector_nr,
 			return rv;
 		}
 	}
-	if (mddev->degraded >= conf->max_degraded &&
+	if ((mddev->degraded >= conf->max_degraded ||
+	     raidkm_lost_too_few(conf)) &&
 	    test_bit(MD_RECOVERY_SYNC, &mddev->recovery)) {
 		sector_t rv = mddev->dev_sectors - sector_nr;
 
@@ -22732,6 +23132,10 @@ static sector_t raid5_sync_request(struct mddev *mddev, sector_t sector_nr,
 			set_bit(MD_RECOVERY_FROZEN, &mddev->recovery);
 			return 0;
 		}
+		if (test_bit(MD_RECOVERY_REQUESTED, &mddev->recovery) &&
+		    mddev->degraded < conf->max_degraded)
+			pr_warn("md/raid:%s: lost list: the requested pass is skipped: rows are unchecked and too many members are missing to check them\n",
+				mdname(mddev));
 		/* nothing re-derived: the CRCs still lag (csum_fullsync) */
 		conf->csum_sync_skipped = true;
 		*skipped = 1;
@@ -27067,25 +27471,104 @@ static bool rk_il_missing(struct r5conf *conf, int i)
 	       !test_bit(In_sync, &rd->flags);
 }
 
+/* list @miss members' blocks of every live stripe not in @done; counts */
+static int rk_il_list_all(struct r5conf *conf, struct stripe_head *sh,
+			  unsigned int ss, int n, const bool *miss,
+			  struct xarray *done, enum rk_lost_when when,
+			  unsigned long *stripes, unsigned long *listed)
+{
+	unsigned int sectors;
+	unsigned long e = 0;
+	sector_t s;
+	int dd, i, ret;
+
+	while (raidkm_il_live(conf, e++, &s, &sectors)) {
+		sector_t end = s + sectors;
+
+		for (s = round_down(s, ss); s < end; s += ss) {
+			sector_t msect = raid5_compute_sector(conf, s, 0, &dd, sh);
+
+			if (done && xa_load(done, msect >> 3))
+				continue;
+			if (stripes)
+				(*stripes)++;
+			for (i = 0; i < n; i++) {
+				if (!miss[i] || is_parity_disk(sh, i))
+					continue;
+				ret = raidkm_lost_add(conf, msect, i, when);
+				if (ret < 0)
+					return ret;
+				*listed += ret;
+			}
+		}
+	}
+	return 0;
+}
+
+/*
+ * Members lost since the list was made: their blocks in every stripe not
+ * settled yet (they would be decoded there from what may be torn parity) are
+ * listed, on disk, before the next settle.  Writing the list can lose another
+ * one: until none is new.
+ */
+static int rk_il_list_late(struct r5conf *conf, struct stripe_head *sh,
+			   unsigned int ss, int n, int k, bool *miss,
+			   struct xarray *done, unsigned long *listed)
+{
+	bool late[RAIDKM_MAX_STRIPE_DISKS];
+	unsigned long was;
+	bool any;
+	int i, ret;
+
+	for (;;) {
+		any = false;
+		memset(late, 0, sizeof(late));
+		for (i = 0; i < n; i++)
+			if (!miss[i] && rk_il_missing(conf, i)) {
+				late[i] = miss[i] = true;
+				any = true;
+			}
+		if (!any)
+			return 0;
+		was = *listed;
+		ret = rk_il_list_all(conf, sh, ss, n, late, done,
+				     RK_LOST_LATER, NULL, listed);
+		if (!ret && *listed != was)
+			ret = raidkm_lost_save(conf);
+		if (ret)
+			return ret;
+	}
+}
+
+static unsigned int il_test_settle_ms;
+module_param(il_test_settle_ms, uint, 0644);
+MODULE_PARM_DESC(il_test_settle_ms,
+		 "TESTING ONLY: wait this long once the intent log's stripes are settled at a dirty start (a test cuts the power there)");
+
 int raidkm_il_list(struct r5conf *conf)
 {
 	int n = conf->raid_disks, m = conf->m, k = n - m, i, g, dd, ret = 0;
 	unsigned int ss = RAID5_STRIPE_SECTORS(conf), sectors;
 	unsigned long e = 0, listed = 0, stripes = 0, settled = 0, serr = 0;
+	DEFINE_XARRAY(done);		/* stripes settled (by member sector) */
 	int map[RAIDKM_MAX_STRIPE_DISKS];
-	sector_t last_settled = MaxSector;
 	struct stripe_head *sh;
 	bool miss[RAIDKM_MAX_STRIPE_DISKS] = { };
 	bool any = false, ro = conf->mddev->ro;
+	DECLARE_BITMAP(mbits, RK_LOST_MAXDISKS);
+	int epoch = conf->lost ? atomic_read(&conf->lost->vepoch) : 0;
 	bool can_settle = !conf->dcl &&
 		raidkm_layout_is_rotating(conf->mddev->new_layout);
 	sector_t s;
 
 	if (n > RAIDKM_MAX_STRIPE_DISKS)
 		return -EINVAL;
+	bitmap_zero(mbits, RK_LOST_MAXDISKS);
 	for (i = 0; i < n; i++) {
 		miss[i] = rk_il_missing(conf, i);
 		any |= miss[i];
+		if (miss[i])
+			__set_bit(i, mbits);
 	}
 	/* read-only with nothing to list: the ranges stay for the first
 	 * write (rk_il_rw_fn), which settles */
@@ -27103,49 +27586,69 @@ int raidkm_il_list(struct r5conf *conf)
 		return -ENOMEM;
 	sh->raid_conf = conf;
 	sh->disks = n;
-	while (raidkm_il_live(conf, e++, &s, &sectors)) {
-		sector_t end = s + sectors;
+	/*
+	 * Two passes.  Every block is on the list on disk before the first
+	 * parity write: a settled stripe agrees with whatever its missing
+	 * blocks decode to, so after a crash in between a start without the
+	 * log (a member missing is still allowed) would find it whole and
+	 * serve them.
+	 */
+	ret = rk_il_list_all(conf, sh, ss, n, miss, NULL, RK_LOST_AT_START,
+			     &stripes, &listed);
+	if (!ret && !ro && can_settle) {
+		if (listed)
+			ret = raidkm_lost_save(conf);
+		e = 0;
+		while (!ret && raidkm_il_live(conf, e++, &s, &sectors)) {
+			sector_t end = s + sectors;
 
-		for (s = round_down(s, ss); s < end && !ret; s += ss) {
-			sector_t msect = raid5_compute_sector(conf, s, 0, &dd, sh);
-			int r;
+			for (s = round_down(s, ss); s < end && !ret; s += ss) {
+				sector_t msect = raid5_compute_sector(conf, s, 0,
+								      &dd, sh);
+				int r;
 
-			stripes++;
-			for (i = 0; i < n; i++) {
-				if (!miss[i] || is_parity_disk(sh, i))
+				if (xa_load(&done, msect >> 3))
 					continue;
-				ret = raidkm_lost_add(conf, msect, i);
+				ret = rk_il_list_late(conf, sh, ss, n, k, miss,
+						      &done, &listed);
 				if (ret)
 					break;
-				listed++;
-			}
-			if (ret || ro || msect == last_settled || !can_settle)
-				continue;
-			/* rotating layout: data g at pd + m + g, parity j at
-			 * pd + j (as the write records' recovery) */
-			for (i = 0; i < n; i++)
-				map[i] = i < k ? (sh->pd_idx + m + i) % n :
-						 (sh->pd_idx + i - k) % n;
-			r = raidkm_stash_settle(conf, msect, ss, map);
-			if (r)		/* -errno, or 1: not every block settled */
-				serr++;
-			else
-				settled++;
-			last_settled = msect;
-			/* a member lost meanwhile: settle decoded its blocks
-			 * from what may be torn parity -- list them, and its
-			 * blocks in every later stripe */
-			for (g = 0; g < k && !ret; g++) {
-				i = map[g];
-				if (miss[i] || !rk_il_missing(conf, i))
-					continue;
-				miss[i] = any = true;
-				ret = raidkm_lost_add(conf, msect, i);
-				listed++;
+				raid5_compute_sector(conf, s, 0, &dd, sh);
+				/* rotating layout: data g at pd + m + g, parity j
+				 * at pd + j (as the write records' recovery) */
+				for (i = 0; i < n; i++)
+					map[i] = i < k ? (sh->pd_idx + m + i) % n :
+							 (sh->pd_idx + i - k) % n;
+				r = raidkm_stash_settle(conf, msect, ss, map);
+				if (r)	/* -errno, or 1: not every block settled */
+					serr++;
+				else
+					settled++;
+				ret = xa_err(xa_store(&done, msect >> 3,
+						      xa_mk_value(1), GFP_KERNEL));
+				/* lost while it was settled: it was decoded
+				 * here from what may be torn parity */
+				for (g = 0; g < k && !ret; g++) {
+					i = map[g];
+					if (miss[i] || !rk_il_missing(conf, i))
+						continue;
+					r = raidkm_lost_add(conf, msect, i,
+							    RK_LOST_LATER);
+					if (r >= 0) {
+						listed += r;
+						r = r ? raidkm_lost_save(conf) : 0;
+					}
+					ret = r;
+				}
 			}
 		}
-		if (ret)
-			break;
+	}
+	for (e = 0; raidkm_il_live(conf, e, &s, &sectors); e++)
+		;			/* for the message below */
+	xa_destroy(&done);
+	if (il_test_settle_ms && !ro && settled) {
+		pr_info("md/raid:%s: intent log: settled, test wait\n", mdname(conf->mddev));
+		msleep(il_test_settle_ms);
 	}
 	kfree(sh);
 	if (!ro)
@@ -27160,19 +27663,26 @@ int raidkm_il_list(struct r5conf *conf)
 	 * further member can be lost (the listed blocks cover the rest).
 	 * Not after a read-only pass at fewer than m missing: the first
 	 * write's re-run (rk_il_rw_fn) settles and marks. */
+	if (raidkm_il_start_ok(conf))
+		raidkm_lost_log_listed(conf, epoch, mbits);
+	/* nothing may have failed since the members were looked at: its
+	 * blocks are not on the list */
 	if (raidkm_il_start_ok(conf) && !serr &&
-	    ((can_settle && !ro) || conf->mddev->degraded >= conf->m))
+	    (!conf->lost || atomic_read(&conf->lost->vepoch) == epoch ||
+	     (can_settle && !ro)) &&
+	    ((can_settle && !ro) || bitmap_weight(mbits, n) >= conf->m))
 		raidkm_lost_verified_all(conf);
 	if (!ro)
 		ret = raidkm_lost_save(conf);
-	pr_warn("md/raid:%s: intent log: %lu live entries, %lu stripes, %lu blocks of missing members listed (EIO until they return), %lu stripes settled, %lu settle errors\n",
-		mdname(conf->mddev), e - 1, stripes, listed, settled, serr);
+	pr_warn("md/raid:%s: intent log: %lu live entries, %lu stripes, %lu blocks of missing members listed (EIO until they return or are overwritten), %lu stripes settled, %lu settle errors\n",
+		mdname(conf->mddev), e, stripes, listed, settled, serr);
 	return ret;
 }
 
 /* the dirty degraded start: a missing member that dropped out with the
  * crash has a current copy of its blocks (raidkm_lost_member_current).
- * Recorded on disk at once, so a restart before any entry keeps it.  True. */
+ * Recorded on disk at once: a restart keeps it for the blocks listed before.
+ * Those listed after one, clean or not, are not restorable.  True. */
 static bool raidkm_lost_start_missing(struct r5conf *conf)
 {
 	bool any = false;
@@ -27562,11 +28072,18 @@ static int raid5_run(struct mddev *mddev)
 			    !test_bit(Faulty, &rdev->flags) &&
 			    !test_bit(In_sync, &rdev->flags) &&
 			    !test_bit(Replacement, &rdev->flags) &&
-			    !test_bit(Journal, &rdev->flags))
-				raidkm_lost_note_returning(conf, rdev->raid_disk,
-					!conf->fullsync &&
+			    !test_bit(Journal, &rdev->flags)) {
+				bool back = !conf->fullsync &&
 					raidkm_lost_member_current(conf, rdev,
-							rdev->raid_disk));
+							rdev->raid_disk);
+
+				raidkm_lost_note_returning(conf, rdev->raid_disk,
+							   back);
+				ret = raidkm_lost_slot_added(conf, rdev->raid_disk,
+							     back);
+				if (ret)
+					goto abort;
+			}
 	}
 	if (conf->level == RAID_KM_LEVEL &&
 	    (mddev->new_layout & RAIDKM_LAYOUT_STASH)) {
@@ -27592,17 +28109,23 @@ static int raid5_run(struct mddev *mddev)
 			pr_crit("md/raid:%s: starting dirty degraded array with PPL.\n",
 				mdname(mddev));
 		else if (conf->lost &&
-			 (mddev->degraded < conf->m ||
-			  (mddev->degraded == conf->m &&
+			 (2 * mddev->degraded <= conf->m ||
+			  (mddev->degraded <= conf->m &&
 			   (raidkm_stash_rec_start_ok(conf) ||
 			    raidkm_il_start_ok(conf)))) &&
 			 raidkm_lost_start_missing(conf))
 			pr_warn("md/raid:%s: starting dirty degraded array: each row past the resync point is checked against every parity before its first use; blocks that cannot be rebuilt read as errors (md/rk_lost)\n",
 				mdname(mddev));
-		else if (mddev->ok_start_degraded)
+		else if (mddev->ok_start_degraded) {
 			pr_crit("md/raid:%s: starting dirty degraded array - data corruption possible.\n",
 				mdname(mddev));
-		else {
+			/* members back later restore the blocks listed */
+			if (conf->lost && mddev->degraded <= conf->m)
+				raidkm_lost_start_missing(conf);
+		} else {
+			if (conf->lost && mddev->degraded < conf->m)
+				pr_crit("md/raid:%s: %d members missing at m=%d: too few parities are left to tell every half-written stripe (2 x missing <= m, or a current intent log; md_mod.start_dirty_degraded=1 starts it, and blocks that cannot be checked then read as errors)\n",
+					mdname(mddev), mddev->degraded, conf->m);
 			pr_crit("md/raid:%s: cannot start dirty degraded array.\n",
 				mdname(mddev));
 			goto abort;
@@ -27785,6 +28308,10 @@ static int raid5_spare_active(struct mddev *mddev)
 	int count = 0;
 	unsigned long flags;
 
+	/* lost list: what the log listed is of members missing, and a
+	 * member back has had its entries cleared or not */
+	if (conf->lost)
+		WRITE_ONCE(conf->lost->log_listed, false);
 	for (i = 0; i < conf->raid_disks; i++) {
 		rdev = conf->disks[i].rdev;
 		replacement = conf->disks[i].replacement;
@@ -27814,6 +28341,7 @@ static int raid5_spare_active(struct mddev *mddev)
 			sysfs_notify_dirent_safe(rdev->sysfs_state);
 			/* lost list: in sync, nothing more to restore */
 			raidkm_lost_note_returning(conf, i, false);
+			raidkm_lost_slot_insync(conf, i);
 		}
 	}
 	spin_lock_irqsave(&conf->device_lock, flags);
@@ -27822,7 +28350,7 @@ static int raid5_spare_active(struct mddev *mddev)
 	/* lost list: a member back, and rows past a resync md gave up
 	 * still unresynced -- resync them now that there is parity to do
 	 * it with (raidkm_lost_sync_end then drops the point) */
-	if (conf->lost && mddev->degraded < conf->max_degraded &&
+	if (conf->lost && 2 * mddev->degraded <= conf->m &&
 	    conf->lost->dirty_cp < mddev->recovery_cp) {
 		mddev->recovery_cp = conf->lost->dirty_cp;
 		set_bit(MD_SB_CHANGE_DEVS, &mddev->sb_flags);
@@ -28065,6 +28593,14 @@ static int raid5_add_disk(struct mddev *mddev, struct md_rdev *rdev)
 			raidkm_lost_note_returning(conf, disk,
 					raidkm_lost_member_current(conf, rdev,
 								   disk));
+			if (raidkm_lost_slot_added(conf, disk,
+					raidkm_lost_member_current(conf, rdev,
+								   disk))) {
+				raidkm_lost_note_returning(conf, disk, false);
+				rdev->raid_disk = -1;
+				err = -EIO;
+				goto out;
+			}
 			WRITE_ONCE(p->rdev, rdev);
 
 			err = log_modify(conf, rdev, true);

@@ -21,6 +21,15 @@
 #   I4. --update=intent-log adds the log to an array created without it.
 #   I5. a device that is not this array's log device is left out; the array
 #       starts on the others.
+#   I8. m=3, crashed the same way: two members missing without the log is
+#       refused, with it two and three missing start, 0 wrong blocks.
+#   I9. every member and log device fails under writes (a host that lost every
+#       path): the writes fail and the array stops, nothing waits.
+#   I10. the same, but the devices come back (md still holds them failed)
+#       before the waiting row writes go on: none reaches a member.
+#   I7. 17 log devices (m = 16 at most, plus one) with a list longer than
+#       200 characters: all run the log, an assembly given only the last one
+#       runs on it, and an 18th is refused.
 #   I6. --update=intent-log over this array's own log is refused without
 #       --force (it would discard the log's record), accepted with it.
 #
@@ -46,6 +55,7 @@ it_teardown() {
 	sudo udevadm settle 2>/dev/null
 	for i in $(seq 0 9); do sudo dmsetup remove --retry rkim$i >/dev/null 2>&1; done
 	for i in 0 1 2; do sudo dmsetup remove --retry rkil$i >/dev/null 2>&1; done
+	for i in $(seq 0 17); do sudo dmsetup remove --retry rkil-many-devices-$i >/dev/null 2>&1; done
 	for i in $(sudo losetup -a | grep "$IT_DIR" | cut -d: -f1); do sudo losetup -d "$i"; done
 }
 trap 'it_teardown; rk_unmask_md_udev; sudo rm -rf "$IT_DIR"' EXIT
@@ -79,7 +89,7 @@ it_drop_cfg() {	# forget every array's log devices in the kernel
 }
 
 it_create() {	# it_create [mdadm args...]
-	sudo "$MDADM" --create $MD --level=raidkm --parity-count=2 --layout=rotating \
+	sudo "$MDADM" --create $MD --level=raidkm --parity-count=${IT_M:-2} --layout=rotating \
 		--raid-devices=10 --chunk=64 --bitmap=internal --metadata=1.2 \
 		--assume-clean --run --force "$@" $MEMS >/dev/null 2>&1
 }
@@ -110,6 +120,42 @@ print(f"ok {ok} eio {eio} wrong {wrong}")
 PY
 }
 
+# the live array -> $IT_DIR/img (crash image) and $IT_DIR/truth, torn down and
+# the image attached
+it_crash() {
+	echo "== crash image under random writes and trims (${IT_CUT}s)"
+	sudo fio --name=fill --filename=$MD --direct=1 --ioengine=libaio --rw=write --bs=1M \
+		--iodepth=8 >/dev/null 2>&1
+	sudo fio --name=w --filename=$MD --direct=1 --ioengine=libaio --rw=randwrite \
+		--bssplit=4k/70:64k/30 --iodepth=32 --numjobs=4 --runtime=$((IT_CUT + 4)) \
+		--time_based --group_reporting >/dev/null 2>&1 &
+	sudo fio --name=t --filename=$MD --direct=1 --ioengine=libaio --rw=randtrim --bs=1M \
+		--iodepth=2 --runtime=$((IT_CUT + 4)) --time_based >/dev/null 2>&1 &
+	sleep $IT_CUT
+	local pids=()
+	for i in $(seq 0 9); do sudo dmsetup suspend --noflush rkim$i & pids+=($!); done
+	wait "${pids[@]}"	# not the fio jobs: they wait for the members
+	for i in 0 1 2; do sudo dmsetup suspend --noflush rkil$i; done
+	sudo mkdir -p "$IT_DIR/img"
+	for f in $(seq 0 9); do sudo cp --sparse=always "$IT_DIR/live/m$f.img" "$IT_DIR/img/"; done
+	sudo cp "$IT_DIR/live/log.img" "$IT_DIR/img/"
+	for i in 0 1 2; do sudo dmsetup resume rkil$i; done
+	for i in $(seq 0 9); do sudo dmsetup resume rkim$i; done
+	wait
+	rk_dmesg_window_close
+	it_teardown
+	sudo rm -rf "$IT_DIR/live"
+	it_attach "$IT_DIR/img" || { rk_fail "image attach"; rk_summary; exit 1; }
+	it_drop_cfg
+	sudo "$MDADM" --assemble $MD --readonly --run $MEMS >/dev/null 2>&1
+	if [ -b $MD ] && sudo dd if=$MD of="$IT_DIR/truth" bs=1M iflag=direct status=none; then
+		:
+	else
+		rk_fail "truth: the image does not assemble with every member"; rk_summary; exit 1
+	fi
+	sudo "$MDADM" --stop $MD >/dev/null 2>&1
+}
+
 rk_resolve_mdadm
 rk_load_modules || exit 1
 rk_mask_md_udev
@@ -138,36 +184,7 @@ else
 fi
 UUID=$(grep -o '^[0-9a-f]*' $P/intent_log | head -1)
 
-echo "== crash image under random writes and trims (${IT_CUT}s)"
-sudo fio --name=fill --filename=$MD --direct=1 --ioengine=libaio --rw=write --bs=1M \
-	--iodepth=8 >/dev/null 2>&1
-sudo fio --name=w --filename=$MD --direct=1 --ioengine=libaio --rw=randwrite \
-	--bssplit=4k/70:64k/30 --iodepth=32 --numjobs=4 --runtime=$((IT_CUT + 4)) \
-	--time_based --group_reporting >/dev/null 2>&1 &
-sudo fio --name=t --filename=$MD --direct=1 --ioengine=libaio --rw=randtrim --bs=1M \
-	--iodepth=2 --runtime=$((IT_CUT + 4)) --time_based >/dev/null 2>&1 &
-sleep $IT_CUT
-for i in $(seq 0 9); do sudo dmsetup suspend --noflush rkim$i & done
-wait %3 %4 %5 %6 %7 %8 %9 %10 %11 %12 2>/dev/null
-for i in 0 1 2; do sudo dmsetup suspend --noflush rkil$i; done
-sudo mkdir -p "$IT_DIR/img"
-for f in $(seq 0 9); do sudo cp --sparse=always "$IT_DIR/live/m$f.img" "$IT_DIR/img/"; done
-sudo cp "$IT_DIR/live/log.img" "$IT_DIR/img/"
-for i in 0 1 2; do sudo dmsetup resume rkil$i; done
-for i in $(seq 0 9); do sudo dmsetup resume rkim$i; done
-wait
-rk_dmesg_window_close
-it_teardown
-sudo rm -rf "$IT_DIR/live"
-it_attach "$IT_DIR/img" || { rk_fail "image attach"; rk_summary; exit 1; }
-it_drop_cfg
-sudo "$MDADM" --assemble $MD --readonly --run $MEMS >/dev/null 2>&1
-if [ -b $MD ] && sudo dd if=$MD of="$IT_DIR/truth" bs=1M iflag=direct status=none; then
-	:
-else
-	rk_fail "truth: the image does not assemble with every member"; rk_summary; exit 1
-fi
-sudo "$MDADM" --stop $MD >/dev/null 2>&1
+it_crash
 DEG=$(for i in 0 1 2 4 5 6 8 9; do echo -n "/dev/mapper/rkim$i "; done)
 
 echo "== I2: members 3 and 7 missing, no --intent-log"
@@ -222,6 +239,47 @@ rk_dmesg_window_close
 it_teardown
 sudo rm -rf "$IT_DIR/img" "$IT_DIR/truth"
 
+echo "== I8: m=3"
+IT_M=3
+it_files "$IT_DIR/live"
+it_attach "$IT_DIR/live" || { rk_fail "I8: setup"; rk_summary; exit 1; }
+it_drop_cfg
+if it_create --lost-list=stash-meta --intent-log=$LOGS; then
+	it_crash
+	sudo mkdir -p "$IT_DIR/img0" && sudo cp --sparse=always "$IT_DIR"/img/* "$IT_DIR/img0/"
+	for deg in "0 1 2 4 5 6 8 9" "0 1 2 4 5 6 9"; do
+		nm=$((10 - $(echo $deg | wc -w)))
+		it_teardown
+		sudo cp --sparse=always "$IT_DIR"/img0/* "$IT_DIR/img/"
+		it_attach "$IT_DIR/img" || { rk_fail "I8: setup"; rk_summary; exit 1; }
+		it_drop_cfg
+		DEG=$(for i in $deg; do echo -n "/dev/mapper/rkim$i "; done)
+		if sudo "$MDADM" --assemble $MD --run $DEG >/dev/null 2>&1; then
+			rk_fail "I8: $nm missing without the log STARTED"
+			sudo "$MDADM" --stop $MD >/dev/null 2>&1
+		else
+			rk_pass "I8: $nm missing without the log refused"
+		fi
+		rk_dmesg_clear
+		if sudo "$MDADM" --assemble $MD --run --intent-log=/dev/mapper/rkil2 $DEG >/dev/null 2>&1; then
+			v=$(it_verify $MD "$IT_DIR/truth")
+			l=$(sudo dmesg | grep -o 'intent log: [0-9]* live entries.*settle errors' | tail -1)
+			case "$v" in
+			*" wrong 0") rk_pass "I8: $nm missing on 1 of 3 log devices, $v ($l)" ;;
+			*) rk_fail "I8: $nm missing: WRONG data: $v ($l)" ;;
+			esac
+			sudo "$MDADM" --stop $MD >/dev/null 2>&1
+		else
+			rk_fail "I8: $nm missing refused with a current log device: $(sudo dmesg | grep -E 'intent|md/raid' | tail -2 | tr '\n' ' ')"
+		fi
+	done
+else
+	rk_fail "I8: create"
+fi
+it_teardown
+sudo rm -rf "$IT_DIR/img" "$IT_DIR/img0" "$IT_DIR/truth"
+IT_M=2
+
 echo "== I4: --update=intent-log on an array created without it"
 it_files "$IT_DIR/u"
 it_attach "$IT_DIR/u" || { rk_fail "I4: setup"; rk_summary; exit 1; }
@@ -267,6 +325,141 @@ if sudo "$MDADM" --assemble $MD --run --intent-log=$LOGS $MEMS >/dev/null 2>&1 &
 	rk_pass "I5: the foreign device left out, the log runs on the other 2"
 else
 	rk_fail "I5: $(sudo dmesg | grep -E 'intent' | tail -2 | tr '\n' ' ')"
+fi
+sudo "$MDADM" --stop $MD >/dev/null 2>&1
+it_drop_cfg
+it_teardown
+
+echo "== I9: every device fails"
+it_attach "$IT_DIR/u" || { rk_fail "I9: setup"; rk_summary; exit 1; }
+sudo "$MDADM" --zero-superblock $MEMS >/dev/null 2>&1
+if it_create --lost-list=stash-meta --intent-log=$LOGS --force; then
+	sudo fio --name=w9 --filename=$MD --direct=1 --ioengine=libaio --rw=randwrite --bs=4k \
+		--iodepth=32 --runtime=40 --time_based >/dev/null 2>&1 &
+	fp=$!
+	sleep 3
+	for d in $(seq 0 9 | sed 's/^/rkim/') rkil0 rkil1 rkil2; do
+		z=$(sudo blockdev --getsz /dev/mapper/$d)
+		echo "0 $z error" | sudo dmsetup load $d
+		sudo dmsetup suspend --noflush --nolockfs $d && sudo dmsetup resume --noudevsync $d
+	done
+	for i in $(seq 1 60); do kill -0 $fp 2>/dev/null || break; sleep 1; done
+	if kill -0 $fp 2>/dev/null; then
+		rk_fail "I9: the writes still wait 60 s after every device failed"
+	else
+		rk_pass "I9: the writes failed within ${i} s"
+	fi
+	if timeout 40 sudo "$MDADM" --stop $MD >/dev/null 2>&1; then
+		rk_pass "I9: the array stops"
+	else
+		rk_fail "I9: the array does not stop"
+	fi
+	wait $fp 2>/dev/null
+else
+	rk_fail "I9: create"
+fi
+rk_dmesg_window_close
+it_drop_cfg
+it_teardown
+sudo rm -rf "$IT_DIR/u"
+
+echo "== I10: every device failed, then back"
+it_files "$IT_DIR/u"
+it_attach "$IT_DIR/u" || { rk_fail "I10: setup"; rk_summary; exit 1; }
+sudo "$MDADM" --zero-superblock $MEMS >/dev/null 2>&1
+if [ -e $P/il_test_dead_ms ] && it_create --lost-list=stash-meta --intent-log=$LOGS --force; then
+	rk_wait_idle
+	echo 6000 | sudo tee $P/il_test_dead_ms >/dev/null
+	sudo fio --name=w10 --filename=$MD --direct=1 --ioengine=libaio --rw=write --bs=512k \
+		--iodepth=8 --runtime=30 --time_based >/dev/null 2>&1 &
+	fp=$!
+	sleep 3
+	rk_dmesg_window_close
+	rk_dmesg_clear		# I9 may have logged the same message
+	# with a log unit in flight -- the log devices held first, so there is
+	# one: they fail first, then the members, as the log tries to record it
+	for d in $(seq 0 9 | sed 's/^/rkim/') rkil0 rkil1 rkil2; do
+		sudo dmsetup table /dev/mapper/$d > "$IT_DIR/t.$d"
+	done
+	for g in "rkil0 rkil1 rkil2" "$(seq -s ' ' -f 'rkim%.0f' 0 9)"; do
+		pids=()
+		for d in $g; do
+			sudo dmsetup suspend --noflush --nolockfs $d & pids+=($!)
+		done
+		wait "${pids[@]}"
+		sleep 0.5
+	done
+	for d in $(seq 0 9 | sed 's/^/rkim/') rkil0 rkil1 rkil2; do
+		z=$(sudo blockdev --getsz /dev/mapper/$d)
+		echo "0 $z error" | sudo dmsetup load $d
+	done
+	for d in rkil0 rkil1 rkil2 $(seq 0 9 | sed 's/^/rkim/'); do
+		sudo dmsetup resume --noudevsync $d
+	done
+	for i in $(seq 1 50); do	# md holds every member failed, the writes wait
+		sudo dmesg | grep -q 'every member failed, the log is off' && break
+		sleep 0.1
+	done
+	for d in $(seq 0 9 | sed 's/^/rkim/') rkil0 rkil1 rkil2; do
+		sudo dmsetup load $d "$IT_DIR/t.$d"
+		sudo dmsetup suspend --noflush --nolockfs $d && sudo dmsetup resume --noudevsync $d
+	done
+	sync
+	a=$(for i in $(seq 0 9); do sudo md5sum "$IT_DIR/u/m$i.img"; done | md5sum)
+	for i in $(seq 1 60); do kill -0 $fp 2>/dev/null || break; sleep 1; done
+	kill -0 $fp 2>/dev/null && rk_fail "I10: the writes still wait"
+	b=$(for i in $(seq 0 9); do sudo md5sum "$IT_DIR/u/m$i.img"; done | md5sum)
+	if ! sudo dmesg | grep -q 'every member failed, the log is off'; then
+		rk_fail "I10: the case did not arise"
+	elif [ "$a" = "$b" ]; then
+		rk_pass "I10: no write reached a member that came back after the log went off"
+	else
+		rk_fail "I10: member data CHANGED after the log went off (unlogged writes landed)"
+	fi
+	echo 0 | sudo tee $P/il_test_dead_ms >/dev/null
+	timeout 40 sudo "$MDADM" --stop $MD >/dev/null 2>&1
+else
+	rk_fail "I10: create"
+fi
+rk_dmesg_window_close
+it_drop_cfg
+it_teardown
+sudo rm -rf "$IT_DIR/u" "$IT_DIR"/t.*
+
+echo "== I7: 17 log devices"
+it_files "$IT_DIR/u"
+sudo truncate -s 576M "$IT_DIR/u/many.img"
+it_attach "$IT_DIR/u" || { rk_fail "I7: setup"; rk_summary; exit 1; }
+l=$(sudo losetup --direct-io=on -f --show "$IT_DIR/u/many.img")
+many=
+for i in $(seq 0 17); do
+	echo "0 65536 linear $l $((i * 65536))" | sudo dmsetup create rkil-many-devices-$i
+	many=$many${many:+,}/dev/mapper/rkil-many-devices-$i
+done
+m17=${many%,*}
+sudo "$MDADM" --zero-superblock $MEMS >/dev/null 2>&1
+if it_create --lost-list=stash-meta --intent-log=$many; then
+	rk_fail "I7: 18 log devices accepted"
+	sudo "$MDADM" --stop $MD >/dev/null 2>&1
+else
+	rk_pass "I7: 18 log devices refused"
+fi
+sudo "$MDADM" --zero-superblock $MEMS >/dev/null 2>&1
+rk_dmesg_clear
+if it_create --lost-list=stash-meta --intent-log=$m17 &&
+   sudo dmesg | grep -q 'intent log 0x[0-9a-f]* on 17 of 17 devices'; then
+	rk_pass "I7: the log runs on 17 of 17 devices (a list of ${#m17} characters)"
+else
+	rk_fail "I7: create with 17: $(sudo dmesg | grep -E 'intent' | tail -1)"
+fi
+sudo dd if=/dev/urandom of=$MD bs=1M count=8 oflag=direct status=none
+sudo "$MDADM" --stop $MD >/dev/null 2>&1
+rk_dmesg_clear
+if sudo "$MDADM" --assemble $MD --run --intent-log=${m17##*,} $MEMS >/dev/null 2>&1 &&
+   sudo dmesg | grep 'intent log 0x[0-9a-f]* on 1 of 17 devices' | grep -qv 'not trusted'; then
+	rk_pass "I7: the log is trusted from the 17th device alone"
+else
+	rk_fail "I7: the 17th alone: $(sudo dmesg | grep -E 'intent' | tail -1)"
 fi
 sudo "$MDADM" --stop $MD >/dev/null 2>&1
 it_drop_cfg

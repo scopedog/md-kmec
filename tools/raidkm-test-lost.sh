@@ -20,7 +20,26 @@
 #   T5. negative control: lost_test_no_check=1 (rows called checked unread)
 #       serves wrong blocks on the same image (when it has torn stripes).
 #   T6. m=2, two members missing: refused (no parity left to check with).
-#   T7. m=3, one and two members missing: start, 0 wrong blocks.
+#   T7. m=3: one member missing: start, 0 wrong blocks; two missing: refused
+#       (one parity left over cannot tell every torn stripe).
+#   T16. m=3, one missing, every row checked, then a second member fails: the
+#       rows checked whole stay readable, 0 wrong.
+#   T17. m=3, one missing, 4 KiB of a survivor unreadable: the rest of its
+#       chunk is still checked and served.
+#   T18. m=2, one missing, every row checked; then a block of another member
+#       in each torn stripe cannot be read: an error, never rebuilt from torn
+#       parity (and it can be, unchecked).
+#   T19. no data member missing (all there, or one parity): a read error that
+#       goes away before the row check reads the block again: served, not
+#       listed -- in a whole stripe, and in a torn one.
+#   T21. a bad sector in a whole stripe of a dirty array, every member there:
+#       rebuilt from parity, not listed; in a torn stripe: an error.
+#   T20. a torn stripe whose stale parity cannot be read at the row check and
+#       can be later: not taken as whole, so a member failing then reads as an
+#       error, never rebuilt from that parity.
+#   T15. a torn write that one left-over parity cannot see (m=3, two data
+#       columns missing): refused at the start, and with the second member
+#       failing after it, never wrong data.
 #   T8. without --lost-list: the dirty degraded start is refused, as before.
 #   T9. a read-only start lists blocks in memory and writes nothing; the
 #       first write after --readwrite saves the list.
@@ -48,6 +67,7 @@ LT_SEED="${LT_SEED:-$(date +%s)}"
 PCIO="$(dirname "${BASH_SOURCE[0]}")/raidkm-pc-io.py"
 LT_BLOCKS=0
 LT_JBYTES=0
+P_LOST=/sys/module/raidkm/parameters
 MD=/dev/md171  # numeric: /dev/md/<name> needs udev's naming rule
 MDNAME=
 NDEV=0
@@ -186,6 +206,15 @@ lt_oracle() {
 		--gens "$LT_DIR/gens" "$@" 2>&1); rc=$?
 	echo "$out" | tail -1
 	return $rc
+}
+
+# a failing case's crash image and journal, to look at later
+lt_keep() {
+	local d=${LT_KEEP:-/var/tmp/raidkm-lost-keep}/$1-$LT_SEED
+	sudo mkdir -p "$d" && sudo cp -r --sparse=always "$LT_DIR/img" "$LT_DIR/journal" \
+		"$LT_DIR/gens" "$d/" &&
+		echo "jbytes $LT_JBYTES blocks $LT_BLOCKS missing $LT_MISS" | sudo tee "$d/env" >/dev/null
+	rk_log "kept the image in $d"
 }
 
 lt_count() { sed -n 's/^count //p' /sys/block/$MDNAME/md/rk_lost 2>/dev/null; }
@@ -465,12 +494,8 @@ lt_teardown
 
 # ---- T7: m=3 ------------------------------------------------------------
 if lt_image 3 10 --lost-list; then
-	for nmiss in 1 2; do
-		if [ "$nmiss" = 1 ]; then
-			lt_pick 4 0 1 2 3 5 6 7 8 9
-		else
-			lt_pick "4 8" "0 5" "1 6" "2 7" "3 9"
-		fi
+	for nmiss in 1; do
+		lt_pick 4 0 1 2 3 5 6 7 8 9
 		if [ $? != 0 ]; then
 			rk_fail "T7: m=3 with $nmiss member(s) missing did not start"
 			lt_teardown
@@ -480,15 +505,385 @@ if lt_image 3 10 --lost-list; then
 			rk_pass "T7: m=3 without [$LT_MISS]: oracle: no block wrong ($v; list $(lt_count))"
 		else
 			rk_fail "T7: m=3 without [$LT_MISS]: oracle: $v"
+			lt_keep T7
 		fi
 		[ "$LT_EIO" = "$(lt_count)" ] &&
 			rk_pass "T7: m=3 without [$LT_MISS]: read errors == list count ($LT_EIO)" ||
 			rk_fail "T7: m=3 without [$LT_MISS]: $LT_EIO read errors, $(lt_count) on the list"
 		lt_teardown
 	done
+	bad=""
+	for set in "4 8" "0 5" "1 6" "2 7" "3 9"; do
+		lt_start $set && bad="$bad [$set]"
+		lt_teardown
+	done
+	[ -z "$bad" ] && rk_pass "T7: m=3 with two members missing refused" ||
+		rk_fail "T7: m=3 with two members missing STARTED:$bad"
+
+	# T16, T17: read-auto, so that no resync puts the rows right first
+	ro=/sys/module/md_mod/parameters/start_ro
+	echo 1 | sudo tee $ro >/dev/null
+	if lt_start 4; then
+		read -r e1 _ <<< "$(lt_eio)"
+		sudo "$MDADM" $MD --fail /dev/mapper/rklost8 >/dev/null 2>&1
+		read -r e2 _ <<< "$(lt_eio)"
+		v=$(lt_oracle --allow-unreadable) && rc=0 || rc=1
+		# a torn row lists its missing blocks whole: 2 x 16 of each; the
+		# array has LT_BLOCKS * 4 / 3 blocks
+		if [ $rc != 0 ]; then
+			rk_fail "T16: a second member failed: oracle: $v"
+			lt_keep T16
+		elif [ "$e2" -gt $(( (e1 + 8) * 64 )) ] || [ "$e2" -gt $((LT_BLOCKS / 10)) ]; then
+			rk_fail "T16: a second member failed: $e2 read errors ($e1 before): rows checked whole were listed"
+		else
+			rk_pass "T16: a second member failed after the check: $e2 read errors ($e1 before), 0 wrong"
+		fi
+	else
+		rk_fail "T16: did not start"
+	fi
+	lt_teardown
+	if lt_start 4; then
+		t=/dev/mapper/rklost1
+		o=$(sudo "$MDADM" --examine $t | awk '/Data Offset/ {print $4}')
+		read -r _ sz _ dev _ <<< "$(sudo dmsetup table rklost1)"
+		b=$((o + 64 * 2 * 300 + 8 * 5))	# row 300, its block 5
+		{
+			echo "0 $b linear $dev 0"
+			echo "$b 8 error"
+			echo "$((b + 8)) $((sz - b - 8)) linear $dev $((b + 8))"
+		} | sudo dmsetup load rklost1 &&
+			sudo dmsetup suspend --noflush rklost1 &&
+			sudo dmsetup resume rklost1
+		read -r e3 _ <<< "$(lt_eio)"
+		v=$(lt_oracle --allow-unreadable) && rc=0 || rc=1
+		if [ $rc != 0 ]; then
+			rk_fail "T17: 4 KiB of a survivor unreadable: oracle: $v"
+		elif [ "$e3" -gt $((e1 + 8)) ]; then
+			rk_fail "T17: 4 KiB of a survivor unreadable: $e3 read errors ($e1 without)"
+		else
+			rk_pass "T17: 4 KiB of a survivor unreadable: $e3 read errors ($e1 without), 0 wrong"
+		fi
+	else
+		rk_fail "T17: did not start"
+	fi
+	lt_teardown
+	echo 0 | sudo tee $ro >/dev/null
 else
 	rk_fail "T7: could not create the m=3 image"
 fi
+
+# ---- T15: a tear one left-over parity cannot see ------------------------
+# row 0 of 7+3: the write of one block of data column 1 reached the data and
+# P1, not P0 and P2; columns 0 and 2 missing decode to blocks never written
+lt_blind() {	# the image in $LT_DIR/img, columns' members in B_M0 B_M2
+	local i s
+	lt_teardown
+	sudo rm -rf "$LT_DIR"
+	sudo mkdir -p "$LT_DIR/live" "$LT_DIR/img"
+	sudo chmod 1777 "$LT_DIR"
+	for i in $(seq 0 9); do sudo truncate -s "$LT_SZ" "$LT_DIR/live/m$i.img"; done
+	lt_attach "$LT_DIR/live" 10 || return 1
+	sudo "$MDADM" --create $MD --level=raidkm --parity-count=3 --layout=rotating \
+		--raid-devices=10 --chunk=64 --bitmap=internal --lost-list \
+		--run --force $(lt_devs $(lt_all)) >/dev/null 2>&1 || return 1
+	lt_mdname
+	rk_wait_idle
+	echo 600 | sudo tee /sys/block/$MDNAME/md/safe_mode_delay >/dev/null
+	dd if=/dev/urandom of="$LT_DIR/row" bs=448k count=1 status=none
+	dd if=/dev/urandom of="$LT_DIR/new" bs=4k count=1 status=none
+	sudo dd if="$LT_DIR/row" of=$MD bs=448k oflag=direct status=none
+	sudo mkdir -p "$LT_DIR/old"
+	sudo cp --sparse=always "$LT_DIR"/live/m*.img "$LT_DIR/old/"
+	sudo dd if="$LT_DIR/new" of=$MD bs=4k seek=16 oflag=direct status=none
+	sudo cp --sparse=always "$LT_DIR"/live/m*.img "$LT_DIR/img/"
+	s=$(sudo "$MDADM" --examine /dev/mapper/rklost0)
+	echo "$s" | grep -q 'State : active' || { echo "the image is clean" >&2; return 1; }
+	B_OFF=$(echo "$s" | awk '/Data Offset/{print $4 * 512}')
+	lt_teardown
+	# row 0: parity j on member 9 + j, data g on 12 + g (mod 10)
+	for i in 9 1; do	# P0 and P2 as they were
+		sudo dd if="$LT_DIR/old/m$i.img" of="$LT_DIR/img/m$i.img" bs=4k count=1 \
+			iflag=skip_bytes oflag=seek_bytes skip=$B_OFF seek=$B_OFF \
+			conv=notrunc status=none
+	done
+	B_M0=2 B_M2=4
+	cmp -s -i 0:$B_OFF -n 4096 "$LT_DIR/new" "$LT_DIR/img/m3.img"
+}
+# without column 0 and read-auto (no resync puts the stripe right first), then
+# column 2's member fails
+lt_blind_start() {
+	local ro=/sys/module/md_mod/parameters/start_ro rc=0
+	echo 1 | sudo tee $ro >/dev/null
+	lt_start $B_M0 || rc=1
+	echo 0 | sudo tee $ro >/dev/null
+	[ $rc = 0 ] && sudo "$MDADM" $MD --fail /dev/mapper/rklost$B_M2 >/dev/null 2>&1
+	return $rc
+}
+lt_blind_read() {	# -> "col0:ok|eio|WRONG col2:..."
+	local c
+	for c in 0 2; do
+		if sudo dd if=$MD of="$LT_DIR/rd" bs=4k skip=$((c * 16)) count=1 \
+			iflag=direct status=none 2>/dev/null; then
+			cmp -s -n 4096 -i $((c * 65536)):0 "$LT_DIR/row" "$LT_DIR/rd" &&
+				echo -n "col$c:ok " || echo -n "col$c:WRONG "
+		else
+			echo -n "col$c:eio "
+		fi
+	done
+}
+if lt_blind; then
+	if lt_start $B_M0 $B_M2; then
+		rk_fail "T15: columns 0 and 2 missing STARTED: $(lt_blind_read)"
+	else
+		rk_pass "T15: columns 0 and 2 missing refused"
+	fi
+	lt_teardown
+	if lt_blind_start; then
+		v=$(lt_blind_read)
+		case "$v" in
+		*WRONG*) rk_fail "T15: column 2's member failed after the start: $v" ;;
+		*eio*) rk_pass "T15: column 2's member failed after the start: $v(never wrong)" ;;
+		*) rk_fail "T15: neither block read as an error: $v(is the tear there?)" ;;
+		esac
+	else
+		rk_fail "T15: column 0 missing did not start"
+	fi
+	# negative control: without the check the same stripe decodes wrong
+	lt_teardown
+	echo 1 | sudo tee $P_LOST/lost_test_no_check >/dev/null
+	if lt_blind_start; then
+		v=$(lt_blind_read)
+		case "$v" in
+		*WRONG*) rk_pass "T15: negative control: unchecked, it is wrong ($v)" ;;
+		*) rk_fail "T15: negative control: unchecked, $v(the tear is not blind)" ;;
+		esac
+	else
+		rk_fail "T15: negative control did not start"
+	fi
+	echo 0 | sudo tee $P_LOST/lost_test_no_check >/dev/null
+else
+	rk_fail "T15: could not make the torn image"
+fi
+lt_teardown
+# ---- T18: a read error in a torn stripe, after the row was checked ----------------
+# 8+2, row 0: the write of one block of data column 1 reached the data, not P
+# and Q.  Column 0 missing: its block is listed.  Then column 2 cannot be read.
+lt_torn2() {
+	local i s
+	lt_teardown
+	sudo rm -rf "$LT_DIR"
+	sudo mkdir -p "$LT_DIR/live" "$LT_DIR/img" "$LT_DIR/old"
+	sudo chmod 1777 "$LT_DIR"
+	for i in $(seq 0 9); do sudo truncate -s "$LT_SZ" "$LT_DIR/live/m$i.img"; done
+	lt_attach "$LT_DIR/live" 10 || return 1
+	sudo "$MDADM" --create $MD --level=raidkm --parity-count=2 --layout=rotating \
+		--raid-devices=10 --chunk=64 --bitmap=internal --lost-list \
+		--run --force $(lt_devs $(lt_all)) >/dev/null 2>&1 || return 1
+	lt_mdname
+	rk_wait_idle
+	echo 600 | sudo tee /sys/block/$MDNAME/md/safe_mode_delay >/dev/null
+	dd if=/dev/urandom of="$LT_DIR/row" bs=512k count=1 status=none
+	sudo dd if="$LT_DIR/row" of=$MD bs=512k oflag=direct status=none
+	sudo cp --sparse=always "$LT_DIR"/live/m*.img "$LT_DIR/old/"
+	sudo dd if=/dev/urandom of=$MD bs=4k seek=16 count=1 oflag=direct status=none
+	sudo cp --sparse=always "$LT_DIR"/live/m*.img "$LT_DIR/img/"
+	s=$(sudo "$MDADM" --examine /dev/mapper/rklost0)
+	echo "$s" | grep -q 'State : active' || { echo "the image is clean" >&2; return 1; }
+	B_OFF=$(echo "$s" | awk '/Data Offset/{print $4 * 512}')
+	lt_teardown
+	# row 0: P on member 9, Q on 0, data column g on 1 + g
+	for i in 9 0; do
+		sudo dd if="$LT_DIR/old/m$i.img" of="$LT_DIR/img/m$i.img" bs=4k count=1 \
+			iflag=skip_bytes oflag=seek_bytes skip=$B_OFF seek=$B_OFF \
+			conv=notrunc status=none
+	done
+	# column 1 (member 2) holds the new block, P and Q the old ones
+	! cmp -s -i $B_OFF:$B_OFF -n 4096 "$LT_DIR/img/m2.img" "$LT_DIR/old/m2.img" &&
+		cmp -s -i $B_OFF:$B_OFF -n 4096 "$LT_DIR/img/m9.img" "$LT_DIR/old/m9.img"
+}
+# column 2 (member 3): its first 4 KiB of row 0 fails from now on
+lt_bad3() {
+	local t sz dev b=$((B_OFF / 512))
+	read -r _ sz _ dev _ <<< "$(sudo dmsetup table rklost3)"
+	{
+		echo "0 $b linear $dev 0"
+		echo "$b 8 error"
+		echo "$((b + 8)) $((sz - b - 8)) linear $dev $((b + 8))"
+	} | sudo dmsetup load rklost3 &&
+		sudo dmsetup suspend --noflush rklost3 && sudo dmsetup resume rklost3
+}
+lt_t18() {	# -> "ok|eio|WRONG" for column 2 block 0 after the row was checked
+	local ro=/sys/module/md_mod/parameters/start_ro rc=0
+	echo 1 | sudo tee $ro >/dev/null
+	lt_start 1 || rc=1
+	echo 0 | sudo tee $ro >/dev/null
+	[ $rc = 0 ] || { echo "nostart"; return; }
+	# the row checked: column 0 (missing) reads as an error where it is torn
+	sudo dd if=$MD of=/dev/null bs=64k count=1 iflag=direct status=none 2>/dev/null
+	lt_bad3
+	if sudo dd if=$MD of="$LT_DIR/rd" bs=4k skip=32 count=1 iflag=direct status=none 2>/dev/null; then
+		cmp -s -n 4096 -i 131072:0 "$LT_DIR/row" "$LT_DIR/rd" && echo ok || echo WRONG
+	else
+		echo eio
+	fi
+	lt_teardown
+}
+if lt_torn2; then
+	v=$(lt_t18)
+	case "$v" in
+	eio) rk_pass "T18: a read error in a torn stripe after the check reads as an error" ;;
+	ok) rk_fail "T18: served, as if the stripe were whole (is it torn?)" ;;
+	*) rk_fail "T18: a read error in a torn stripe after the check: $v" ;;
+	esac
+	echo 1 | sudo tee $P_LOST/lost_test_no_check >/dev/null
+	v=$(lt_t18)
+	echo 0 | sudo tee $P_LOST/lost_test_no_check >/dev/null
+	rk_log "T18: the same with no row check: $v"
+else
+	rk_fail "T18: could not make the torn image"
+fi
+lt_teardown
+
+# ---- T19: a read error gone by the time the row is checked ------------------------
+# The T18 image with no data column missing: block 1 of column 2 (its stripe is
+# whole) and block 0 (torn): the check reads the block, so it must not be listed.
+lt_t19() {	# <block> <missing...> -> "ok|eio|WRONG parked N count N"
+	local ro=/sys/module/md_mod/parameters/start_ro rc=0 t pid r b=$1
+	shift
+	echo 1 | sudo tee $ro >/dev/null
+	lt_start "$@" || rc=1
+	echo 0 | sudo tee $ro >/dev/null
+	[ $rc = 0 ] || { echo "nostart"; return; }
+	# a parity missing: the row is checked now.  Checked with the error
+	# there, nothing is left to compare and the block is listed, rightly;
+	# whether udev's probe (it reads the first 64 KiB) comes first is a race
+	[ $# = 0 ] || sudo dd if=$MD of=/dev/null bs=64k count=1 iflag=direct \
+		status=none 2>/dev/null
+	t=$(sudo dmsetup table rklost3)
+	B_OFF=$((B_OFF + b * 4096)) lt_bad3
+	echo 4000 | sudo tee $P_LOST/lost_test_parked_ms >/dev/null
+	sudo dd if=$MD of="$LT_DIR/rd" bs=4k skip=$((32 + b)) count=1 iflag=direct status=none 2>/dev/null &
+	pid=$!
+	sleep 2
+	echo "$t" | sudo dmsetup load rklost3 &&
+		sudo dmsetup suspend --noflush rklost3 && sudo dmsetup resume rklost3
+	r=eio
+	wait $pid && { cmp -s -n 4096 -i $((131072 + b * 4096)):0 "$LT_DIR/row" "$LT_DIR/rd" && r=ok || r=WRONG; }
+	echo 0 | sudo tee $P_LOST/lost_test_parked_ms >/dev/null
+	echo "$r parked $(sed -n 's/^parked //p' /sys/block/$MDNAME/md/rk_lost) count $(lt_count)"
+	lt_teardown
+}
+if [ ! -e $P_LOST/lost_test_parked_ms ]; then
+	rk_skip_check "T19: no lost_test_parked_ms in this module"
+elif lt_torn2; then
+	# every member there (the stripe is held for the check); member 0 (Q of
+	# row 0) missing: the gate has checked the row before the error, and a
+	# whole stripe then needs no hold
+	for c in "1" "1 0" "0" "0 0"; do
+		r=$(lt_t19 $c)
+		n="block ${c%% *}, missing: $(echo "$c" | sed 's/^. *//;s/^$/none/')"
+		case "$c:$r" in
+		"1 0:ok parked "*" count 0") rk_pass "T19: ($n) a read error gone at the check: served, not listed" ;;
+		*":ok parked 0 "*) rk_fail "T19: ($n) the stripe was never held, nothing tested: $r" ;;
+		*":ok parked "*" count 0") rk_pass "T19: ($n) a read error gone at the check: served, not listed" ;;
+		*) rk_fail "T19: ($n) a read error gone at the check: $r" ;;
+		esac
+	done
+else
+	rk_fail "T19: could not make the image"
+fi
+lt_teardown
+
+# ---- T20: a parity not compared at the check -----------------------------------
+# The T18 image with Q new as well: only P (member 9) is stale.  P's block 0
+# cannot be read while the row is checked (the check: a read error of block 1
+# that goes away, as T19); then it can, and member 3 fails.
+lt_bad() {	# <member> <byte offset>: 4 KiB of it fails
+	local sz dev b=$(($2 / 512))
+	read -r _ sz _ dev _ <<< "$(sudo dmsetup table rklost$1)"
+	printf '0 %d linear %s 0\n%d 8 error\n%d %d linear %s %d\n' $b $dev $b \
+		$((b + 8)) $((sz - b - 8)) $dev $((b + 8)) | sudo dmsetup load rklost$1 &&
+		sudo dmsetup suspend --noflush rklost$1 && sudo dmsetup resume rklost$1
+}
+lt_good() {	# <member> <table>
+	echo "$2" | sudo dmsetup load rklost$1 &&
+		sudo dmsetup suspend --noflush rklost$1 && sudo dmsetup resume rklost$1
+}
+lt_t20() {	# -> "ok|eio|WRONG parked N"
+	local ro=/sys/module/md_mod/parameters/start_ro rc=0 t3 t9 pid r=eio pk
+	echo 1 | sudo tee $ro >/dev/null
+	lt_start || rc=1
+	echo 0 | sudo tee $ro >/dev/null
+	[ $rc = 0 ] || { echo "nostart"; return; }
+	t3=$(sudo dmsetup table rklost3) t9=$(sudo dmsetup table rklost9)
+	lt_bad 9 $B_OFF
+	lt_bad 3 $((B_OFF + 4096))
+	echo 4000 | sudo tee $P_LOST/lost_test_parked_ms >/dev/null
+	sudo dd if=$MD of=/dev/null bs=4k skip=33 count=1 iflag=direct status=none 2>/dev/null &
+	pid=$!
+	sleep 2
+	lt_good 3 "$t3"
+	wait $pid
+	echo 0 | sudo tee $P_LOST/lost_test_parked_ms >/dev/null
+	pk=$(sed -n 's/^parked //p' /sys/block/$MDNAME/md/rk_lost)
+	lt_good 9 "$t9"
+	sudo "$MDADM" $MD --fail /dev/mapper/rklost3 >/dev/null 2>&1
+	[ "$(cat /sys/block/$MDNAME/md/degraded)" = 1 ] || { echo "notfailed"; lt_teardown; return; }
+	sudo dd if=$MD of="$LT_DIR/rd" bs=4k skip=32 count=1 iflag=direct status=none 2>/dev/null &&
+		{ cmp -s -n 4096 -i 131072:0 "$LT_DIR/row" "$LT_DIR/rd" && r=ok || r=WRONG; }
+	echo "$r parked $pk"
+	lt_teardown
+}
+if [ ! -e $P_LOST/lost_test_parked_ms ]; then
+	rk_skip_check "T20: no lost_test_parked_ms in this module"
+elif lt_torn2 && sudo dd if="$LT_DIR/live/m0.img" of="$LT_DIR/img/m0.img" bs=4k count=1 \
+	iflag=skip_bytes oflag=seek_bytes skip=$B_OFF seek=$B_OFF conv=notrunc status=none; then
+	v=$(lt_t20)
+	case "$v" in
+	"eio parked "[1-9]*) rk_pass "T20: a parity not read at the check is not decoded from later ($v)" ;;
+	*) rk_fail "T20: a parity not read at the check: $v" ;;
+	esac
+else
+	rk_fail "T20: could not make the image"
+fi
+lt_teardown
+
+# ---- T21: a sector that stays bad --------------------------------------------------
+lt_t21() {	# <block> [load: writes elsewhere, the resync held] -> "ok|eio|WRONG count N"
+	local ro=/sys/module/md_mod/parameters/start_ro rc=0 b=$1 r=eio fp=
+	echo 1 | sudo tee $ro >/dev/null
+	lt_start || rc=1
+	echo 0 | sudo tee $ro >/dev/null
+	[ $rc = 0 ] || { echo "nostart"; return; }
+	if [ -n "${2:-}" ]; then
+		echo frozen | sudo tee /sys/block/$MDNAME/md/sync_action >/dev/null
+		sudo fio --name=l --filename=$MD --direct=1 --ioengine=libaio --rw=randwrite \
+			--bs=4k --iodepth=32 --offset=16m --size=64m --runtime=8 --time_based \
+			>/dev/null 2>&1 &
+		fp=$!
+		sleep 2
+	fi
+	lt_bad 3 $((B_OFF + b * 4096))
+	sudo dd if=$MD of="$LT_DIR/rd" bs=4k skip=$((32 + b)) count=1 iflag=direct status=none 2>/dev/null &&
+		{ cmp -s -n 4096 -i $((131072 + b * 4096)):0 "$LT_DIR/row" "$LT_DIR/rd" && r=ok || r=WRONG; }
+	echo "$r count $(lt_count)"
+	[ -z "$fp" ] || wait $fp
+	lt_teardown
+}
+if lt_torn2; then
+	v=$(lt_t21 1)
+	[ "$v" = "ok count 0" ] && rk_pass "T21: a bad sector in a whole stripe of a dirty array is rebuilt ($v)" ||
+		rk_fail "T21: a bad sector in a whole stripe of a dirty array: $v"
+	v=$(lt_t21 1 load)
+	[ "$v" = "ok count 0" ] && rk_pass "T21: ... also while the array is writing ($v)" ||
+		rk_fail "T21: a bad sector in a whole stripe while the array is writing: $v"
+	v=$(lt_t21 0)
+	[ "$v" = "eio count 1" ] && rk_pass "T21: a bad sector in a torn stripe reads as an error ($v)" ||
+		rk_fail "T21: a bad sector in a torn stripe: $v"
+else
+	rk_fail "T21: could not make the image"
+fi
+lt_teardown
 
 # ---- T8: no lost list ---------------------------------------------------
 if lt_image 2 10; then

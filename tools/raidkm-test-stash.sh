@@ -22,7 +22,7 @@
 #       stripe cache holds stripes the repair then rewrites under it);
 #       --readwrite and the first write
 #       apply it; 0 wrong blocks.
-#   S6. m=3, one and two members missing: 0 wrong blocks.
+#   S6. m=3: one member missing: 0 wrong blocks; two missing: refused.
 #   S7. m=2, two members missing: still refused.
 #   S8. mdadm refuses --lost-list=stash with --checksum.
 #   S9. a create without --lost-list has neither.
@@ -789,7 +789,11 @@ lt_teardown
 LT_SEED=$((LT_SEED + 1))
 if lt_image 3 10 --lost-list=stash; then
 	bad=""
-	for set in "2" "5" "1 6" "0 9"; do
+	for set in "1 6" "0 9"; do
+		lt_start $set && bad="$bad; without $set: STARTED"
+		lt_teardown
+	done
+	for set in "2" "5"; do
 		if ! lt_start $set; then
 			bad="$bad; without $set: did not start"
 			continue
@@ -797,7 +801,7 @@ if lt_image 3 10 --lost-list=stash; then
 		v=$(lt_oracle --allow-unreadable) || bad="$bad; without $set: $v"
 		lt_teardown
 	done
-	[ -z "$bad" ] && rk_pass "S6: m=3, one and two members missing: 0 wrong blocks" ||
+	[ -z "$bad" ] && rk_pass "S6: m=3: one missing 0 wrong blocks, two missing refused" ||
 		rk_fail "S6: m=3${bad}"
 else
 	rk_fail "S6: could not create the m=3 image"

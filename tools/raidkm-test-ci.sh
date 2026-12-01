@@ -137,7 +137,7 @@ STOP_ALL=(declustered-multi declustered-crash mdadm-suite)
 # (stash: with write records, S16-S24 add crash images; 2400 s ran out on a
 # GCP c3-standard-22 with pd-ssd scratch, 2026-11-30)
 declare -A SUITE_TIMEOUTS=([faultinject]=7200 [xfstests]=10800 [mdadm-suite]=7200
-			   [stash]=4800)
+			   [stash]=4800 [lost]=4800)
 
 TIER=smoke
 SUITES_ARG=

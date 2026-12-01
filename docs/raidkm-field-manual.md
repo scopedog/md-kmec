@@ -116,7 +116,7 @@ create-time or sysfs switch; **scoped** ships with a documented boundary.
 | Feature | What it does | |
 |---|---|---|
 | Write-intent bitmap | Inherited from raid5.c, works unchanged on level 71: an unclean shutdown resyncs only the dirty bits, and `--re-add` does a bitmap-scoped recovery (measured 17 s vs 171 s full rebuild). A fresh-spare `--add` still does the full rebuild, correctly. The default consistency policy and the only one supported at every m and layout. It narrows the write hole to the resync of the dirty bits but does not close it: a crash followed by a lost member before that resync finishes can corrupt untouched blocks of the stripes that were being written. md refuses to start such a dirty degraded array unless forced, or unless it has a lost list (next row). | available |
-| Lost list<br>`--lost-list` | Makes a dirty + degraded start safe instead of refused, and gives the blocks back when the missing member returns: while members are missing and the resync is not done, each row is checked against every surviving parity before its first use, and the 4 KiB blocks that cannot be rebuilt (half-written stripes) are recorded on the members and read as errors (`EIO`) until a write covers them. Nothing rebuilt from a half-written stripe is served. Needs fewer than m members missing (one parity left to check with). Create-time only; costs nothing on the write path; see [procedure 4](#4-failure--rebuild) and Limits. Power-cut harness 2026-11-19: 48 dirty degraded starts at 4+2, none refused, none served wrong data. | new |
+| Lost list<br>`--lost-list` | Makes a dirty + degraded start safe instead of refused, and gives the blocks back when the missing member returns: while members are missing and the resync is not done, each row is checked against every surviving parity before its first use, and the 4 KiB blocks that cannot be rebuilt (half-written stripes) are recorded on the members and read as errors (`EIO`) until a write covers them. Nothing rebuilt from a half-written stripe is served. Needs at most half of m members missing (as many parities left over as blocks to rebuild), or a current intent log. Create-time only; costs nothing on the write path; see [procedure 4](#4-failure--rebuild) and Limits. Power-cut harness 2026-11-19: 48 dirty degraded starts at 4+2, none refused, none served wrong data. | new |
 | Lost list stash mode<br>`--lost-list=stash` | The lost list plus a stash: a partial-stripe write first writes its new data and a version record (old/new xxh64 of each block it changes -- not a CRC: a filesystem block that ends in its own crc32c has the same crc32c in every version) to a ring on the members it touches, then the parity, then the data, so a dirty + degraded start puts its half-written stripes right instead of listing them -- no read errors for them, and no wait for the missing member. Full-stripe writes and reads cost nothing; a partial-stripe write pays one more ordered write round. Create-time only; see [procedure 4](#4-failure--rebuild) and Limits. Suite 2026-11-20 (8+2, one member missing, each of 10 in turn): 0 read errors where the lost list alone had 300, none wrong. With `--lost-list=stash-meta` only metadata writes are stashed, plus partial writes into rows that hold metadata (the metadata-row map), so metadata beside file data is covered too: the setting for host failover after a rack loss. | new |
 | md write journal<br>`--write-journal=<dev>` | Closes the write hole by logging each write to a separate (fast) device first. m=2 on a rotating or parity-last array only; refused at m>2 and on a declustered pool (see Limits). Write-through (the default) and write-back (`md/journal_mode`) both replay after a power cut with the data intact and mismatch_cnt 0 (`raidkm-test-journal.sh`: rotating in both modes, parity-last in write-through). | scoped |
 | PPL<br>`--consistency-policy=ppl` | **Refused on raidkm** (2026-11-16) at create and assemble. The m-parity extension failed power-cut testing (acknowledged writes lost with every member present), cost 43–72% of write throughput and excluded the bitmap. An array created with PPL by an earlier module comes back with `mdadm --assemble --update=no-ppl`. | refused |
@@ -443,7 +443,8 @@ A host that crashes mid-write leaves the array dirty; if a member is also
 missing when it starts again (a rack or a fabric path gone with the host), md
 refuses the start, because a half-written stripe would rebuild the missing
 member's blocks wrong. An array created with `--lost-list` starts anyway when
-fewer than m members are missing:
+at most half of m members are missing (one at m=2 or 3, two at m=4 or 5), or any
+number up to m with a current intent log (next section):
 
 ```sh
 mdadm --create /dev/md70 --level=raidkm --parity-count=2 --layout=rotating \
@@ -462,6 +463,32 @@ row is used. A read of a listed block fails with `EIO`; a write that covers the
 whole block takes it off the list. A two-parity array with two members missing
 is still refused: no parity is left to check with. Assembled `--readonly`, the
 array keeps what it finds in memory and writes it out before the first write.
+
+Half of m, because the check needs as many parities left over as data blocks it
+rebuilds. With fewer (m=3 and two missing: one left over) some half-written
+stripes agree with everything that can be read: a 4 KiB write whose data and P1
+reached the disks but not P0 and P2, for example, rebuilt two blocks nobody
+wrote, on 7+3 (2026-11-30). **Releases up to md-kmec 0ede678
+start such an array (m >= 3, more than half of m missing, no current intent
+log) and can return wrong data from it.** At m=2 with one missing no single-block
+write has that shape. A second hole was in every release up to
+0ede678 at any m: once a row was checked, a block of *another* member that then
+failed to read was rebuilt even from a half-written stripe (8+2, one missing:
+wrong data, 2026-11-30). Now it reads as `EIO` unless the stripe was found whole.
+Three more there, also found on 2026-11-30: a crash while the intent log's recovery
+was rewriting parity, then a start without the log (the list was on disk only
+afterwards; 8+2, one missing); a member re-added after a second crash, which could
+be given back blocks written since the first (a test had 10 stale blocks in 8 re-adds);
+and a new disk, or a member that was still being rebuilt when the host crashed,
+taken for the old one when it was restored from. If more members fail after the start
+and pass half of m, the resync is given up, rows already checked whole stay
+readable, and the other unchecked rows list the missing blocks whole when they
+are used. Such an array is refused again after a clean stop too, until a member
+is back. (`md_mod.start_dirty_degraded=1` starts it; blocks that cannot be
+checked then read as errors.) Two limits there: a rebuild onto a spare lists the
+unchecked rows until the list is full (32512 blocks) and then freezes; and with
+two data members missing, listed blocks are not restored when they return -- they
+read as errors until overwritten, even those that were intact.
 
 When the missing member comes back (`mdadm --re-add`, the same disk), its own
 copy of each listed block is the right data, unless a write touched the block
@@ -514,7 +541,7 @@ grep -o 'map [a-z]* rpb [0-9]* map_bits [0-9]*' /sys/block/md70/md/rk_stash
 With m members missing at a dirty start (two dark racks on 8+2), no parity
 is left to check a row with, so the lost list refuses the start.  The intent
 log makes that start possible: before any write or discard goes to the
-members, a small entry (array range, length) goes to 1-4 log devices, and it
+members, a small entry (array range, length) goes to the log devices (m + 1 of them, 17 at most: any m racks may be dark and one is left), and it
 dies once the write has returned (and, with volatile member caches, a member
 flush has followed).  At a dirty start raidkm lists the missing members'
 blocks of every stripe a live entry touches, rewrites the present parity of
@@ -542,7 +569,8 @@ mdadm --assemble --run /dev/md70 --intent-log=<the same list> <members>
   device that fails a write stops being current before the write counts;
   with none left the log goes off and writes go on without it.  A start
   without the log devices records, before its first write, that the log is
-  no longer current: a later dirty start with m missing is refused until the
+  no longer current: a later dirty start with more than half of m
+  missing is refused until the
   log is current again -- from the next start with its devices if the array
   is clean then, else once that start's resync has finished.  A start that
   is refused records nothing: name the devices and start again.

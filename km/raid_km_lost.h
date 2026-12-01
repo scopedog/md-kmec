@@ -49,6 +49,8 @@ struct r5conf;
 #define RK_LOST_VLOCKS		1024	/* row locks, hashed: power of 2 */
 #define RK_LOST_RESTORABLE	1
 #define RK_LOST_FINAL		2
+/* cur_events: the slot's member was behind (being recovered), not current */
+#define RK_LOST_BEHIND		(~0ULL)
 #define RK_LOST_F_FINAL		1	/* on-disk entry flag */
 #define RK_LOST_MAXDISKS	256
 
@@ -65,14 +67,21 @@ struct raidkm_lost {
 	struct delayed_work	lazy;
 	struct workqueue_struct	*wq;		/* row checks */
 	struct workqueue_struct	*dwq;		/* bios waiting for a check */
-	/* per unchecked row: the 4 KiB stripes a small bio already checked
-	 * (struct rk_lost_spans), freed once the whole row is checked */
+	/* per row: the 4 KiB stripes a small bio already checked and the ones
+	 * found whole (struct rk_lost_spans), freed once the whole row is
+	 * checked, unless some of it was found whole and some not */
 	struct xarray		spans;
 	struct page		*bounce;
 	/* rows checked against every parity since the array started --
 	 * with the members present at the check: a member failing makes
 	 * them unchecked again (vepoch; raidkm_lost_note_failure) */
 	unsigned long		*verified;
+	/* rows found whole, every column read agreeing and enough of them
+	 * (raidkm_lost_verify_span): only a crash tears a stripe, so a
+	 * member failing later changes nothing there.  Rows whole in part
+	 * have it per stripe (spans). */
+	unsigned long		*whole;
+	unsigned int		span_longs;	/* per map in rk_lost_spans */
 	atomic_t		vepoch;		/* member failures */
 	/* every row consistent (raidkm_lost_verified_all: the intent log
 	 * or the write records listed or settled every stripe the crash may
@@ -82,6 +91,13 @@ struct raidkm_lost {
 	 * with the stripe in memory -- and the next start reads the log
 	 * again, so this holds for the life of the conf. */
 	bool			consistent;
+	/* raidkm_il_list listed, at vepoch log_epoch, the blocks of these
+	 * members (log_miss) in every stripe the crash may have torn: the
+	 * row check need not tell them, so it may go on with fewer columns
+	 * to compare than blocks to rebuild (raidkm_lost_verify_span) */
+	bool			log_listed;
+	int			log_epoch;
+	DECLARE_BITMAP(log_miss, RK_LOST_MAXDISKS);
 	int			vclean;		/* vepoch the marks were cleared at */
 	struct rw_semaphore	vsem;		/* marks set (read) vs cleared */
 	struct work_struct	vclear;
@@ -98,6 +114,8 @@ struct raidkm_lost {
 	 * current (0 = not so: nothing is restored from it).  Saved. */
 	u64			cur_events[RK_LOST_MAXDISKS];
 	bool			final_pending;	/* FINAL marks not yet on disk */
+	/* members that dropped out with the crash this start is after */
+	DECLARE_BITMAP(fresh, RK_LOST_MAXDISKS);
 	/* rows past this member sector are still unchecked although md
 	 * holds the resync done: it gave the resync up with m members
 	 * missing (raid5_sync_request).  MaxSector = none.  Saved; a start
@@ -118,6 +136,7 @@ struct raidkm_lost {
 	atomic64_t		parked;		/* stripes held for a row check */
 };
 
+/* per 4 KiB stripe of a row: checked, then (as many longs again) found whole */
 struct rk_lost_spans {
 	struct rcu_head		rcu;
 	unsigned long		bits[];
@@ -132,7 +151,15 @@ sector_t raidkm_lost_reserve_sectors(int layout);
 int raidkm_lost_init(struct r5conf *conf);
 void raidkm_lost_free(struct r5conf *conf);
 bool raidkm_lost_has(struct r5conf *conf, sector_t msect, int member);
-int raidkm_lost_add(struct r5conf *conf, sector_t msect, int member);
+enum rk_lost_when {
+	RK_LOST_AT_START,	/* listed by the start itself, before any I/O */
+	RK_LOST_FIRST,		/* by the first check of the stripe */
+	RK_LOST_LATER,		/* a write may have got to it */
+};
+int raidkm_lost_add(struct r5conf *conf, sector_t msect, int member,
+		    enum rk_lost_when when);
+void raidkm_lost_slot_insync(struct r5conf *conf, int slot);
+int raidkm_lost_slot_added(struct r5conf *conf, int slot, bool back);
 void raidkm_lost_clear(struct r5conf *conf, sector_t msect,
 		       unsigned int sectors, int member);
 bool raidkm_lost_row_has(struct r5conf *conf, u64 row);
@@ -150,6 +177,11 @@ void raidkm_lost_note_member_added(struct r5conf *conf);
 ssize_t raidkm_lost_show(struct r5conf *conf, char *page);
 int raidkm_lost_sync_skip(struct r5conf *conf, sector_t sector_nr);
 void raidkm_lost_note_failure(struct r5conf *conf);
+void raidkm_lost_log_listed(struct r5conf *conf, int epoch,
+			    const unsigned long *miss);
+bool raidkm_lost_log_has(struct r5conf *conf, int member);
+bool raidkm_lost_too_few(struct r5conf *conf);
+bool raidkm_lost_full(struct r5conf *conf);
 void raidkm_lost_il_get(struct r5conf *conf, u32 *nonce, u32 *mask);
 int raidkm_lost_il_set(struct r5conf *conf, u32 nonce, u32 mask, bool lazy);
 

@@ -414,6 +414,54 @@ void raidkm_lost_note_failure(struct r5conf *conf)
 	queue_work(system_unbound_wq, &lo->vclear);
 }
 
+/* no room for another entry */
+bool raidkm_lost_full(struct r5conf *conf)
+{
+	return atomic_long_read(&conf->lost->count) >= RK_LOST_MAX;
+}
+
+/*
+ * Rows are still unchecked and, for a row whose missing members all hold
+ * data, fewer parities are left over than blocks to rebuild: a check cannot
+ * tell every torn stripe (raidkm_lost_verify_span), so a resync would list
+ * the rest of the array.  It is given up, as with m members missing.
+ */
+bool raidkm_lost_too_few(struct r5conf *conf)
+{
+	struct raidkm_lost *lo = conf->lost;
+
+	return lo && !READ_ONCE(lo->consistent) &&
+	       2 * READ_ONCE(conf->mddev->degraded) > conf->m &&
+	       min(READ_ONCE(conf->mddev->recovery_cp),
+		   READ_ONCE(lo->dirty_cp)) != MaxSector;
+}
+
+/*
+ * Every stripe the crash may have torn had its blocks on the members in
+ * @miss listed, with the members as they were at @epoch.
+ */
+void raidkm_lost_log_listed(struct r5conf *conf, int epoch,
+			    const unsigned long *miss)
+{
+	struct raidkm_lost *lo = conf->lost;
+
+	WRITE_ONCE(lo->log_listed, false);
+	smp_wmb();
+	bitmap_copy(lo->log_miss, miss, RK_LOST_MAXDISKS);
+	lo->log_epoch = epoch;
+	smp_store_release(&lo->log_listed, true);
+}
+
+/* @member's blocks in every stripe the crash may have torn are listed */
+bool raidkm_lost_log_has(struct r5conf *conf, int member)
+{
+	struct raidkm_lost *lo = conf->lost;
+
+	return smp_load_acquire(&lo->log_listed) &&
+	       lo->log_epoch == atomic_read(&lo->vepoch) &&
+	       test_bit(member, lo->log_miss);
+}
+
 static void rk_lost_vclear_fn(struct work_struct *work)
 {
 	struct raidkm_lost *lo = container_of(work, struct raidkm_lost, vclear);
@@ -423,10 +471,23 @@ static void rk_lost_vclear_fn(struct work_struct *work)
 
 	down_write(&lo->vsem);
 	e = atomic_read(&lo->vepoch);
-	bitmap_zero(lo->verified, lo->nrows);
+	if (READ_ONCE(lo->consistent)) {
+		smp_store_release(&lo->vclean, e);
+		up_write(&lo->vsem);
+		return;
+	}
+	/* rows found whole stay so */
+	bitmap_copy(lo->verified, lo->whole, lo->nrows);
 	xa_for_each(&lo->spans, key, v) {
-		xa_erase(&lo->spans, key);
-		kfree_rcu((struct rk_lost_spans *)v, rcu);
+		struct rk_lost_spans *sp = v;
+		unsigned int bits = lo->span_longs * BITS_PER_LONG;
+
+		if (bitmap_empty(sp->bits + lo->span_longs, bits)) {
+			xa_erase(&lo->spans, key);
+			kfree_rcu(sp, rcu);
+		} else {
+			bitmap_copy(sp->bits, sp->bits + lo->span_longs, bits);
+		}
 	}
 	smp_store_release(&lo->vclean, e);	/* after the clear: marks_stale */
 	up_write(&lo->vsem);
@@ -516,23 +577,87 @@ void raidkm_lost_verified_all(struct r5conf *conf)
 	}
 }
 
-int raidkm_lost_add(struct r5conf *conf, sector_t msect, int member)
+/*
+ * 1 = added, 0 = it was listed already, or -errno.  In memory only.  A
+ * member's copy is the right data only if it dropped out with this crash
+ * (fresh), and only for a block nothing could write since.  Anything else
+ * reads as an error until overwritten.
+ */
+int raidkm_lost_add(struct r5conf *conf, sector_t msect, int member,
+		    enum rk_lost_when when)
 {
 	struct raidkm_lost *lo = conf->lost;
+	bool restorable = test_bit(member, lo->fresh) &&
+		(when == RK_LOST_AT_START ||
+		 (when == RK_LOST_FIRST && !atomic_read(&lo->vepoch)));
+	unsigned long key = rk_lost_key(msect, member);
 	void *old;
 
 	/* reserve the slot first: row checks run side by side */
 	if (!atomic_long_add_unless(&lo->count, 1, RK_LOST_MAX))
-		return -ENOSPC;
-	old = xa_store(&lo->map, rk_lost_key(msect, member),
-		       xa_mk_value(RK_LOST_RESTORABLE), GFP_NOIO);
+		return xa_load(&lo->map, key) ? 0 : -ENOSPC;
+	/* an entry there already stays: FINAL must not become restorable */
+	old = xa_cmpxchg(&lo->map, key, NULL,
+			 xa_mk_value(restorable ? RK_LOST_RESTORABLE :
+				     RK_LOST_FINAL), GFP_NOIO);
 	if (xa_is_err(old) || old)
 		atomic_long_dec(&lo->count);	/* failed, or already listed */
 	if (xa_is_err(old))
 		return xa_err(old);
-	if (!old)
-		atomic64_inc(&lo->torn_blocks);
-	return 0;
+	if (old)
+		return 0;
+	atomic64_inc(&lo->torn_blocks);
+	return 1;
+}
+
+/* no entry of @slot may be restored any more, and its member's drop at the
+ * next crash is a new one */
+static void rk_lost_slot_final(struct raidkm_lost *lo, int slot)
+{
+	unsigned long key;
+	void *v;
+
+	xa_for_each(&lo->map, key, v)
+		if ((key & 0xff) == slot &&
+		    xa_to_value(v) == RK_LOST_RESTORABLE)
+			xa_cmpxchg(&lo->map, key, v,
+				   xa_mk_value(RK_LOST_FINAL), GFP_NOIO);
+	clear_bit(slot, lo->fresh);
+	lo->cur_events[slot] = 0;
+	WRITE_ONCE(lo->dirty, true);
+}
+
+/* @slot's member is in sync: what is still listed stays an error, and a
+ * later drop starts afresh */
+void raidkm_lost_slot_insync(struct r5conf *conf, int slot)
+{
+	struct raidkm_lost *lo = conf->lost;
+
+	if (!lo || slot < 0 || slot >= RK_LOST_MAXDISKS)
+		return;
+	rk_lost_slot_final(lo, slot);
+	mod_delayed_work(system_wq, &lo->lazy, 0);
+}
+
+/*
+ * A disk takes @slot (its recovery not begun).  @back = the old member with
+ * its own data.  Otherwise a new disk: its copies are whatever the recovery
+ * writes, so nothing is ever restored from it.  Either way it is behind: if
+ * the host crashes before it is in sync it is not a member that dropped out
+ * with the crash.  On disk before its recovery starts.
+ */
+int raidkm_lost_slot_added(struct r5conf *conf, int slot, bool back)
+{
+	struct raidkm_lost *lo = conf->lost;
+
+	if (!lo || slot < 0 || slot >= RK_LOST_MAXDISKS)
+		return 0;
+	if (!back)
+		rk_lost_slot_final(lo, slot);
+	if (!lo->cur_events[slot])
+		lo->cur_events[slot] = RK_LOST_BEHIND;
+	clear_bit(slot, lo->fresh);
+	return raidkm_lost_save(conf);
 }
 
 /*
@@ -643,7 +768,8 @@ bool raidkm_lost_member_current(struct r5conf *conf, struct md_rdev *rdev,
 	 * test), and that slot's member dropped out with the crash: active in
 	 * the survivors' superblocks at the dirty start (cur_events set) */
 	return lo && slot >= 0 && slot < RK_LOST_MAXDISKS &&
-	       rdev->saved_raid_disk == slot && lo->cur_events[slot];
+	       rdev->saved_raid_disk == slot && lo->cur_events[slot] &&
+	       lo->cur_events[slot] != RK_LOST_BEHIND;
 }
 
 /* @slot is missing at a dirty start: its copy is current as of now */
@@ -652,8 +778,12 @@ void raidkm_lost_note_missing(struct r5conf *conf, int slot)
 	struct raidkm_lost *lo = conf->lost;
 
 	if (lo && slot >= 0 && slot < RK_LOST_MAXDISKS &&
-	    !lo->cur_events[slot])
+	    !lo->cur_events[slot]) {
+		/* not recorded at an earlier dirty start: it dropped out
+		 * with this crash, no write was made without it */
+		__set_bit(slot, lo->fresh);
 		lo->cur_events[slot] = conf->mddev->events;
+	}
 }
 
 /* a restorable entry of a returning member in member row @row */
@@ -732,9 +862,11 @@ int raidkm_lost_init(struct r5conf *conf)
 	}
 	lo->bounce = alloc_page(GFP_KERNEL);
 	lo->verified = rk_bitmap_zalloc(lo->nrows);
+	lo->whole = rk_bitmap_zalloc(lo->nrows);
+	lo->span_longs = BITS_TO_LONGS(conf->chunk_sectors >> 3);
 	lo->wq = alloc_workqueue("raidkm_lost", WQ_MEM_RECLAIM | WQ_UNBOUND, 0);
 	lo->dwq = alloc_workqueue("raidkm_lostd", WQ_MEM_RECLAIM | WQ_UNBOUND, 0);
-	if (!lo->bounce || !lo->verified || !lo->wq || !lo->dwq) {
+	if (!lo->bounce || !lo->verified || !lo->whole || !lo->wq || !lo->dwq) {
 		ret = -ENOMEM;
 		goto fail;
 	}
@@ -753,6 +885,7 @@ fail:
 	if (lo->bounce)
 		__free_page(lo->bounce);
 	rk_bitmap_free(lo->verified);
+	rk_bitmap_free(lo->whole);
 	xa_destroy(&lo->map);
 	kfree(lo);
 	return ret;
@@ -783,6 +916,7 @@ void raidkm_lost_free(struct r5conf *conf)
 	xa_destroy(&lo->map);
 	__free_page(lo->bounce);
 	rk_bitmap_free(lo->verified);
+	rk_bitmap_free(lo->whole);
 	kfree(lo->gen_matrix);
 	kfree(lo);
 }

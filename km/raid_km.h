@@ -576,6 +576,11 @@ enum r5dev_flags {
 	R5_StashOldPre,		/* raidkm stash: dev->stash_old was taken where
 				 * the block's read completed; good until the
 				 * page changes (raid_run_ops drops it) */
+	R5_LostUnread,		/* raidkm lost list: could not be read by the check
+				 * that found the rest consistent (STRIPE_LOST_OK) */
+	R5_LostRetry,		/* raidkm lost list: read again after a read
+				 * error in a torn stripe (rk_lost_reread), once;
+				 * cleared by a read that works */
 };
 
 /*
@@ -660,6 +665,9 @@ enum {
 	STRIPE_STASH_INTENT_DUE, /* stash mode: its intent goes out after the batch's bios (raidkm_stash_batch_tail) */
 	STRIPE_STASH_B_DUE,	/* stash mode: its full record goes out after the batch's bios */
 	STRIPE_IL_WAIT,		/* intent log: member writes held until its entry is durable (conf->il_list) */
+	STRIPE_LOST_OK,		/* lost list: checked while held, all but the failed
+				 * columns compared and consistent: those may be
+				 * computed (raidkm_lost_stripe_untrusted) */
 	STRIPE_LOST_PARK,	/* lost list: held until its row is checked
 				 * (raidkm_lost_stripe_park) */
 };

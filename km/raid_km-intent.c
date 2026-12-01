@@ -58,7 +58,7 @@
 #define RK_IL_CFGS	32
 static struct rk_il_cfg {
 	u8	uuid[16];
-	char	devs[200];
+	char	*devs;		/* kmalloc'ed; NULL = slot free */
 } rk_il_cfg[RK_IL_CFGS];
 static DEFINE_MUTEX(rk_il_cfg_lock);
 
@@ -92,19 +92,18 @@ static int rk_il_cfg_set(const char *val, const struct kernel_param *kp)
 
 	if (!eq || rk_il_parse_uuid(val, eq, uuid))
 		return -EINVAL;
+	/* sysfs cuts a write at one page: never store half a list */
+	if (strlen(val) >= PAGE_SIZE - 1)
+		return -E2BIG;
 	devs = kstrdup(eq + 1, GFP_KERNEL);
 	if (!devs)
 		return -ENOMEM;
 	strim(devs);
-	if (strlen(devs) >= sizeof(rk_il_cfg[0].devs)) {
-		kfree(devs);
-		return -E2BIG;
-	}
 	mutex_lock(&rk_il_cfg_lock);
 	for (i = 0; i < RK_IL_CFGS; i++) {
-		if (!memcmp(rk_il_cfg[i].uuid, uuid, 16) && rk_il_cfg[i].devs[0])
+		if (rk_il_cfg[i].devs && !memcmp(rk_il_cfg[i].uuid, uuid, 16))
 			break;
-		if (free < 0 && !rk_il_cfg[i].devs[0])
+		if (free < 0 && !rk_il_cfg[i].devs)
 			free = i;
 	}
 	ret = 0;
@@ -118,7 +117,12 @@ static int rk_il_cfg_set(const char *val, const struct kernel_param *kp)
 		i = free;
 	}
 	memcpy(rk_il_cfg[i].uuid, uuid, 16);
-	strscpy(rk_il_cfg[i].devs, devs, sizeof(rk_il_cfg[i].devs));
+	kfree(rk_il_cfg[i].devs);
+	rk_il_cfg[i].devs = NULL;
+	if (devs[0]) {
+		rk_il_cfg[i].devs = devs;
+		devs = NULL;		/* the slot's now */
+	}
 out:
 	mutex_unlock(&rk_il_cfg_lock);
 	kfree(devs);
@@ -131,36 +135,58 @@ static int rk_il_cfg_get(char *buf, const struct kernel_param *kp)
 
 	mutex_lock(&rk_il_cfg_lock);
 	for (i = 0; i < RK_IL_CFGS; i++)
-		if (rk_il_cfg[i].devs[0])
-			n += scnprintf(buf + n, PAGE_SIZE - n, "%16phN=%s\n",
-				       rk_il_cfg[i].uuid, rk_il_cfg[i].devs);
+		if (rk_il_cfg[i].devs) {
+			/* one page: an entry that does not fit is named, its
+			 * list left out */
+			if (n + 40 + strlen(rk_il_cfg[i].devs) >
+			    PAGE_SIZE - 40 * RK_IL_CFGS)
+				n += scnprintf(buf + n, PAGE_SIZE - n, "%16phN=...\n",
+					       rk_il_cfg[i].uuid);
+			else
+				n += scnprintf(buf + n, PAGE_SIZE - n, "%16phN=%s\n",
+					       rk_il_cfg[i].uuid,
+					       rk_il_cfg[i].devs);
+		}
 	mutex_unlock(&rk_il_cfg_lock);
 	return n;
+}
+
+/* module unload (or a failed load), the parameter's file gone */
+static void rk_il_cfg_free(void *arg)
+{
+	int i;
+
+	for (i = 0; i < RK_IL_CFGS; i++) {
+		kfree(rk_il_cfg[i].devs);
+		rk_il_cfg[i].devs = NULL;
+	}
 }
 
 static const struct kernel_param_ops rk_il_cfg_ops = {
 	.set = rk_il_cfg_set,
 	.get = rk_il_cfg_get,
+	.free = rk_il_cfg_free,
 };
 module_param_cb(intent_log, &rk_il_cfg_ops, NULL, 0644);
 MODULE_PARM_DESC(intent_log,
 		 "intent log devices per array: <uuid>=<dev>,<dev>,... (written by mdadm --intent-log)");
 
-/* this array's device list (a copy), or false */
-static bool rk_il_cfg_find(const u8 *uuid, char *devs, size_t len)
+/* a copy of the array's device list (kfree it); NULL = none, or ERR_PTR */
+static char *rk_il_cfg_find(const u8 *uuid)
 {
-	bool found = false;
+	char *devs = NULL;
 	int i;
 
 	mutex_lock(&rk_il_cfg_lock);
 	for (i = 0; i < RK_IL_CFGS; i++)
-		if (rk_il_cfg[i].devs[0] && !memcmp(rk_il_cfg[i].uuid, uuid, 16)) {
-			strscpy(devs, rk_il_cfg[i].devs, len);
-			found = true;
+		if (rk_il_cfg[i].devs && !memcmp(rk_il_cfg[i].uuid, uuid, 16)) {
+			devs = kstrdup(rk_il_cfg[i].devs, GFP_KERNEL);
+			if (!devs)
+				devs = ERR_PTR(-ENOMEM);
 			break;
 		}
 	mutex_unlock(&rk_il_cfg_lock);
-	return found;
+	return devs;
 }
 
 static unsigned int il_flush_ms = 50;
@@ -170,7 +196,10 @@ MODULE_PARM_DESC(il_flush_ms,
 
 #define RK_IL_MAGIC	0x4c494b52	/* "RKIL" */
 #define RK_IL_NPG	16
-#define RK_IL_MAXDEV	4
+/* m + 1 devices in different racks (or servers): any m may be dark and one
+ * is left.  A set of them is a u32 (rk_il_sbmask, the lost header). */
+#define RK_IL_MAXDEV	(RAIDKM_MAX_M + 1)
+static_assert(RK_IL_MAXDEV <= 32);
 #define RK_IL_WSHIFT	8		/* seqs per release window: 256 */
 #define RK_IL_NWIN	4096		/* windows in flight at most */
 #define RK_IL_UQ	65536		/* units in the ring at most */
@@ -273,6 +302,9 @@ struct rk_il {
 	u32			scan;		/* devices the start reads (bit per f[]) */
 	atomic_t		uerr;		/* the unit in flight failed on these */
 	bool			off;		/* no device left: no logging */
+	/* off with the mask not saved, every member failed: nothing may be
+	 * written to a member any more (a later start trusts the log) */
+	bool			dead;
 	struct work_struct	err_work;	/* a device dropped: on disk first */
 	struct rk_il_dio {
 		struct rk_il	*il;
@@ -587,6 +619,28 @@ static int rk_il_drop(struct rk_il *il, u32 bad, bool sync)
 	return 0;
 }
 
+static unsigned int il_test_dead_ms;
+module_param(il_test_dead_ms, uint, 0644);
+MODULE_PARM_DESC(il_test_dead_ms,
+		 "TESTING ONLY: wait this long between finding every member failed and letting the waiting writes go (a test brings the devices back meanwhile)");
+
+/* no member left to write to: the array is gone (a host that lost every
+ * path), and a write that went on now could reach no disk */
+static bool rk_il_no_members(struct r5conf *conf)
+{
+	int i;
+
+	for (i = 0; i < conf->raid_disks; i++) {
+		struct md_rdev *rd = READ_ONCE(conf->disks[i].rdev);
+		struct md_rdev *rr = READ_ONCE(conf->disks[i].replacement);
+
+		if ((rd && !test_bit(Faulty, &rd->flags)) ||
+		    (rr && !test_bit(Faulty, &rr->flags)))
+			return false;
+	}
+	return true;
+}
+
 /*
  * A unit failed on some devices.  They miss it, so they stop being
  * current -- on the members' lost list before the unit counts as written
@@ -603,8 +657,25 @@ static void rk_il_err_fn(struct work_struct *work)
 	pr_err("md/raid:%s: intent log: device(s) 0x%x failed a write: %s\n",
 	       mdname(conf->mddev), rk_il_sbmask(il, bad),
 	       (READ_ONCE(il->cur) & ~bad) ? "dropped from the log" :
-	       "no log device left, the log is off (a dirty start with m members missing will be refused)");
+	       "no log device left, the log is off (a dirty start with more than half of m members missing will be refused)");
 	while (rk_il_drop(il, bad, true)) {
+		/* not recorded, so a later start still trusts the log -- and
+		 * may: the writes it misses reached no member */
+		if (rk_il_no_members(conf)) {
+			pr_err("md/raid:%s: intent log: every member failed, the log is off\n",
+			       mdname(conf->mddev));
+			if (il_test_dead_ms)
+				msleep(il_test_dead_ms);
+			spin_lock_irq(&il->lock);
+			il->cur = 0;
+			spin_unlock_irq(&il->lock);
+			/* before the waiters go: the stripes find the members
+			 * Faulty (ops_run_io), the row path picked its members
+			 * before it waited and looks here */
+			smp_store_release(&il->dead, true);
+			WRITE_ONCE(il->off, true);
+			break;
+		}
 		pr_err_ratelimited("md/raid:%s: intent log: cannot record the dropped device on the members; writes wait\n",
 				   mdname(conf->mddev));
 		msleep(1000);
@@ -788,6 +859,12 @@ u64 raidkm_il_note(struct r5conf *conf, sector_t sector, unsigned int sectors)
 u64 raidkm_il_durable(struct r5conf *conf)
 {
 	return atomic64_read_acquire(&conf->il->durable);
+}
+
+/* after raidkm_il_wait(): no member may be written */
+bool raidkm_il_dead(struct r5conf *conf)
+{
+	return smp_load_acquire(&conf->il->dead);
 }
 
 void raidkm_il_wait(struct r5conf *conf, u64 seq)
@@ -1354,7 +1431,7 @@ static void rk_il_rw_fn(struct work_struct *work)
 		ret = raidkm_il_list(il->conf);
 	}
 	if (ret) {
-		/* the next start with m missing must not trust the log */
+		/* the next start with more than m/2 missing must not trust the log */
 		il->found = false;
 		pr_err("md/raid:%s: intent log: could not keep the last crash's ranges (%d)\n",
 		       mdname(il->conf->mddev), ret);
@@ -1453,7 +1530,7 @@ static int rk_il_untrust(struct r5conf *conf, const char *why)
 	raidkm_lost_il_get(conf, &nonce, &mask);
 	if (!mask)
 		return 0;
-	pr_warn("md/raid:%s: intent log: %s: running without it; until the log is current again a dirty start with m members missing is refused\n",
+	pr_warn("md/raid:%s: intent log: %s: running without it; until the log is current again a dirty start with more than half of m members missing is refused\n",
 		mdname(conf->mddev), why);
 	return raidkm_lost_il_set(conf, nonce, 0, true);
 }
@@ -1525,11 +1602,10 @@ int raidkm_il_init(struct r5conf *conf)
 		(mddev->new_layout & RAIDKM_LAYOUT_INTENT);
 	int i, j, d, ret = 0;
 
-	buf = kzalloc(sizeof(rk_il_cfg[0].devs), GFP_KERNEL);
-	if (!buf)
-		return -ENOMEM;
-	if (!rk_il_cfg_find(mddev->uuid, buf, sizeof(rk_il_cfg[0].devs)) ||
-	    !*skip_spaces(buf)) {
+	buf = rk_il_cfg_find(mddev->uuid);
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
+	if (!buf || !*skip_spaces(buf)) {
 		kfree(buf);
 		return has_bit ? rk_il_untrust(conf, "no log devices given") : 0;
 	}

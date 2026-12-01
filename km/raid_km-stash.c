@@ -3060,8 +3060,9 @@ static int rk_stash_list_missing(struct raidkm_stash *st, sector_t msect,
 		if (rk_stash_rdev(st, map[g]) && !(bad && bad[g]))
 			continue;
 		for (b = 0; b < sectors; b += 8) {
-			r = raidkm_lost_add(conf, msect + b, map[g]);
-			if (r)
+			r = raidkm_lost_add(conf, msect + b, map[g],
+					    RK_LOST_AT_START);
+			if (r < 0)
 				return r;
 		}
 	}

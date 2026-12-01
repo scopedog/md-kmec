@@ -16,6 +16,7 @@ int raidkm_il_init(struct r5conf *conf);
 void raidkm_il_free(struct r5conf *conf);
 u64 raidkm_il_note(struct r5conf *conf, sector_t sector, unsigned int sectors);
 void raidkm_il_wait(struct r5conf *conf, u64 seq);
+bool raidkm_il_dead(struct r5conf *conf);
 void raidkm_il_track(struct r5conf *conf, struct bio *bio, u64 seq);
 u64 raidkm_il_durable(struct r5conf *conf);
 void raidkm_il_count_park(struct r5conf *conf);
