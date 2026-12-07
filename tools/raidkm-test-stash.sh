@@ -69,12 +69,19 @@
 #   S24. a torn RCW parity (512-byte-sector tear emulated in the image):
 #       with exactly k columns known it is listed, with k+1 the check
 #       catches it; never wrong.  LT_ONLY=h runs S23-S24.
+#   S25. volatile caches: a full-row write (no record) acked but not flushed,
+#       its column 0 dropped with the cache, then a stashed write of column
+#       1 cut between the parities; started without column 2: never wrong
+#       (a flush before the stash, rk_stash preflushes).
+#   S26. a block listed by crash 1 (stash-meta, torn data) stays listed when
+#       crash 2's record of its stripe is solved: EIO, never served.
+#       LT_ONLY=h2 runs S25-S26.
 #   S21. anti-affinity on plain stash-meta: started dirty with every member
 #       (the owner's rack had none), then a member fails while the resync
 #       runs: 0 wrong blocks.
 # LT_ONLY=rec runs S16-S20 only, LT_ONLY=aa S21 only, LT_ONLY=mixed S22 only.
-# S22-S24 are opt-in: the default run is S1-S21 (LT_ONLY=mixed / LT_ONLY=h
-# for the others -- run them too before a release).
+# S22-S26 are opt-in: the default run is S1-S21 (LT_ONLY=mixed / LT_ONLY=h /
+# LT_ONLY=h2 for the others -- run them too before a release).
 # Needs ~6 GB in LT_DIR.
 set -u
 
@@ -336,6 +343,8 @@ h_setup() {	# <lost-list mode>: a fresh array, row 0 filled (gen 0), columns map
 		--run --force $(lt_devs $(lt_all)) >/dev/null 2>&1 || return 1
 	lt_mdname
 	rk_wait_idle
+	# dirty until the cut, however long the steps before it take
+	echo 600 | sudo tee /sys/block/$MDNAME/md/safe_mode_delay >/dev/null
 	h_fill $MD 0
 	h_map
 }
@@ -430,6 +439,97 @@ EOF2
 	fi
 }
 
+# ---- S25/S26: what a solved record may not rely on, or undo -----------------------
+h_row() {	# <dev> <gen>: row 0, every column, as one full-row write
+	h_py "$1" "$2" "$((LT_CHUNK * 1024))" "$H_K" <<'EOF2'
+import mmap, os, sys
+dev, gen, ch, k = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+fd = os.open(dev, os.O_RDWR | os.O_DIRECT)
+buf = mmap.mmap(-1, k * ch)
+for col in range(k):
+    for b in range(ch // 4096):
+        pat = ("c%db%dg%s|" % (col, b, gen)).encode()
+        o = col * ch + b * 4096
+        buf[o:o + 4096] = (pat * (4096 // len(pat) + 1))[:4096]
+os.pwritev(fd, [buf], 0)
+EOF2
+}
+h_recut() {	# cut the array running on $LT_DIR/deg, into $LT_DIR/img
+	sudo rm -rf "$LT_DIR/live"; sudo mv "$LT_DIR/deg" "$LT_DIR/live"
+	h_cut
+}
+h_cases2() {
+	local a b c p q r st n0 n1
+	[ -e "$HOLD" ] || { rk_skip_check "S25/S26: this raidkm has no stash_test_hold"; return; }
+	sudo modprobe dm-flakey 2>/dev/null
+	# S25: a full-row write (no record), acked, not flushed: column 0's
+	# chunk of it lost with the drive's cache (dropped).  Then a stashed write
+	# of column 1 cut between the parities (Q dropped).  Without column 2: the
+	# solve must not take the stale column 0 as it is.  A flush before the
+	# record makes column 0 durable, so then nothing is stale: the kernel
+	# counts it (rk_stash preflushes), which this emulation cannot show.
+	if ! h_setup stash; then rk_fail "S25: setup/map"; lt_teardown; return; fi
+	a=${H_COL[0]} c=${H_COL[2]} q=$(echo $H_PAR | awk '{print $2}')
+	sleep 4		# the fill's records released, the floor past them
+	h_drop $a on
+	h_row $MD 1
+	h_drop $a off
+	n0=$(lt_stash preflushes)
+	echo 1 | sudo tee $HOLD >/dev/null
+	h_drop $q on
+	h_write $MD 1 2
+	h_drop $q off
+	n1=$(lt_stash preflushes)
+	st="stripes $(lt_stash stripes) preflushes ${n0:-none}->${n1:-none}"
+	h_cut
+	if ! lt_start $c; then
+		rk_fail "S25: start without $c refused"
+		lt_teardown
+	else
+		r=$(h_read $MD 2); st="$st col2=$r col0=$(h_read $MD 0) col1=$(h_read $MD 1)"
+		lt_teardown
+		if [ "$r" = 1 ] || [ "$r" = 0 ] || [ "$r" = EIO ]; then
+			rk_pass "S25: an unrecorded write lost on a volatile cache: the untouched column is not decoded wrong ($st)"
+		elif [ -n "$n1" ] && [ "$n1" -gt "$n0" ]; then
+			rk_pass "S25: the earlier unrecorded write was flushed before the stash ($st)"
+		else
+			rk_fail "S25: WRONG data in an untouched column ($st)"
+		fi
+	fi
+	# S26: crash 1 tears a stripe (no record: stash-meta, data); started
+	# without column 2 its block is listed, and the resync makes the parity
+	# agree with what it decodes to.  A stashed write next to it, crash 2
+	# with that record live: solving it must not take column 2 off the list.
+	if ! h_setup stash-meta; then rk_fail "S26: setup/map"; lt_teardown; return; fi
+	c=${H_COL[2]}
+	for p in $H_PAR; do h_drop $p on; done
+	h_write $MD 0 1
+	for p in $H_PAR; do h_drop $p off; done
+	h_cut
+	if ! lt_start $c; then rk_fail "S26: start without $c refused"; lt_teardown; return; fi
+	echo 600 | sudo tee /sys/block/$MDNAME/md/safe_mode_delay >/dev/null
+	a=$(h_read $MD 2)
+	rk_wait_idle
+	echo "0 8" | sudo tee /sys/block/$MDNAME/md/rk_stash_seed >/dev/null
+	b=$(lt_stash stripes)
+	echo 1 | sudo tee $HOLD >/dev/null
+	h_write $MD 1 2
+	st="first start: col2=$a, stashed $b->$(lt_stash stripes)"
+	h_recut
+	if ! lt_start $c; then
+		rk_fail "S26: second start without $c refused"
+		lt_teardown
+	else
+		r=$(h_read $MD 2)
+		st="$st; second: col2=$r col1=$(h_read $MD 1) new $(lt_stash applied_new)"
+		case "$a:$r" in
+		EIO:EIO) rk_pass "S26: a solved record leaves a block lost before it on the list ($st)" ;;
+		EIO:*) rk_fail "S26: a block lost in an earlier crash is served ($st)" ;;
+		*) rk_fail "S26: the first crash listed nothing ($st)" ;;
+		esac
+		lt_teardown
+	fi
+}
 # ---- S22: parities at different versions (mixed decode) ---------------------
 # The crash falls between a stripe's two parity writes: one parity new, the
 # other old, no data written yet.  With the two missing members columns the
@@ -657,6 +757,15 @@ if [ "${LT_ONLY:-}" = aa ]; then
 				|| rk_fail "kernel WARN/BUG during the run"
 	rk_summary
 	exit
+fi
+if [ "${LT_ONLY:-}" = h2 ]; then
+	h_cases2
+	sudo rm -rf "$LT_DIR"
+	rk_dmesg_window_close
+	[ "$RK_DMESG_BAD" = 0 ] && rk_pass "no kernel WARN/BUG during the run" \
+				|| rk_fail "kernel WARN/BUG during the run"
+	rk_summary
+	exit $?
 fi
 if [ "${LT_ONLY:-}" = h ]; then
 	lt_h_cases

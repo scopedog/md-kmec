@@ -25,6 +25,13 @@
 #       refused, with it two and three missing start, 0 wrong blocks.
 #   I9. every member and log device fails under writes (a host that lost every
 #       path): the writes fail and the array stops, nothing waits.
+#   I12. --lost-list=stash (every partial write recorded) with the log, a
+#       crash image of 4K writes of known old/new contents, started
+#       read-write with two and one members missing: the stash puts its
+#       stripes right (at either version) and the log's settle runs, and
+#       every block reads as its old or new value or as an error.
+#   I11. both missing members come back, in either order and together: every
+#       listed block is restored; another member failing in between.
 #   I10. the same, but the devices come back (md still holds them failed)
 #       before the waiting row writes go on: none reaches a member.
 #   I7. 17 log devices (m = 16 at most, plus one) with a list longer than
@@ -120,15 +127,64 @@ print(f"ok {ok} eio {eio} wrong {wrong}")
 PY
 }
 
+# an IT_PAT=1 image: every block must read as its old (A) or new (B) value
+# -- a stash puts a stripe right at either version, so the read-only truth
+# (what is on the members) is no oracle there -> "new N old N eio N wrong N"
+it_verify_ab() {	# it_verify_ab <md>
+	sudo python3 - "$1" <<'PY'
+import os, sys, mmap
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECT)
+size = os.lseek(fd, 0, os.SEEK_END); buf = mmap.mmap(-1, 1 << 20)
+def pat(p, o): return ((bytes([p]) + o.to_bytes(8, 'little')) * 456)[:4096]
+c = dict(new=0, old=0, eio=0, wrong=0); off = 0
+def one(b, o):
+    c['new' if b == pat(0x22, o) else 'old' if b == pat(0x11, o) else 'wrong'] += 1
+while off < size:
+    n = min(1 << 20, size - off)
+    try:
+        os.preadv(fd, [memoryview(buf)[:n]], off)
+        for b in range(0, n, 4096): one(buf[b:b + 4096], off + b)
+    except OSError:
+        for b in range(0, n, 4096):
+            try:
+                os.preadv(fd, [memoryview(buf)[b:b + 4096]], off + b)
+                one(buf[b:b + 4096], off + b)
+            except OSError:
+                c['eio'] += 1
+    off += n
+print(' '.join(f'{k} {v}' for k, v in c.items()))
+PY
+}
+
+# a kernel WARN/BUG since the last dmesg -C: the log kept beside $IT_DIR
+it_dmesg_keep() {	# it_dmesg_keep <tag>
+	rk_dmesg_clean && return 0
+	RK_DMESG_BAD=1
+	sudo dmesg > "$IT_DIR.dmesg-$1.txt"
+	echo "  kernel WARN/BUG ($1): $IT_DIR.dmesg-$1.txt"
+}
+
 # the live array -> $IT_DIR/img (crash image) and $IT_DIR/truth, torn down and
 # the image attached
 it_crash() {
 	echo "== crash image under random writes and trims (${IT_CUT}s)"
-	sudo fio --name=fill --filename=$MD --direct=1 --ioengine=libaio --rw=write --bs=1M \
-		--iodepth=8 >/dev/null 2>&1
-	sudo fio --name=w --filename=$MD --direct=1 --ioengine=libaio --rw=randwrite \
-		--bssplit=4k/70:64k/30 --iodepth=32 --numjobs=4 --runtime=$((IT_CUT + 4)) \
-		--time_based --group_reporting >/dev/null 2>&1 &
+	if [ "${IT_PAT:-0}" = 1 ]; then
+		# every 4 KiB block old = A(offset), new = B(offset): it_verify_ab
+		sudo fio --name=fill --filename=$MD --direct=1 --ioengine=libaio --rw=write \
+			--bs=4k --iodepth=32 --numjobs=4 --size=25% --offset_increment=25% \
+			--verify=pattern --verify_pattern=0x11%o --do_verify=0 >/dev/null 2>&1
+		sudo fio --name=w --filename=$MD --direct=1 --ioengine=libaio --rw=randwrite \
+			--bs=4k --iodepth=32 --numjobs=4 --runtime=$((IT_CUT + 4)) \
+			--verify=pattern --verify_pattern=0x22%o --do_verify=0 \
+			--time_based --group_reporting >/dev/null 2>&1 &
+	else
+		sudo fio --name=fill --filename=$MD --direct=1 --ioengine=libaio --rw=write --bs=1M \
+			--iodepth=8 >/dev/null 2>&1
+		sudo fio --name=w --filename=$MD --direct=1 --ioengine=libaio --rw=randwrite \
+			--bssplit=4k/70:64k/30 --iodepth=32 --numjobs=4 --runtime=$((IT_CUT + 4)) \
+			--time_based --group_reporting >/dev/null 2>&1 &
+	fi
+	[ "${IT_TRIM:-1}" = 1 ] &&
 	sudo fio --name=t --filename=$MD --direct=1 --ioengine=libaio --rw=randtrim --bs=1M \
 		--iodepth=2 --runtime=$((IT_CUT + 4)) --time_based >/dev/null 2>&1 &
 	sleep $IT_CUT
@@ -142,7 +198,7 @@ it_crash() {
 	for i in 0 1 2; do sudo dmsetup resume rkil$i; done
 	for i in $(seq 0 9); do sudo dmsetup resume rkim$i; done
 	wait
-	rk_dmesg_window_close
+	it_dmesg_keep crash
 	it_teardown
 	sudo rm -rf "$IT_DIR/live"
 	it_attach "$IT_DIR/img" || { rk_fail "image attach"; rk_summary; exit 1; }
@@ -197,6 +253,72 @@ elif sudo dmesg | grep -q 'cannot start dirty degraded array'; then
 else
 	rk_fail "I2: refused, but not as a dirty degraded start: $(sudo dmesg | grep md/raid | tail -1)"
 fi
+
+echo "== I11: both missing members come back"
+# (before I3, which writes to the image)  every block listed at the start is
+# restored, whatever the order; and with
+# member 3 back and 7 still away, another member failing is rebuilt right
+# (the parities the restore wrote)
+it_again() {	# a fresh copy of the image, started without 3 and 7, resynced
+	it_teardown
+	it_drop_cfg
+	sudo rm -rf "$IT_DIR/w"
+	sudo mkdir -p "$IT_DIR/w"
+	sudo cp --sparse=always "$IT_DIR"/img/* "$IT_DIR/w/"
+	it_attach "$IT_DIR/w" &&
+		sudo "$MDADM" --assemble $MD --run --intent-log=$LOGS $DEG >/dev/null 2>&1 &&
+		sudo "$MDADM" --readwrite $MD >/dev/null 2>&1
+	rk_wait_idle
+}
+it_back() {	# re-add members, wait for their recovery
+	local x
+	for x in "$@"; do sudo "$MDADM" $MD --re-add /dev/mapper/rkim$x >/dev/null 2>&1; done
+	sleep 2
+	rk_wait_idle
+}
+it_lost() { sed -n 's/^count //p' /sys/block/$(basename $MD)/md/rk_lost; }
+it_again
+l0=$(it_lost)
+it_back 3
+l1=$(it_lost)
+sudo "$MDADM" $MD --fail /dev/mapper/rkim0 >/dev/null 2>&1
+v=$(it_verify $MD "$IT_DIR/truth")
+case "$v" in
+*" wrong 0")
+	if [ "${l0:-0}" -gt 0 ] && [ "${l1:-0}" -lt "${l0:-0}" ]; then
+		rk_pass "I11: 3 back ($l0 -> $l1 listed), then member 0 failed: $v"
+	else
+		rk_fail "I11: 3 back: nothing restored ($l0 -> $l1 listed)"
+	fi ;;
+*) rk_fail "I11: 3 back, then member 0 failed: WRONG data: $v" ;;
+esac
+for o in "3 7" "7 3" "3+7"; do
+	it_again
+	l0=$(it_lost)
+	case "$o" in
+	3+7)	echo frozen | sudo tee /sys/block/$(basename $MD)/md/sync_action >/dev/null
+		sudo "$MDADM" $MD --re-add /dev/mapper/rkim3 >/dev/null 2>&1
+		sudo "$MDADM" $MD --re-add /dev/mapper/rkim7 >/dev/null 2>&1
+		echo idle | sudo tee /sys/block/$(basename $MD)/md/sync_action >/dev/null
+		sleep 3
+		rk_wait_idle ;;
+	*)	it_back ${o% *}; it_back ${o#* } ;;
+	esac
+	v=$(it_verify $MD "$IT_DIR/truth")
+	case "$v:$(it_lost)" in
+	*" eio 0 wrong 0:0")
+		if [ "${l0:-0}" -gt 0 ]; then
+			rk_pass "I11: back in order $o: $l0 listed, all restored ($v)"
+		else
+			rk_fail "I11: back in order $o: nothing was listed"
+		fi ;;
+	*) rk_fail "I11: back in order $o: $l0 listed, $(it_lost) left, $v" ;;
+	esac
+done
+sudo rm -rf "$IT_DIR/w"
+it_teardown
+it_drop_cfg
+it_attach "$IT_DIR/img" || { rk_fail "I3: setup"; rk_summary; exit 1; }
 
 echo "== I3: members 3 and 7 missing, one log device of three"
 rk_dmesg_window_close
@@ -279,6 +401,59 @@ fi
 it_teardown
 sudo rm -rf "$IT_DIR/img" "$IT_DIR/img0" "$IT_DIR/truth"
 IT_M=2
+
+echo "== I12: full stash with the log, a read-write start"
+# the stash and the log's settle at one start, on the same stripes: every
+# block reads as its old or new value or as an error.  (The read-only
+# truth is no oracle here: a stash puts a stripe right at its old version
+# too.  The log lists stripes whose writes had ended, so errors remain:
+# notes/md-kmec/i12-2026-12-03.)
+it_files "$IT_DIR/live"
+it_attach "$IT_DIR/live" || { rk_fail "I12: setup"; rk_summary; exit 1; }
+it_drop_cfg
+sudo "$MDADM" --zero-superblock $MEMS >/dev/null 2>&1
+if it_create --lost-list=stash --intent-log=$LOGS; then
+	IT_TRIM=0 IT_PAT=1 it_crash
+	sudo mkdir -p "$IT_DIR/img0" && sudo cp --sparse=always "$IT_DIR"/img/* "$IT_DIR/img0/"
+	for deg in "0 1 2 4 5 6 8 9" "0 1 2 3 4 5 6 8 9" "0 1 2 3 4 5 6 7 8"; do
+		nm=$((10 - $(echo $deg | wc -w)))
+		it_teardown
+		sudo cp --sparse=always "$IT_DIR"/img0/* "$IT_DIR/img/"
+		it_attach "$IT_DIR/img" || { rk_fail "I12: setup"; rk_summary; exit 1; }
+		it_drop_cfg
+		DEG=$(for i in $deg; do echo -n "/dev/mapper/rkim$i "; done)
+		rk_dmesg_clear
+		if sudo "$MDADM" --assemble $MD --run --intent-log=$LOGS $DEG >/dev/null 2>&1; then
+			# (an error when it started read-write already)
+			sudo "$MDADM" --readwrite $MD >/dev/null 2>&1
+			rk_wait_idle
+			v=$(it_verify_ab $MD)
+			l=$(sudo dmesg | grep -o 'intent log: [0-9]* live entries, [0-9]* stripes, [0-9]* blocks' | tail -1)
+			b=$(echo "$l" | sed -n 's/.* \([0-9]*\) blocks$/\1/p')
+			a=$(grep -o 'applied_new [0-9]* applied_old [0-9]*' /sys/block/$(basename $MD)/md/rk_stash)
+			case "$v" in
+			*" wrong 0")
+				if [ "${b:-0}" -gt 0 ] && [ "${a#applied_new }" != "0 applied_old 0" ]; then
+					rk_pass "I12: $nm missing: $v ($l; $a)"
+				else
+					rk_fail "I12: $nm missing: the case did not arise ($l; $a)"
+				fi ;;
+			*) rk_fail "I12: $nm missing: WRONG data: $v ($l; $a)" ;;
+			esac
+			it_dmesg_keep "I12-$nm-$(echo $deg | tr -d ' ')"
+			sudo "$MDADM" --stop $MD >/dev/null 2>&1
+		else
+			rk_fail "I12: $nm missing: the start failed: $(sudo dmesg | grep -E 'intent|stash|md/raid' | tail -2 | tr '\n' ' ')"
+			sudo "$MDADM" --stop $MD >/dev/null 2>&1
+		fi
+	done
+else
+	rk_fail "I12: create"
+fi
+rk_dmesg_window_close
+it_drop_cfg
+it_teardown
+sudo rm -rf "$IT_DIR/img" "$IT_DIR/img0" "$IT_DIR/truth"
 
 echo "== I4: --update=intent-log on an array created without it"
 it_files "$IT_DIR/u"

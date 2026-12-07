@@ -507,6 +507,19 @@ array is used. The row check then finds those stripes whole. What is left on
 the list are stripes the stash does not cover (full-stripe writes cut in
 flight) or cannot solve.
 
+**Releases up to md-kmec ed508b6** have two wrong-data holes in the stash
+(2026-12-01): a solved record took off the list every block of its stripe,
+also one an *earlier* crash had listed, which then read as whatever the
+stripe decoded to; and on members with a volatile write cache, an acked but
+not yet flushed write that carries no record (a full-stripe write; with
+`stash-meta` also file data), followed by a stashed write in the same stripe
+cut between its parities, was solved with the lost old column. Now only what
+this start listed is taken back, and a stashed write over such a write waits
+for a flush of the members first (`preflushes` in `md/rk_stash`). When both
+missing members held data of one stripe, the first one back is restored
+together with the second (until then its block stays listed); those releases
+kept the first one's block listed for good.
+
 ```sh
 mdadm --create /dev/md70 --level=raidkm --parity-count=2 --layout=rotating \
       --raid-devices=10 --bitmap=internal --lost-list=stash /dev/nvme{0..9}n1
@@ -964,7 +977,7 @@ then available, which is the usual reason to convert.
 | `rk_dcl_auto` | Declustered: arm population automatically on member failure (not persisted) | `0` |
 | `rk_lost` | Lost list (`--lost-list`): read-only counters — `count`, `checking` (rows still to check), `rows_verified`, `torn_blocks`, `eio_reads`, `cleared`, `saves`, `save_errors`, `restored`, `restore_skipped`; then per member the recorded event count and `returning` while it restores | — |
 | `rk_lost_list` | Lost list: the listed blocks, `member member-sector` per line (a page's worth) | — |
-| `rk_stash` | Stash mode (`--lost-list=stash`): read-only — `pending` (recovery not run yet: read-only start), `next_rseq`, `floor_disk`, `stripes` (writes stashed), `forced` (full writes stashed because their row still had a live record), `ios`, `no_space_waits`, `flushes`; from the last start `found`, `applied_new`, `applied_old`, `unsolved`, `ignored`; stash-meta's metadata-row map: `map on\|off`, `rpb` (rows per bit), `map_bits`, `map_writes`, `map_stashed` (writes stashed only because their row is marked) | — |
+| `rk_stash` | Stash mode (`--lost-list=stash`): read-only — `pending` (recovery not run yet: read-only start), `next_rseq`, `floor_disk`, `stripes` (writes stashed), `forced` (full writes stashed because their row still had a live record), `ios`, `no_space_waits`, `flushes`, `preflushes` (stashed writes that waited for a flush of an earlier unrecorded write: volatile caches); from the last start `found`, `applied_new`, `applied_old`, `unsolved`, `ignored`; stash-meta's metadata-row map: `map on\|off`, `rpb` (rows per bit), `map_bits`, `map_writes`, `map_stashed` (writes stashed only because their row is marked) | — |
 | `rk_stash_seed` | stash-meta: write `<start> <sectors>` lines (array sectors) to mark rows that hold metadata; `tools/raidkm-stash-seed.sh` writes what mkfs made | — |
 | `rk_dcl_reshape` | Declustered: reshape control/state | — |
 | `stripe_cache_active` | Read-only occupancy | — |
@@ -989,6 +1002,7 @@ that never runs, and the read-back counts its workers. Debug builds add `raidkm_
 | `raidkm_csum_shards` | Checksum cache/verify shards — parallel verify workers; `0` = auto per-CPU, capped | `0` |
 | `native_csum` | In-core CRC-32C with *no persistence* — a bring-up/debug path, not the shipping feature | `N` |
 | `devices_handle_discard_safely` | Set only if every member reliably returns zeroes from discarded regions | `N` |
+| `stash_rmw1` | Stash mode: a one-block read-modify-write sends parity and data in one ordered round (m=2, not degraded, no intent log or write records); `1` only when every member has 4 KiB physical blocks, `0` never, `2` always (testing: a torn 512-byte-sector write may then not be solved) | `1` |
 
 ---
 

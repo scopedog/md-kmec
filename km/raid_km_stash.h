@@ -194,6 +194,8 @@ struct rk_stash_sst {
 	bool			noref;		/* holds no stripe reference: the stripe parks (raidkm_stash_kick) */
 	bool			b_issued;	/* and then its full record */
 	bool			with_data;	/* the full record carries data */
+	bool			par_now;	/* parity and data together
+						 * (stash_rmw1) */
 	bool			fua;		/* a FUA bio in the write */
 	atomic_t		bpending;	/* full-record units not yet on
 						 * disk: the write's ack waits */
@@ -247,6 +249,19 @@ struct raidkm_stash {
 	struct list_head	to_flush;	/* finished, data not yet flushed */
 	int			nflush;
 	bool			flushing;
+	/*
+	 * Writes with no record (direct row writes, full-stripe writes; with
+	 * stash-meta also file data) that a volatile cache may still lose.
+	 * Recovery takes a column the newest record does not name as it is on
+	 * disk, so before a stashed write goes on over one of these the
+	 * members are flushed (rk_stash_uf_wait).  Rounds of flushes are
+	 * numbered; per row and per 4 KiB stripe, hashed, the first round
+	 * that makes its last such write durable.  NULL: write records.
+	 */
+	u64			*uf_row, *uf_sh;
+	u64			uf_gen;		/* rounds begun (slock) */
+	u64			uf_done;	/* last round finished */
+	u64			uf_want;	/* round somebody waits for (slock) */
 	struct list_head	no_space;	/* stripes waiting for ring room */
 	struct rk_stash_ring	ring[RK_STASH_MAXDISKS];
 	/* member row -> highest rseq of a record that may be live on disk */
@@ -274,8 +289,11 @@ struct raidkm_stash {
 						 * stripe */
 	struct delayed_work	full_dw;	/* sends units held for stash_full_lazy_us */
 	ktime_t			last_flush;
+	wait_queue_head_t	flush_wait;	/* cuts the flush throttle short */
+	bool			atomic4k;	/* every member writes 4 KiB whole (physical block size) */
 	struct delayed_work	lazy;
 	struct workqueue_struct	*wq;
+	bool			floor_push;	/* a slot's disk changed: write the floor to every ring */
 	bool			pending;	/* recovery + reset not done yet */
 	bool			stopping;	/* raidkm_stash_free: no more work queued */
 	atomic_t		inflight;	/* ring writes not yet through endio */
@@ -292,6 +310,7 @@ struct raidkm_stash {
 	atomic64_t		ios;
 	atomic64_t		no_space_waits;
 	atomic64_t		flushes;
+	atomic64_t		preflushes;	/* stashed writes that waited for one (uf) */
 	atomic64_t		rec_found;
 	atomic64_t		rec_applied_new;
 	atomic64_t		rec_applied_old;
@@ -337,7 +356,10 @@ struct raidkm_stash {
 	struct mutex		map_mutex;	/* bits set + blocks written */
 	spinlock_t		map_lock;
 	struct bio_list		map_bios;	/* waiting for their bits */
+	struct bio_list		map_go;		/* their bits are on disk */
 	struct work_struct	map_work;
+	struct work_struct	map_go_work;	/* resubmits them */
+	struct workqueue_struct	*map_go_wq;	/* (not map_wq: it waits out a suspend) */
 	struct workqueue_struct	*map_wq;
 	void			*map_buf;	/* one block, for writes */
 	struct md_rdev		**map_rdevs;	/* rk_smap_rdevs() scratch */
@@ -411,7 +433,9 @@ void raidkm_stash_row_record_done(struct r5conf *conf,
 ssize_t raidkm_stash_show(struct r5conf *conf, char *page);
 int raidkm_stash_map_defer(struct r5conf *conf, struct bio *bi);
 int raidkm_stash_map_seed(struct r5conf *conf, const char *page, size_t len);
-void raidkm_stash_note_member_added(struct r5conf *conf);
+void raidkm_stash_note_member_added(struct r5conf *conf, int slot);
+void raidkm_stash_slot_changed(struct r5conf *conf, int slot);
+void raidkm_stash_unrec_done(struct r5conf *conf, sector_t sector, bool row);
 
 /* raid_km.c: crc32c through the arch driver when there is one (headers) */
 u32 raidkm_crc32c_buf(const void *buf, unsigned int len);

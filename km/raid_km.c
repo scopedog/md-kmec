@@ -10126,6 +10126,18 @@ static void handle_stripe_clean_event(struct r5conf *conf,
 	struct stripe_head *head_sh = sh;
 	bool do_endio = false;
 
+	/* stash: its writes had no record.  Every pass that may return one,
+	 * after its members' completions and before the return */
+	if (unlikely(conf->stash) && test_bit(STRIPE_STASH_UNREC, &sh->state)) {
+		raidkm_stash_unrec_done(conf, sh->sector, false);
+		if (sh->batch_head) {
+			struct stripe_head *bsh;
+
+			list_for_each_entry(bsh, &sh->batch_list, batch_list)
+				raidkm_stash_unrec_done(conf, bsh->sector,
+							false);
+		}
+	}
 	for (i = disks; i--; )
 		if (sh->dev[i].written) {
 			dev = &sh->dev[i];
@@ -10174,6 +10186,13 @@ returnbi:
 			} else if (test_bit(R5_Discard, &dev->flags))
 				discard_pending = 1;
 		}
+
+	if (unlikely(conf->stash) && test_bit(STRIPE_STASH_UNREC, &sh->state)) {
+		for (i = disks; i-- && !sh->dev[i].written; )
+			;
+		if (i < 0)
+			clear_bit(STRIPE_STASH_UNREC, &sh->state);
+	}
 
 	log_stripe_write_finished(sh);
 
@@ -11506,6 +11525,9 @@ static void break_stripe_batch_list(struct stripe_head *head_sh,
 					    (1 << STRIPE_ON_UNPLUG_LIST)),
 			      head_sh->state & (1 << STRIPE_INSYNC));
 
+		/* its writes, not all returned yet, had no stash record either */
+		if (test_bit(STRIPE_STASH_UNREC, &head_sh->state))
+			set_bit(STRIPE_STASH_UNREC, &sh->state);
 		sh->check_state = head_sh->check_state;
 		sh->reconstruct_state = head_sh->reconstruct_state;
 		spin_lock_irq(&sh->stripe_lock);
@@ -15875,7 +15897,10 @@ static void raidkm_row_write_done(struct work_struct *work)
 		w->mw[i].rdev = NULL;
 	}
 	/* write records: the row's record may go once the floor passes it */
-	raidkm_stash_row_record_done(conf, w->rsst);
+	if (w->rsst)
+		raidkm_stash_row_record_done(conf, w->rsst);
+	else if (unlikely(conf->stash))
+		raidkm_stash_unrec_done(conf, w->msect, true);
 	w->rsst = NULL;
 	/* the members hold the new row: row readers may use it again ... */
 	atomic_dec(&w->bucket->inflight);
@@ -17068,7 +17093,8 @@ int raidkm_stash_apply(struct r5conf *conf, struct rk_stash_fix *fx)
 	 * to the new one by the write's delta (P' = P + g * (D' - D) over
 	 * the written columns), which needs every written column's new
 	 * block (stash) and old block (on disk: with parity first, no data
-	 * write has started while a parity is still old).
+	 * write has started while a parity is still old; a one-block RMW
+	 * that sent both together is told by its hashes, stash_rmw1).
 	 */
 	for (v = 1; v <= 3 && !ret; v++) {
 		unsigned char *b = mat, *inv = mat + k * k, *tbuf = mat + 2 * k * k;
@@ -17264,9 +17290,15 @@ int raidkm_stash_apply(struct r5conf *conf, struct rk_stash_fix *fx)
 		}
 		if (bad)
 			continue;
-		for (i = 0; i < n; i++) {
+		/*
+		 * Towards the new version the parity first, as the write
+		 * itself goes: a crash here, then a start without another
+		 * member, finds no data ahead of every parity.
+		 */
+		for (j = 0; j < n; j++) {
 			const void *want;
 
+			i = v == 2 ? j : (j + k) % n;
 			if (!c[i].rdev)
 				continue;
 			if (i < k) {
@@ -17536,8 +17568,8 @@ static int rk_lost_rw4k(struct md_rdev *rdev, sector_t msect, struct page *pg,
  * stripe that now agrees with it.
  *
  * Only while the member is still behind that block (not In_sync, recovery
- * not past it), only from columns that are in sync there with no bad block,
- * and with the row claimed from the stripe cache (raidkm_row_write_lock:
+ * not past it), with k columns in sync there with no bad block (or every
+ * data column, own copies counted), and with the row claimed from the stripe cache (raidkm_row_write_lock:
  * nothing works on it, and its cached pages are dropped).  A block that
  * cannot be restored becomes FINAL: it stays listed, and recovery may
  * rebuild it.  The list is on disk before this returns.  Worker context,
@@ -17547,8 +17579,9 @@ static int raidkm_lost_restore_row(struct r5conf *conf, u64 row)
 {
 	struct mddev *mddev = conf->mddev;
 	struct raidkm_lost *lo = conf->lost;
-	int n = conf->raid_disks, m = conf->m, k = n - m, i, cx, nent = 0, e;
+	int n = conf->raid_disks, m = conf->m, k = n - m, i, j, nent = 0, e, e2;
 	int restored = 0, changed = 0, ret = 0;
+	bool holdok, toomany = false;
 	sector_t base = (sector_t)row * conf->chunk_sectors;
 	unsigned long key, last;
 	u64 r = row;
@@ -17558,12 +17591,17 @@ static int raidkm_lost_restore_row(struct r5conf *conf, u64 row)
 		struct md_rdev	*rdev[RAIDKM_MAX_STRIPE_DISKS];
 		struct page	*pg[RAIDKM_MAX_STRIPE_DISKS];
 		unsigned char	*data[RAIDKM_MAX_STRIPE_DISKS];
+		unsigned char	*src[RAIDKM_MAX_STRIPE_DISKS];
+		int		srow[RAIDKM_MAX_STRIPE_DISKS];
+		u8		st[RAIDKM_MAX_STRIPE_DISKS];
 	} *rs;
 	struct raidkm_row_wctx *w = NULL;
 	struct page *out = NULL;
-	unsigned char *tbuf = NULL;
+	unsigned char *tbuf = NULL, *mat = NULL;
 	sector_t *ents = NULL;
-	int *emem = NULL;
+	int *emem = NULL, nheld = 0;
+	u8 *res = NULL;			/* by entry: 1 = its stripe is done */
+	struct { sector_t ms; int member; u8 bad; } *held = NULL;
 	void *v;
 
 	if (READ_ONCE(mddev->ro))
@@ -17576,9 +17614,10 @@ static int raidkm_lost_restore_row(struct r5conf *conf, u64 row)
 	emem = kvmalloc_array(conf->chunk_sectors >> 3, sizeof(*emem) * m,
 			      GFP_NOIO);
 	tbuf = kmalloc(k * 32, GFP_NOIO);
+	mat = kvmalloc(2 * k * k, GFP_NOIO);
 	out = alloc_page(GFP_NOIO);
 	w = kzalloc(sizeof(*w), GFP_NOIO);
-	if (!rs || !ents || !emem || !tbuf || !out || !w) {
+	if (!rs || !ents || !emem || !tbuf || !mat || !out || !w) {
 		ret = -ENOMEM;
 		goto out;
 	}
@@ -17594,6 +17633,13 @@ static int raidkm_lost_restore_row(struct r5conf *conf, u64 row)
 	}
 	if (!nent)
 		goto out;
+	/* at most k held columns per stripe, one stripe per entry or fewer */
+	res = kvzalloc(nent, GFP_NOIO);
+	held = kvmalloc_array(nent, sizeof(*held) * m, GFP_NOIO);
+	if (!res || !held) {
+		ret = -ENOMEM;
+		goto out;
+	}
 	rcu_read_lock();
 	for (i = 0; i < n; i++) {
 		struct md_rdev *rd;
@@ -17621,29 +17667,135 @@ static int raidkm_lost_restore_row(struct r5conf *conf, u64 row)
 	smp_mb__after_atomic();
 	while (!raidkm_row_write_lock(conf, w))
 		msleep(1);
-	for (e = 0; e < nent; e++) {
+	/*
+	 * Stripe by stripe, every returning member's listed block at once
+	 * (the entries are in key order: by sector, then member).  A data
+	 * column that is not in sync and not one of those -- its member still
+	 * missing, or behind -- is decoded from what is in sync: one that
+	 * is listed takes whatever it decodes to (the stripe may be torn), so
+	 * that the stripe agrees, and stays listed; one that is not listed
+	 * decodes right (the stripe agreed when it was left unlisted).
+	 */
+	/*
+	 * A column that will be decoded and is not listed (its member
+	 * restored here before, and not yet rebuilt) is told only by parities
+	 * that agree: while they are rewritten it is listed, on disk, for a
+	 * crash in between.  The whole row at once, one save.  (A reader of
+	 * the row waits for this while an entry of it can be restored: the
+	 * held ones go before the first of those.)
+	 */
+	for (e = 0; e < nent && !ret && !toomany; e = e2) {
 		sector_t ms = ents[e];
-		struct md_rdev *x;
-		bool ok = true;
 
-		for (cx = 0; cx < n && rs->member[cx] != emem[e]; cx++)
+		for (e2 = e; e2 < nent && ents[e2] == ms; e2++)
 			;
-		x = cx < n ? rs->rdev[cx] : NULL;
-		/* the returning member, still behind this block */
-		ok = cx < k && x && !test_bit(In_sync, &x->flags) &&
-		     x->recovery_offset <= ms && !rk_has_badblock(x, ms, 8);
-		/* every data column read: the returning member's, and the
-		 * others only where they are in sync, with no bad block */
-		for (i = 0; i < k && ok; i++) {
+		for (i = 0; i < k && !ret && !toomany; i++) {
 			struct md_rdev *rd = rs->rdev[i];
 
-			ok = rd && (i == cx ||
-				    (raidkm_row_member_ok(rd, ms, ms + 8) &&
-				     !rk_has_badblock(rd, ms, 8))) &&
-			     !rk_lost_rw4k(rd, ms, rs->pg[i], REQ_OP_READ);
+			if (raidkm_lost_get(conf, ms, rs->member[i]) ||
+			    (rd && raidkm_row_member_ok(rd, ms, ms + 8) &&
+			     !rk_has_badblock(rd, ms, 8)))
+				continue;
+			if (nheld == nent * m) {	/* more than m: no decode */
+				toomany = true;
+				break;
+			}
+			if (raidkm_lost_add(conf, ms, rs->member[i],
+					    RK_LOST_LATER) < 0) {
+				ret = -ENOSPC;	/* the list is full: later */
+				break;
+			}
+			held[nheld].ms = ms;
+			held[nheld].bad = 0;
+			held[nheld++].member = rs->member[i];
 		}
-		/* each parity from the data, to every parity member there is */
-		for (i = k; i < n && ok; i++) {
+	}
+	if (!ret && !toomany && nheld)
+		ret = raidkm_lost_save(conf);
+	if (ret) {
+		/*
+		 * The list is full, or the held columns are not on disk (a
+		 * failed save): nothing is rewritten.  Take them back and
+		 * leave every entry of the row RESTORABLE for a later pass --
+		 * never FINAL for a failure that passes.
+		 */
+		for (j = 0; j < nheld; j++)
+			raidkm_lost_clear(conf, held[j].ms, 8, held[j].member);
+		raidkm_row_write_unlock(conf, w);
+		raidkm_row_write_unfence(conf);
+		goto out;
+	}
+	holdok = !toomany;
+	for (e = 0; e < nent; e = e2) {
+		sector_t ms = ents[e];
+		int nsrc = 0, nown = 0;
+		bool ok = true, dec = false, par = false;
+
+		for (e2 = e; e2 < nent && ents[e2] == ms; e2++)
+			;
+		for (i = 0; i < n; i++) {
+			struct md_rdev *rd = rs->rdev[i];
+
+			rs->st[i] = 0;
+			if (!rd || rk_has_badblock(rd, ms, 8))
+				;
+			else if (raidkm_row_member_ok(rd, ms, ms + 8))
+				rs->st[i] = 1;		/* in sync here */
+			else if (i < k && !test_bit(In_sync, &rd->flags) &&
+				 rd->recovery_offset <= ms)
+				for (j = e; j < e2; j++)
+					if (emem[j] == rs->member[i])
+						rs->st[i] = 2;	/* its own copy */
+			if (rs->st[i] && rk_lost_rw4k(rd, ms, rs->pg[i],
+						      REQ_OP_READ))
+				rs->st[i] = 0;
+			nown += rs->st[i] == 2;
+			if (i < k && !rs->st[i])
+				dec = true;
+			if (rs->st[i] == 1 && nsrc < k) {
+				rs->srow[nsrc] = i;
+				rs->src[nsrc] = rs->data[i];
+				nsrc++;
+			}
+		}
+		/*
+		 * Each entry on its own: restored when its column was read
+		 * from its own copy.  One that was not (a read error, or its
+		 * member rebuilt past @ms already) is decoded or read like any
+		 * other column and stays listed -- it does not fail the
+		 * others of the stripe.
+		 */
+		ok = holdok && nown;
+		/*
+		 * A column that should read here and does not was not told by
+		 * the check either (only what was missing was listed): it
+		 * cannot be had from a torn stripe.  Nor one whose member
+		 * failed since the columns to decode were held above.
+		 */
+		for (i = 0; i < k && ok; i++)
+			if (!rs->st[i] &&
+			    !raidkm_lost_get(conf, ms, rs->member[i]))
+				ok = false;
+		if (ok && dec) {
+			for (j = 0; j < k; j++)
+				for (i = 0; i < k; i++)
+					mat[j * k + i] = nsrc == k ?
+						lo->gen_matrix[rs->srow[j] * k + i] : 0;
+			ok = nsrc == k &&
+			     gf_invert_matrix(mat, mat + k * k, k) >= 0;
+			/* into the pages of the columns that have none: a
+			 * source is a column in sync, never one of those */
+			for (i = 0; i < k && ok; i++)
+				if (!rs->st[i])
+					raidkm_ec_row(mat + k * k + i * k, k,
+						      rs->src, rs->data[i], 4096,
+						      NULL, NULL, tbuf, false,
+						      NULL, 0, NULL);
+		}
+		/* each parity from the data, to every parity member there is:
+		 * also after one that fails, they must agree */
+		par = ok;
+		for (i = k; i < n && par; i++) {
 			if (!rs->rdev[i])
 				continue;
 			raidkm_ec_row(lo->gen_matrix + i * k, k, rs->data,
@@ -17655,14 +17807,29 @@ static int raidkm_lost_restore_row(struct r5conf *conf, u64 row)
 				ok = false;
 			}
 		}
-		if (!ok) {
-			/* not restorable after all: keep it listed for good */
-			if (raidkm_lost_make_final(conf, ms, emem[e]))
+		for (j = 0; j < nheld; j++)
+			if (held[j].ms == ms)
+				held[j].bad = par && !ok;
+		for (j = e; j < e2; j++) {
+			res[j] = 0;
+			for (i = 0; i < k; i++)
+				if (rs->member[i] == emem[j])
+					res[j] = ok && rs->st[i] == 2;
+		}
+	}
+	/* parity half rewritten: what it told stays listed */
+	for (j = 0; j < nheld; j++)
+		if (!held[j].bad)
+			raidkm_lost_clear(conf, held[j].ms, 8, held[j].member);
+	for (j = 0; j < nent; j++) {
+		if (!res[j]) {
+			/* not restorable after all: listed for good */
+			if (raidkm_lost_make_final(conf, ents[j], emem[j]))
 				changed++;
 			atomic64_inc(&lo->restore_skipped);
 			continue;
 		}
-		raidkm_lost_clear(conf, ms, 8, emem[e]);
+		raidkm_lost_clear(conf, ents[j], 8, emem[j]);
 		changed++;
 		restored++;
 		atomic64_inc(&lo->restored);
@@ -17686,8 +17853,11 @@ out:
 		__free_page(out);
 	kfree(w);
 	kfree(tbuf);
+	kvfree(mat);
 	kvfree(ents);
 	kvfree(emem);
+	kvfree(res);
+	kvfree(held);
 	kfree(rs);
 	return ret;
 }
@@ -27593,11 +27763,28 @@ int raidkm_il_list(struct r5conf *conf)
 	 * log (a member missing is still allowed) would find it whole and
 	 * serve them.
 	 */
-	ret = rk_il_list_all(conf, sh, ss, n, miss, NULL, RK_LOST_AT_START,
-			     &stripes, &listed);
+	{
+		bool nmiss[RAIDKM_MAX_STRIPE_DISKS];
+
+		for (i = 0; i < n; i++) {
+			nmiss[i] = miss[i] &&
+				   !test_bit(i, conf->lost->il_ro_miss);
+			if (ro && miss[i])
+				__set_bit(i, conf->lost->il_ro_miss);
+		}
+		ret = rk_il_list_all(conf, sh, ss, n, nmiss, NULL,
+				     RK_LOST_AT_START, &stripes, &listed);
+	}
 	if (!ret && !ro && can_settle) {
-		if (listed)
+		/* what a read-only pass listed is in memory only, and not
+		 * counted here */
+		if (listed || !bitmap_empty(conf->lost->il_ro_miss,
+					    RK_LOST_MAXDISKS))
 			ret = raidkm_lost_save(conf);
+		/* the stash first: it knows the stripes by what their parity
+		 * holds, and the settle below rewrites that */
+		if (!ret && conf->stash)
+			ret = raidkm_stash_start(conf);
 		e = 0;
 		while (!ret && raidkm_il_live(conf, e++, &s, &sectors)) {
 			sector_t end = s + sectors;
@@ -28429,7 +28616,9 @@ static int raid5_remove_disk(struct mddev *mddev, struct md_rdev *rdev)
 		/* We must have just cleared 'rdev' */
 		WRITE_ONCE(p->rdev, tmp);
 		clear_bit(Replacement, &tmp->flags);
+		smp_wmb();	/* rk_stash_flush_members */
 		WRITE_ONCE(p->replacement, NULL);
+		raidkm_stash_slot_changed(conf, number);
 
 		if (!err)
 			err = log_modify(conf, tmp, true);
@@ -28698,7 +28887,7 @@ out:
 	}
 	if (!err) {
 		raidkm_lost_note_member_added(conf);
-		raidkm_stash_note_member_added(conf);
+		raidkm_stash_note_member_added(conf, rdev->raid_disk);
 	}
 	print_raid5_conf(conf);
 	return err;

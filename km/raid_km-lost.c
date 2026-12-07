@@ -606,6 +606,8 @@ int raidkm_lost_add(struct r5conf *conf, sector_t msect, int member,
 		return xa_err(old);
 	if (old)
 		return 0;
+	/* not from the list on disk: lost by the crash this start is after */
+	xa_set_mark(&lo->map, key, RK_LOST_NEW);
 	atomic64_inc(&lo->torn_blocks);
 	return 1;
 }
@@ -658,6 +660,25 @@ int raidkm_lost_slot_added(struct r5conf *conf, int slot, bool back)
 		lo->cur_events[slot] = RK_LOST_BEHIND;
 	clear_bit(slot, lo->fresh);
 	return raidkm_lost_save(conf);
+}
+
+/*
+ * Recovery put the stripe at @msect right.  That takes back what this start
+ * listed for it -- not a block on the list before: an earlier crash lost
+ * that one, and the stripe since agrees with whatever it decodes to (a
+ * settle, a resync or a reconstruct-write made it so).
+ */
+void raidkm_lost_unlist_new(struct r5conf *conf, sector_t msect,
+			    unsigned int sectors, int member)
+{
+	struct raidkm_lost *lo = conf->lost;
+	sector_t s;
+
+	if (!lo || !atomic_long_read(&lo->count))
+		return;
+	for (s = msect & ~7ULL; s < msect + sectors; s += 8)
+		if (xa_get_mark(&lo->map, rk_lost_key(s, member), RK_LOST_NEW))
+			raidkm_lost_clear(conf, s, 8, member);
 }
 
 /*

@@ -663,6 +663,7 @@ enum {
 	STRIPE_STASH_PARKED,	/* stash mode: idle, its record still in flight (raidkm_stash_kick_dec) */
 	STRIPE_STASH_GATED,	/* stash mode: this pass waits for its record: parks, HANDLE or not */
 	STRIPE_STASH_INTENT_DUE, /* stash mode: its intent goes out after the batch's bios (raidkm_stash_batch_tail) */
+	STRIPE_STASH_UNREC,	/* stash mode: its write goes out without a record (raidkm_stash_unrec_done) */
 	STRIPE_STASH_B_DUE,	/* stash mode: its full record goes out after the batch's bios */
 	STRIPE_IL_WAIT,		/* intent log: member writes held until its entry is durable (conf->il_list) */
 	STRIPE_LOST_OK,		/* lost list: checked while held, all but the failed

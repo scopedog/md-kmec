@@ -48,6 +48,7 @@ struct r5conf;
 #define RK_LOST_MAGIC		0x534c4b52U	/* "RKLS" */
 #define RK_LOST_VLOCKS		1024	/* row locks, hashed: power of 2 */
 #define RK_LOST_RESTORABLE	1
+#define RK_LOST_NEW	XA_MARK_0	/* listed since this start (raidkm_lost_unlist_new) */
 #define RK_LOST_FINAL		2
 /* cur_events: the slot's member was behind (being recovered), not current */
 #define RK_LOST_BEHIND		(~0ULL)
@@ -98,6 +99,10 @@ struct raidkm_lost {
 	bool			log_listed;
 	int			log_epoch;
 	DECLARE_BITMAP(log_miss, RK_LOST_MAXDISKS);
+	/* members whose blocks a read-only start's pass of the log listed:
+	 * the first write's pass must not list them again, the stash has
+	 * put some right in between */
+	DECLARE_BITMAP(il_ro_miss, RK_LOST_MAXDISKS);
 	int			vclean;		/* vepoch the marks were cleared at */
 	struct rw_semaphore	vsem;		/* marks set (read) vs cleared */
 	struct work_struct	vclear;
@@ -162,6 +167,8 @@ void raidkm_lost_slot_insync(struct r5conf *conf, int slot);
 int raidkm_lost_slot_added(struct r5conf *conf, int slot, bool back);
 void raidkm_lost_clear(struct r5conf *conf, sector_t msect,
 		       unsigned int sectors, int member);
+void raidkm_lost_unlist_new(struct r5conf *conf, sector_t msect,
+			    unsigned int sectors, int member);
 bool raidkm_lost_row_has(struct r5conf *conf, u64 row);
 bool raidkm_lost_restoring(struct r5conf *conf);
 bool raidkm_lost_row_restorable(struct r5conf *conf, u64 row);
