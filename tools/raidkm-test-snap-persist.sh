@@ -23,6 +23,7 @@ TREE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 KO=${RAIDKM_KO:-$TREE/km/raidkm.ko}
 ISAL_KO=${ISAL_KO:-$TREE/isa-l/isal_lib.ko}
 MDADM=${MDADM:-$(command -v mdadm)}
+command -v openssl >/dev/null || { echo "openssl not found (the test data comes from it)"; exit 1; }
 grep -qa -- --snapshots "$MDADM" 2>/dev/null || { echo "set MDADM to an mdadm with --snapshots"; exit 1; }
 # Packaged installs (raidkm-test-ci.sh in CI) have no .ko beside the tree:
 # a module path that does not exist loads the packaged module with modprobe,

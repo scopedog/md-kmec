@@ -768,7 +768,14 @@ struct disk_info {
 
 #define	IO_THRESHOLD		1
 #define BYPASS_THRESHOLD	1
-#define NR_HASH			(PAGE_SIZE / sizeof(struct hlist_head))
+/*
+ * The stripe cache's hash: 32768 buckets (256 KiB), one per stripe head at
+ * stripe_cache_size=32768.  Stock md's single page (512 buckets) left chains
+ * of ~64 idle stripe heads at that size, and every full-row write looks up
+ * each 4 KiB stripe of its row (raidkm_row_write_lock): __find_stripe took a
+ * third of the CPU of a 4+2 array writing 27 GB/s on PCIe 5 (2026-12-08).
+ */
+#define NR_HASH			32768U
 #define HASH_MASK		(NR_HASH - 1)
 #define MAX_STRIPE_BATCH	8	/* stripes per handle_active_stripes pass;
 					 * also the worker-spawn divisor.  Measured

@@ -1,6 +1,6 @@
 #!/bin/bash
-# raidkm-stash-seed.sh — mark an ext4 filesystem's static metadata
-# in a stash-meta array's metadata-row map.
+# raidkm-stash-seed.sh — mark an ext4 or XFS filesystem's static
+# metadata in a stash-meta array's metadata-row map.
 #
 # Usage: raidkm-stash-seed.sh [-n] <md device> [<fs device>] [<offset>]
 #   <fs device>  the filesystem, when it is not on the md device itself
@@ -20,6 +20,14 @@
 # by hand: run this
 # once after mkfs (after the format, before the first mount).
 # Marking is idempotent and only ever adds rows.
+#
+# XFS marks every metadata read and write REQ_META in the kernel (buffers and
+# the log), as ext4 does.  For it the tool marks every block that is not free
+# space (xfs_db freesp): right after mkfs.xfs that is exactly what mkfs wrote
+# -- the AG headers and btree roots, the internal log, the root inode chunk.
+# Run it then, before the first mount.  Run later, it also marks rows that
+# hold file data; that costs speed (their partial writes are stashed), never
+# data.
 set -eu
 
 DRY=0
@@ -27,7 +35,6 @@ DRY=0
 MD=${1:?usage: raidkm-stash-seed.sh [-n] <md device> [<fs device>] [<offset>]}
 FS=${2:-$MD}
 OFF=${3:-0}
-command -v dumpe2fs >/dev/null || { echo "dumpe2fs not found" >&2; exit 1; }
 MDNAME=$(basename "$(readlink -f "$MD")")
 SEED=/sys/block/$MDNAME/md/rk_stash_seed
 if [ $DRY = 0 ]; then
@@ -38,6 +45,67 @@ fi
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
+
+# XFS: every block that is not free space, from the superblock and xfs_db's
+# list of free extents (agno agbno len)
+seed_xfs() {
+	command -v xfs_db >/dev/null || { echo "xfs_db not found" >&2; exit 1; }
+	# a failed xfs_db must fail the seed: with no free space read, every
+	# block would look like metadata, and the map's bits are never cleared
+	set -o pipefail
+	{
+		xfs_db -r -c "sb 0" -c "p agcount agblocks blocksize dblocks" "$FS"
+		echo "@@FREE"
+		xfs_db -r -c "freesp -d" "$FS"
+	} | python3 -c '
+import re, sys
+off = int(sys.argv[1])
+sb = {}
+free = {}              # agno -> [(agbno, len)]
+state = "sb"           # sb, then free extents, then done at the histogram
+for line in sys.stdin:
+    if line.startswith("@@FREE"):
+        state = "free"
+        continue
+    if state == "done":
+        continue
+    if state == "sb":
+        m = re.match(r"(\w+) = ([0-9]+)", line.strip())
+        if m:
+            sb[m.group(1)] = int(m.group(2))
+        continue
+    f = line.split()
+    if len(f) == 3 and all(x.isdigit() for x in f):
+        free.setdefault(int(f[0]), []).append((int(f[1]), int(f[2])))
+    elif f[:2] == ["from", "to"]:
+        state = "done"     # the histogram: no more extents
+if set(sb) != {"agcount", "agblocks", "blocksize", "dblocks"}:
+    sys.exit("no XFS superblock found")
+if not free:
+    sys.exit("no XFS free space found (xfs_db freesp gave no extents)")
+spb = sb["blocksize"] // 512
+agb = sb["agblocks"]
+out = []
+for ag in range(sb["agcount"]):
+    size = min(agb, sb["dblocks"] - ag * agb)
+    pos = 0
+    for a, n in sorted(free.get(ag, [])) + [(size, 0)]:
+        if a > pos:
+            out.append(((ag * agb + pos) * spb, (a - pos) * spb))
+        pos = max(pos, a + n)
+if not out:
+    sys.exit("no XFS metadata found")
+for a, n in out:
+    print(off + a, n)
+' "$OFF"
+}
+
+command -v blkid >/dev/null || { echo "blkid not found" >&2; exit 1; }
+FSTYPE=$(blkid -p -o value -s TYPE "$FS" 2>/dev/null || true)
+if [ "$FSTYPE" = xfs ]; then
+	seed_xfs > "$TMP/ranges"
+else
+command -v dumpe2fs >/dev/null || { echo "dumpe2fs not found" >&2; exit 1; }
 DUMP=$TMP/dumpe2fs
 dumpe2fs "$FS" > "$DUMP" 2>/dev/null
 # inodes whose blocks mkfs wrote: the journal (8), root (2), lost+found (11),
@@ -93,6 +161,7 @@ for a, n in ranges:
 for a, n in merged:
     print(off + a * spb, n * spb)
 ' "$OFF" > "$TMP/ranges"
+fi
 
 N=$(wc -l < "$TMP/ranges")
 if [ $DRY = 1 ]; then

@@ -26,6 +26,9 @@ KO=${RAIDKM_KO:-$TREE/km/raidkm.ko}
 ISAL_KO=${ISAL_KO:-$TREE/isa-l/isal_lib.ko}
 MDADM=${MDADM:-$(command -v mdadm)}
 grep -qa -- row-map "$MDADM" 2>/dev/null || { echo "set MDADM to a raidkm-aware mdadm with --row-map"; exit 1; }
+# the pieces are written and checked with openssl's keystream: without it every
+# write is empty and every piece reads "wrong"
+command -v openssl >/dev/null || { echo "openssl not found (the test data comes from it)"; exit 1; }
 # Packaged installs (raidkm-test-ci.sh in CI) have no .ko beside the tree:
 # a module path that does not exist loads the packaged module with modprobe,
 # and MDADM defaults to the mdadm on PATH.

@@ -109,9 +109,10 @@ SMOKE=(functional degraded row-dread-wide row-csum declustered-populate-window
 # aligned whole-row writes take the row path; <suite>@default_row_write=0 runs
 # it with them off, every write through the 4 KiB stripe cache that the row
 # path falls back to, and its own data and parity checks gate that path.
-# <suite>@default_row_sync=1 runs a suite's resyncs, checks and repairs of a
-# healthy array through the row layer (rk_row_sync, off by default) instead of
-# the stripe cache; its own data and parity checks gate it.
+# Resyncs, checks and repairs of a healthy array run through the row layer by
+# default (default_row_sync=Y); <suite>@default_row_sync=0 runs a suite's
+# passes through the 4 KiB stripe cache the row layer falls back to, and its
+# own data and parity checks gate that path.
 # Declustered population runs on the row engine by default
 # (default_dcl_row_rebuild=Y); <suite>@default_dcl_row_rebuild=0 gates the
 # 4 KiB stripe path it falls back to, which is also where the population's
@@ -120,8 +121,8 @@ QUICK=("${SMOKE[@]}" replace@default_row_rebuild=0 declustered-populate
        declustered-populate@default_dcl_row_rebuild=0
        functional@default_row_write=0 degraded@default_row_write=0
        replace@default_row_write=0
-       functional@default_row_sync=1 degraded@default_row_sync=1
-       scrub-badblocks@default_row_sync=1 row-write@default_row_sync=1
+       functional@default_row_sync=0 degraded@default_row_sync=0
+       scrub-badblocks@default_row_sync=0 row-write@default_row_sync=0
        gtc-swap)
 FULL=("${QUICK[@]}" grow grow-traditional reshape-concurrent declustered-create declustered-io
       declustered-rebalance declustered-csum declustered-autoarm declustered-multi declustered-crash
@@ -135,9 +136,10 @@ NIGHTLY=("${QUICK[@]}" faultinject xfstests mdadm-suite)
 STOP_ALL=(declustered-multi declustered-crash mdadm-suite)
 # per-suite wall-clock limits for suites longer than --suite-timeout's default
 # (stash: with write records, S16-S24 add crash images; 2400 s ran out on a
-# GCP c3-standard-22 with pd-ssd scratch, 2026-11-30)
+# GCP c3-standard-22 with pd-ssd scratch, 2026-11-30; stash-fs: four arms
+# since the XFS ones, 2026-12-08, ~30 min on a KVM guest)
 declare -A SUITE_TIMEOUTS=([faultinject]=7200 [xfstests]=10800 [mdadm-suite]=7200
-			   [stash]=4800 [lost]=4800)
+			   [stash]=4800 [lost]=4800 [stash-fs]=4800)
 
 TIER=smoke
 SUITES_ARG=

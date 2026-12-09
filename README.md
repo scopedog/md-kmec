@@ -104,7 +104,7 @@ These are load-bearing for the design and not up for negotiation:
 | Reliability soak: long fio randwrite+verify, disk-fail mid-I/O, scrub/repair | ✅ done (2026-05-25) — ~230 GiB crc32c-verified across healthy/2-fail/3-fail; a member failed mid-fio survives with correct data; scrub mismatch_cnt=0; surfaced + fixed an nsrc<k WARN on mid-I/O failure |
 | Reliability: hot-replace / rebuild onto a spare | ✅ done (2026-05-25) — fail a member, `mdadm --add` a spare, recovery reconstructs (data via decode, parity via re-encode) and writes the rebuilt member; validated for data-disk, parity-disk, and rebuild-while-still-degraded — spare holds correct bytes, scrub mismatch_cnt=0 |
 | Write-intent bitmap (unclean-shutdown resync only the dirty bits) | ✅ done (2026-05-25) — internal bitmap created/assembled on level 71; writes set dirty bits and `endwrite` clears them after settle; a write-while-degraded marks only the affected region dirty (3/128 chunks for an 8M write); `--re-add` does a bitmap-scoped recovery (17s vs 171s full rebuild, throttled) with correct data; a fresh-spare `--add` still does a full rebuild (not wrongly scoped). Inherited from raid5.c — no kernel changes needed |
-| Lost list — a dirty + degraded start without wrong data (`--lost-list[=stash\|stash-meta]`) | ✅ new (2026-11-19..23) — `--lost-list`: rows checked against every surviving parity before first use, blocks a half-written stripe cannot rebuild read as `EIO` (`md/rk_lost`), restored when the member returns. Starts with at most half of m members missing (any number up to m with a current intent log); releases up to 0ede678 also start m ≥ 3 with more missing and can return wrong data there. They can also return wrong data at any m when, after a dirty degraded start, another member's block in a half-written stripe fails to read. And, at any m: after a crash inside an intent-log recovery followed by a start without the log, and when a member is re-added after a second crash (see the field manual). With `=stash`/`=stash-meta`, releases up to ed508b6 can also return wrong data after a second crash (a solved record unlisted a block the first crash had listed) and on members with a volatile write cache (an unflushed unrecorded write under a stashed one). `=stash`: partial-stripe writes stash new data + an xxh64 version record first, so those stripes are put right at the start (`md/rk_stash`). `=stash-meta`: only metadata (`REQ_META`) writes and partial writes into rows that hold metadata (a persistent metadata-row map; seed mkfs's metadata with `tools/raidkm-stash-seed.sh`). Gates `raidkm-test-lost.sh`, `raidkm-test-stash.sh`, `raidkm-test-stash-fs.sh`, power-cut harness with `PC_CREATE_EXTRA=--lost-list[=…]`. |
+| Lost list — a dirty + degraded start without wrong data (`--lost-list[=stash\|stash-meta]`) | ✅ new (2026-11-19..23) — `--lost-list`: rows checked against every surviving parity before first use, blocks a half-written stripe cannot rebuild read as `EIO` (`md/rk_lost`), restored when the member returns. Starts with at most half of m members missing (any number up to m with a current intent log); releases up to 0ede678 also start m ≥ 3 with more missing and can return wrong data there. They can also return wrong data at any m when, after a dirty degraded start, another member's block in a half-written stripe fails to read. And, at any m: after a crash inside an intent-log recovery followed by a start without the log, and when a member is re-added after a second crash (see the field manual). With `=stash`/`=stash-meta`, releases up to ed508b6 can also return wrong data after a second crash (a solved record unlisted a block the first crash had listed) and on members with a volatile write cache (an unflushed unrecorded write under a stashed one). `=stash`: partial-stripe writes stash new data + an xxh64 version record first, so those stripes are put right at the start (`md/rk_stash`). `=stash-meta`: only metadata (`REQ_META`) writes and partial writes into rows that hold metadata (a persistent metadata-row map; seed mkfs's metadata with `tools/raidkm-stash-seed.sh`, ext4 or XFS). Gates `raidkm-test-lost.sh`, `raidkm-test-stash.sh`, `raidkm-test-stash-fs.sh`, power-cut harness with `PC_CREATE_EXTRA=--lost-list[=…]`. |
 | Intent log — a dirty start with every parity member missing (`--intent-log=<devs>`, needs `--lost-list`) | 🧪 experimental (2026-11-30) — every write and discard is logged (array range) on 1-17 small devices (m+1) before it goes to the members; a dirty start lists and settles only the logged stripes, so two dark racks on 8+2 may start. Devices given at every start (mdadm `--intent-log` or `intent-log=` in mdadm.conf), any one current device suffices; current devices are kept on the members. rand-4K 0.97-1.03x of stock with the log on member-drive partitions. Gate `raidkm-test-intent-log.sh`. See the field manual. |
 | PPL (partial parity log) — closes the raid5/6 write hole | ⛔ **withdrawn (2026-11-16): refused on raidkm** at create and assemble. Built 2026-05-25 as raid5 PPL extended to all m partial parities, but the power-cut harness (`tools/raidkm-test-powercut.sh` with `PC_CREATE_EXTRA=--consistency-policy=ppl`) found acknowledged writes lost with every member present and garbage after recovery without a member; it also cost 43–72% of write throughput on brd and excluded the write-intent bitmap. The bitmap is the supported policy; the md write journal (m=2, rotating or parity-last) closes the write hole for those who need it. An array created with PPL by an earlier module assembles with `mdadm --assemble --update=no-ppl` (`tools/raidkm-test-ppl-refused.sh`). The code stays in `raid_km-ppl.c`, unreachable on level 71. |
 | k+m via ISA-L (replace `raid6_call` for m ≥ 3) | ✅ done (2026-05-24) |
@@ -342,7 +342,11 @@ item is expanded in the sections that follow.
     ~170 MiB.  It is not a throughput dial: md grows the cache past the sysfs
     floor on demand (`R5_ALLOC_MORE`), and 256 / 1024 / 4096 measured the same
     sequential write (2026-09-22).  What it buys is the rebuild's rows in
-    flight and no growth-window stalls.
+    flight and no growth-window stalls.  A large cache (up to 32768) costs
+    full-row writes nothing: the stripe cache's hash has a bucket per head
+    there.  Before 2026-12-08 it had 512 buckets, and at 32768 every
+    full-row write's check of its row walked chains of ~64 heads
+    (`__find_stripe` at a third of the CPU on PCIe 5.0).
 11. `preread_bypass_threshold` (irrelevant to full-row writes) is not worth
     sweeping.
 
@@ -368,7 +372,7 @@ chunk, 1 MiB sequential I/O; the rig reproduces an NVMe-oF QLC array's table):
 | full-row writes, **m ≥ 3** | **127 KiB** (`rk_batch_mparity`, on by default; ~5 KiB with it off) |
 | degraded reads (classic / declustered) | **128 KiB** (`rk_row_dread`, on by default) |
 | rebuild onto a spare: survivor reads / spare writes | **128 KiB / 128 KiB** (`rk_row_rebuild`, on by default; ~5 / ~7 KiB with it off) |
-| resync, check, repair of a healthy array: member reads / parity rewrites | ~6 KiB / ~5 KiB; **128 KiB / 128 KiB** with `rk_row_sync=1` (off by default) |
+| resync, check, repair of a healthy array: member reads / parity rewrites | **128 KiB / 128 KiB** (`rk_row_sync`, on by default; ~6 / ~5 KiB with it off) |
 | declustered population: spare-column writes | **115.7 KiB** (`rk_dcl_row_rebuild`, on by default; measured on real NVMe, 6.4 KiB with it off; see below). This rig was measured only with it off: ~8 KiB |
 | declustered copy back to a replacement | ~128 KiB |
 
@@ -487,7 +491,7 @@ build is retried a second later), and `rebuild_unclaimed` counts rows finished
 past a declined row in their band, which are rebuilt again.  The
 module parameter `debug_row_rebuild_pages=Y` forces the page form (testing).
 
-**`rk_row_sync` — resync, check and repair a whole row at a time (off by
+**`rk_row_sync` — resync, check and repair a whole row at a time (on by
 default).**  The other full passes over an array — the initial sync, a resync
 after an unclean stop, `check` and `repair` — otherwise run through the stripe
 cache like the rebuild used to: 32 stripe heads per 128 KiB chunk, each reading
@@ -535,10 +539,12 @@ than that check does.  `sync_speed_max` is the dial, as for any md pass.  A
 stripe-path check of the whole array after all of these runs found no
 mismatch.
 
-`echo 1 > /sys/block/mdX/md/rk_row_sync` turns it on for one array, also under
-a running pass; the module parameter `default_row_sync=1` makes new and newly
-assembled arrays start with it on, which is what puts an array's initial sync
-through it.  It is off by default until it has run on more hardware.
+It is on by default since 2026-12-08.  On PCIe 5.0 NVMe (4+2, 256 KiB chunk,
+drives of ~7 GB/s, sync speed limits raised) an initial sync ran at 5.8 GB/s
+per member with it against 2.1 GB/s on the stripe path, where the 4 KiB stripe
+heads' locks took most of the CPU.  `echo 0 > /sys/block/mdX/md/rk_row_sync`
+turns it off for one array, also under a running pass; the module parameter
+`default_row_sync=0` makes new and newly assembled arrays start with it off.
 
 It covers what the row rebuild covers, on a healthy array: a classic layout
 with every member present and in sync.  A degraded array, a replacement in

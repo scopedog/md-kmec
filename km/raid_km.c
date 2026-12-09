@@ -236,10 +236,10 @@ module_param(default_row_rebuild, bool, 0644);
 MODULE_PARM_DESC(default_row_rebuild,
 		 "Initial rk_row_rebuild for new arrays: rebuild a whole chunk at a time through the row layer (default Y; N restores the 4 KiB stripe-cache rebuild).");
 
-static bool default_row_sync;
+static bool default_row_sync = true;
 module_param(default_row_sync, bool, 0644);
 MODULE_PARM_DESC(default_row_sync,
-		 "Initial rk_row_sync for new arrays: run resync, check and repair of a healthy array a whole chunk at a time through the row layer (default N = the 4 KiB stripe-cache pass).");
+		 "Initial rk_row_sync for new arrays: run resync, check and repair of a healthy array a whole chunk at a time through the row layer (default Y; N restores the 4 KiB stripe-cache pass).");
 
 static int default_row_rebuild_window = -1;
 module_param(default_row_rebuild_window, int, 0644);
@@ -7786,7 +7786,50 @@ static int resize_chunks(struct r5conf *conf, int new_disks, int new_sectors)
 	return err;
 }
 
-static int resize_stripes(struct r5conf *conf, int newsize)
+/*
+ * md_allow_write() without its unbounded wait, for stripe_cache_size and
+ * resize_stripes() (grow/reshape).  Our caller holds the reconfig mutex.
+ * While MD_SB_CHANGE_PENDING is set, every writer to the array waits in
+ * md_write_start(), so an allocation whose reclaim waits on writeback to
+ * this array could wait for ever; md_allow_write() therefore marks the array
+ * dirty and waits until the superblock says so.  But it waits for the md
+ * thread to write the superblock, and the md thread needs the mutex we hold:
+ * a resync that ends after md_allow_write's own md_update_sb() sets the bit
+ * again and the wait never ends.  A resync through the row layer ends within
+ * milliseconds on a small array, so stripe_cache_size written right after
+ * assembly hit it every time (gtc-swap G1).  Holding the mutex, we may write
+ * the superblock ourselves, as the md thread would.  External metadata is
+ * left to its manager, as before, without the wait.  Best effort: the bit
+ * may still be set when we return, so callers allocate in a memalloc_noio
+ * scope as well.
+ */
+static void raidkm_allow_write(struct mddev *mddev)
+{
+	int tries;
+
+	lockdep_assert_held(&mddev->reconfig_mutex);
+	if (!mddev->pers || !md_is_rdwr(mddev) || !mddev->pers->sync_request)
+		return;
+
+	spin_lock(&mddev->lock);
+	if (mddev->in_sync) {
+		mddev->in_sync = 0;
+		set_bit(MD_SB_CHANGE_CLEAN, &mddev->sb_flags);
+		set_bit(MD_SB_CHANGE_PENDING, &mddev->sb_flags);
+		if (mddev->safemode_delay && mddev->safemode == 0)
+			mddev->safemode = 1;
+		spin_unlock(&mddev->lock);
+		md_update_sb(mddev, 0);
+		sysfs_notify_dirent_safe(mddev->sysfs_state);
+	} else
+		spin_unlock(&mddev->lock);
+
+	for (tries = 0; tries < 8 && !mddev->external &&
+	     test_bit(MD_SB_CHANGE_PENDING, &mddev->sb_flags); tries++)
+		md_update_sb(mddev, 0);
+}
+
+static int __resize_stripes(struct r5conf *conf, int newsize)
 {
 	/* Make all the stripes able to hold 'newsize' devices.
 	 * New slots in each stripe get 'page' set to a new page.
@@ -7818,8 +7861,6 @@ static int resize_stripes(struct r5conf *conf, int newsize)
 	struct kmem_cache *sc;
 	int i;
 	int hash, cnt;
-
-	md_allow_write(conf->mddev);
 
 	/* Step 1 */
 	sc = kmem_cache_create(conf->cache_name[1-conf->active_name],
@@ -7957,6 +7998,25 @@ static int resize_stripes(struct r5conf *conf, int newsize)
 		conf->pool_size = newsize;
 	mutex_unlock(&conf->cache_size_mutex);
 
+	return err;
+}
+
+/*
+ * raidkm_allow_write() is best effort: it may return with the superblock
+ * change still pending (a resync re-dirtying it, external metadata), and
+ * then a writer to this array waits in md_write_start() until the md thread
+ * runs, which needs the mutex we hold.  So none of the allocations here may
+ * wait on writeback: step 1's stripe heads are GFP_KERNEL, hence the scope.
+ */
+static int resize_stripes(struct r5conf *conf, int newsize)
+{
+	unsigned int noio;
+	int err;
+
+	raidkm_allow_write(conf->mddev);
+	noio = memalloc_noio_save();
+	err = __resize_stripes(conf, newsize);
+	memalloc_noio_restore(noio);
 	return err;
 }
 
@@ -24131,6 +24191,7 @@ raid_km_set_cache_size(struct mddev *mddev, int size)
 {
 	int result = 0;
 	struct r5conf *conf = mddev->private;
+	unsigned int noio;
 
 	if (size <= 16 || size > RAID5_MAX_NR_STRIPES)
 		return -EINVAL;
@@ -24142,8 +24203,9 @@ raid_km_set_cache_size(struct mddev *mddev, int size)
 		;
 	mutex_unlock(&conf->cache_size_mutex);
 
-	md_allow_write(mddev);
-
+	raidkm_allow_write(mddev);
+	/* and no reclaim I/O of our own while we hold the mutex */
+	noio = memalloc_noio_save();
 	mutex_lock(&conf->cache_size_mutex);
 	while (size > conf->max_nr_stripes)
 		if (!grow_one_stripe(conf, GFP_KERNEL)) {
@@ -24152,6 +24214,7 @@ raid_km_set_cache_size(struct mddev *mddev, int size)
 			break;
 		}
 	mutex_unlock(&conf->cache_size_mutex);
+	memalloc_noio_restore(noio);
 
 	return result;
 }
@@ -26520,7 +26583,7 @@ static void free_conf(struct r5conf *conf)
 			put_page(conf->disks[i].extra_page);
 	kfree(conf->disks);
 	bioset_exit(&conf->bio_split);
-	kfree(conf->stripe_hashtbl);
+	kvfree(conf->stripe_hashtbl);
 	kfree(conf->pending_data);
 	kfree(conf->row_buckets);
 	kfree(conf->ec_a_matrix);
@@ -26893,7 +26956,8 @@ static struct r5conf *setup_conf(struct mddev *mddev)
 	conf->mddev = mddev;
 
 	ret = -ENOMEM;
-	conf->stripe_hashtbl = kzalloc(PAGE_SIZE, GFP_KERNEL);
+	conf->stripe_hashtbl = kvcalloc(NR_HASH, sizeof(struct hlist_head),
+					 GFP_KERNEL);
 	if (!conf->stripe_hashtbl)
 		goto abort;
 
