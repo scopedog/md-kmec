@@ -204,17 +204,18 @@ MODULE_PARM_DESC(default_group_thread_cnt,
  * asks raid5d to grow it.  With worker groups a fresh array under sustained
  * large I/O can stay at or near the old 256-stripe start: intermittently
  * measured at 1.6-2.1 GB/s against ~6.2 GB/s on 8+2 (1 MiB QD8 x4 on
- * null_blk).  4 jobs x QD8 of 1 MiB rows need ~1,000 stripe heads, so start
- * there, capped by a memory budget so very wide arrays keep a modest
- * footprint.
+ * null_blk).  4 jobs x QD8 of 1 MiB rows need ~1,000 stripe heads; small
+ * writes at a high queue depth need more: 8 jobs x QD64 of 16 KiB partial
+ * rows hold ~2,000, of 64 KiB ~8,000.  Start at 4096 (~100 MiB on 4+2),
+ * capped by a memory budget so very wide arrays keep a modest footprint.
  */
-#define RAIDKM_STRIPE_CACHE_START	1024
-#define RAIDKM_STRIPE_CACHE_BUDGET_KB	(128 * 1024)
+#define RAIDKM_STRIPE_CACHE_START	4096
+#define RAIDKM_STRIPE_CACHE_BUDGET_KB	(256 * 1024)
 
 static int default_stripe_cache_size = -1;
 module_param(default_stripe_cache_size, int, 0644);
 MODULE_PARM_DESC(default_stripe_cache_size,
-		 "Initial stripe_cache_size for new arrays (-1 = auto: 1024 stripes, capped at a 128 MiB cache and never below 256; 0 = the stock 256 start; N = N stripes).");
+		 "Initial stripe_cache_size for new arrays (-1 = auto: 4096 stripes, capped at a 256 MiB cache and never below 256, grown up to that budget while requests wait for a stripe; 0 = the stock 256 start; N = N stripes).");
 
 static int default_bio_sort = -1;
 module_param(default_bio_sort, int, 0644);
@@ -1302,6 +1303,72 @@ static void __release_stripe(struct r5conf *conf, struct stripe_head *sh,
 }
 
 /*
+ * May raid5d grow the auto-sized cache past its size?  Stock md grows it by
+ * one stripe head per raid5d pass, and only until the first request waits
+ * (R5_INACTIVE_BLOCKED stops the asking).  Under small writes at a high
+ * queue depth that is exactly when the cache is too small, and a full cache
+ * serialises every request on wait_for_stripe: with io_uring each request in
+ * flight is a waiting io-wq worker, all woken by each release (64 KiB
+ * random writes, 4+2, 8 jobs x QD64 on a 4096-stripe cache: 9.8k IOPS on 35
+ * cores; 26.7k on 11 with 16384 stripes).  So whenever a request finds no
+ * free stripe head, and for as long as requests wait for one, raid5d grows
+ * the cache RAIDKM_STRIPE_CACHE_GROW stripes at a time, up to the memory
+ * budget (rk_grow_max): the first request to wait wakes raid5d, and the
+ * waiters sleep until fewer than 3/4 of the cache is active and do not ask
+ * again, so each release that finds them waiting wakes raid5d too.  Only a
+ * request that waits counts: a lookup that may fail (R5_GAS_NOBLOCK:
+ * readahead, the resync window, row claims) never grows the cache.  The
+ * shrinker gives the growth back down to min_nr_stripes under memory
+ * pressure, and a failed allocation or a shrink holds the growth off for
+ * RAIDKM_STRIPE_CACHE_HOLD, so the two do not fight.  A stripe_cache_size
+ * written by hand turns this off.
+ */
+#define RAIDKM_STRIPE_CACHE_GROW	64
+#define RAIDKM_STRIPE_CACHE_HOLD	HZ
+
+static inline bool raidkm_cache_may_grow(struct r5conf *conf)
+{
+	return READ_ONCE(conf->max_nr_stripes) < READ_ONCE(conf->rk_grow_max);
+}
+
+/*
+ * Is batch growth held off?  Only for the RAIDKM_STRIPE_CACHE_HOLD after
+ * raidkm_cache_hold_growth(): "held" is rk_grow_hold - jiffies in
+ * [1, RAIDKM_STRIPE_CACHE_HOLD], so a stamp left alone for any time (a
+ * signed time_after() would flip after half a jiffies wrap) reads as free.
+ */
+static inline bool raidkm_cache_growth_held(struct r5conf *conf)
+{
+	unsigned long left = READ_ONCE(conf->rk_grow_hold) - jiffies;
+
+	return left - 1 < RAIDKM_STRIPE_CACHE_HOLD;
+}
+
+/* requests wait for a stripe head and the auto-sized cache may grow now */
+static inline bool raidkm_cache_starved(struct r5conf *conf)
+{
+	return test_bit(R5_INACTIVE_BLOCKED, &conf->cache_state) &&
+	       raidkm_cache_may_grow(conf) &&
+	       !raidkm_cache_growth_held(conf);
+}
+
+static inline void raidkm_cache_hold_growth(struct r5conf *conf)
+{
+	WRITE_ONCE(conf->rk_grow_hold, jiffies + RAIDKM_STRIPE_CACHE_HOLD);
+}
+
+/* stripe heads of this many members that fit in the cache's memory budget */
+static unsigned int raidkm_cache_budget(int disks)
+{
+	size_t per = struct_size_t(struct stripe_head, dev, disks) +
+		     (size_t)disks * PAGE_SIZE;
+
+	return clamp_t(unsigned long,
+		       (RAIDKM_STRIPE_CACHE_BUDGET_KB * 1024UL) / per,
+		       NR_STRIPES, RAID5_MAX_NR_STRIPES);
+}
+
+/*
  * @hash could be NR_STRIPE_HASH_LOCKS, then we have a list of inactive_list
  *
  * Be careful: Only one task can add/delete stripes from temp_inactive_list at
@@ -1355,7 +1422,12 @@ static void release_inactive_stripe_list(struct r5conf *conf,
 	}
 
 	if (do_wakeup) {
+		/* before the wake_up: a woken waiter clears INACTIVE_BLOCKED */
+		bool starved = raidkm_cache_starved(conf);
+
 		wake_up(&conf->wait_for_stripe);
+		if (starved)
+			md_wakeup_thread(conf->mddev->thread);
 		if (atomic_read(&conf->active_stripes) == 0)
 			wake_up(&conf->wait_for_quiescent);
 		if (conf->retry_read_aligned)
@@ -2009,11 +2081,13 @@ struct stripe_head *raid5_get_active_stripe(struct r5conf *conf,
 			if (!test_bit(R5_DID_ALLOC, &conf->cache_state))
 				set_bit(R5_ALLOC_MORE, &conf->cache_state);
 		}
-
 		if (flags & R5_GAS_NOBLOCK)
 			break;
 
-		set_bit(R5_INACTIVE_BLOCKED, &conf->cache_state);
+		/* the first request to wait: an auto-sized cache grows now */
+		if (!test_and_set_bit(R5_INACTIVE_BLOCKED, &conf->cache_state) &&
+		    raidkm_cache_starved(conf))
+			md_wakeup_thread(conf->mddev->thread);
 		r5l_wake_reclaim(conf->log, 0);
 
 		/* release batch_last before wait to avoid risk of deadlock */
@@ -7683,6 +7757,37 @@ static int grow_one_stripe(struct r5conf *conf, gfp_t gfp)
 	return 1;
 }
 
+/*
+ * raid5d, without device_lock: one stripe head as stock md does, or a batch
+ * while requests wait for one and an auto-sized cache is below its budget
+ * (raidkm_cache_starved()).  The new heads reach the inactive lists through
+ * the release llist.
+ */
+static void raid5_grow_cache(struct r5conf *conf)
+{
+	int n = 1;
+	bool batch;
+
+	if (!mutex_trylock(&conf->cache_size_mutex))
+		return;
+	batch = raidkm_cache_starved(conf);
+	if (batch)
+		n = min_t(int, RAIDKM_STRIPE_CACHE_GROW,
+			  conf->rk_grow_max - conf->max_nr_stripes);
+	else if (READ_ONCE(conf->rk_grow_max) && !raidkm_cache_may_grow(conf))
+		n = 0;	/* an auto-sized cache stays within its budget */
+	while (n > 0 && grow_one_stripe(conf, __GFP_NOWARN))
+		n--;
+	/* memory is short: no batches for a while */
+	if (batch && n > 0)
+		raidkm_cache_hold_growth(conf);
+	/* Set flag even if allocation failed.  This helps
+	 * slow down allocation requests when mem is short
+	 */
+	set_bit(R5_DID_ALLOC, &conf->cache_state);
+	mutex_unlock(&conf->cache_size_mutex);
+}
+
 static int grow_stripes(struct r5conf *conf, int num)
 {
 	struct kmem_cache *sc;
@@ -8008,15 +8113,33 @@ static int __resize_stripes(struct r5conf *conf, int newsize)
  * runs, which needs the mutex we hold.  So none of the allocations here may
  * wait on writeback: step 1's stripe heads are GFP_KERNEL, hence the scope.
  */
+static int drop_one_stripe(struct r5conf *conf);
+
 static int resize_stripes(struct r5conf *conf, int newsize)
 {
 	unsigned int noio;
 	int err;
 
+	/*
+	 * An auto-sized cache: give its growth back before every head is
+	 * rebuilt with newsize pages (best effort: busy heads stay), and
+	 * size the growth limit for the new width.
+	 */
+	if (READ_ONCE(conf->rk_grow_max)) {
+		mutex_lock(&conf->cache_size_mutex);
+		while (conf->max_nr_stripes > conf->min_nr_stripes &&
+		       drop_one_stripe(conf))
+			;
+		mutex_unlock(&conf->cache_size_mutex);
+	}
 	raidkm_allow_write(conf->mddev);
 	noio = memalloc_noio_save();
 	err = __resize_stripes(conf, newsize);
 	memalloc_noio_restore(noio);
+	if (!err && READ_ONCE(conf->rk_grow_max))
+		WRITE_ONCE(conf->rk_grow_max,
+			   max(raidkm_cache_budget(newsize),
+			       conf->min_nr_stripes));
 	return err;
 }
 
@@ -24149,19 +24272,20 @@ static void raid5d(struct md_thread *thread)
 			md_check_recovery(mddev);
 			spin_lock_irq(&conf->device_lock);
 		}
+		/* under steady load this loop does not end: grow here too */
+		if (unlikely(raidkm_cache_starved(conf))) {
+			spin_unlock_irq(&conf->device_lock);
+			clear_bit(R5_ALLOC_MORE, &conf->cache_state);
+			raid5_grow_cache(conf);
+			spin_lock_irq(&conf->device_lock);
+		}
 	}
 	pr_debug("%d stripes handled\n", handled);
 
 	spin_unlock_irq(&conf->device_lock);
-	if (test_and_clear_bit(R5_ALLOC_MORE, &conf->cache_state) &&
-	    mutex_trylock(&conf->cache_size_mutex)) {
-		grow_one_stripe(conf, __GFP_NOWARN);
-		/* Set flag even if allocation failed.  This helps
-		 * slow down allocation requests when mem is short
-		 */
-		set_bit(R5_DID_ALLOC, &conf->cache_state);
-		mutex_unlock(&conf->cache_size_mutex);
-	}
+	if (test_and_clear_bit(R5_ALLOC_MORE, &conf->cache_state) ||
+	    raidkm_cache_starved(conf))
+		raid5_grow_cache(conf);
 
 	flush_deferred_bios(conf);
 
@@ -24237,8 +24361,13 @@ raid5_store_stripe_cache_size(struct mddev *mddev, const char *page, size_t len)
 	conf = mddev->private;
 	if (!conf)
 		err = -ENODEV;
-	else
+	else if (new <= 16 || new > RAID5_MAX_NR_STRIPES)
+		err = -EINVAL;	/* refused: changes nothing, growth included */
+	else {
+		/* a size set by hand: no batch growth past it */
+		WRITE_ONCE(conf->rk_grow_max, 0);
 		err = raid_km_set_cache_size(mddev, new);
+	}
 	mddev_unlock(mddev);
 
 	return err ?: len;
@@ -24954,6 +25083,26 @@ stripe_cache_active_show(struct mddev *mddev, char *page)
 
 static struct md_sysfs_entry
 raid5_stripecache_active = __ATTR_RO(stripe_cache_active);
+
+/* stripe heads allocated now, and the auto-growth limit (0: off) */
+static ssize_t
+raidkm_stripe_cache_max_show(struct mddev *mddev, char *page)
+{
+	struct r5conf *conf;
+	int ret = 0;
+
+	spin_lock(&mddev->lock);
+	conf = mddev->private;
+	if (conf)
+		ret = sprintf(page, "%u %u\n", READ_ONCE(conf->max_nr_stripes),
+			      READ_ONCE(conf->rk_grow_max));
+	spin_unlock(&mddev->lock);
+	return ret;
+}
+
+static struct md_sysfs_entry
+raidkm_stripe_cache_max_entry = __ATTR(rk_stripe_cache_max, S_IRUGO,
+				       raidkm_stripe_cache_max_show, NULL);
 
 static ssize_t
 healed_blocks_show(struct mddev *mddev, char *page)
@@ -26281,6 +26430,7 @@ raidkm_batch_flush_entry = __ATTR(rk_batch_flush, S_IRUGO | S_IWUSR,
 static struct attribute *raid5_attrs[] =  {
 	&raid5_stripecache_size.attr,
 	&raid5_stripecache_active.attr,
+	&raidkm_stripe_cache_max_entry.attr,
 	&raid5_healed_blocks.attr,
 	&raid5_preread_bypass_threshold.attr,
 	&raid5_group_thread_cnt.attr,
@@ -26642,6 +26792,9 @@ static unsigned long raid5_cache_scan(struct shrinker *shrink,
 			}
 			ret++;
 		}
+		/* memory is short: do not grow straight back */
+		if (ret && READ_ONCE(conf->rk_grow_max))
+			raidkm_cache_hold_growth(conf);
 		mutex_unlock(&conf->cache_size_mutex);
 	}
 	return ret;
@@ -27208,12 +27361,11 @@ static struct r5conf *setup_conf(struct mddev *mddev)
 		/* the same bounds raid_km_set_cache_size() accepts */
 		conf->min_nr_stripes = clamp(scs, 17, RAID5_MAX_NR_STRIPES);
 	} else if (scs < 0) {
-		int per_stripe_kb = (sizeof(struct stripe_head) +
-			max_disks * (sizeof(struct bio) + PAGE_SIZE)) / 1024;
+		unsigned int budget = raidkm_cache_budget(max_disks);
 
-		conf->min_nr_stripes = clamp(RAIDKM_STRIPE_CACHE_BUDGET_KB /
-					     max(per_stripe_kb, 1),
-					     NR_STRIPES, RAIDKM_STRIPE_CACHE_START);
+		conf->min_nr_stripes = min_t(unsigned int, budget,
+					     RAIDKM_STRIPE_CACHE_START);
+		conf->rk_grow_max = budget;
 	}
 	conf->row_write_depth_auto = rwd <= 0;
 	conf->row_write_depth = conf->row_write_depth_auto ?

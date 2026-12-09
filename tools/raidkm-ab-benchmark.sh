@@ -128,9 +128,10 @@
 #                       attributes, applied in order after --gtc/--stripe-cache/
 #                       --md-attr; a write that fails stops the run).  Built in:
 #                       tuned = group_thread_cnt=max(nproc/(2*numa_nodes),2),
-#                       stripe_cache_size=auto (1024, capped near raidkm's
-#                       128 MiB budget on very wide arms), skip_copy=1 — raidkm's
-#                       own defaults.  --tune=tuned:... replaces it
+#                       stripe_cache_size=auto (4096, capped near raidkm's
+#                       256 MiB budget on very wide arms; on a raidkm arm the
+#                       write turns raidkm's growth under load off),
+#                       skip_copy=1 — raidkm's own defaults.  --tune=tuned:... replaces it
 #   --degraded          per md run, after the healthy workloads: fail the arm's
 #                       last member and run --degraded-workloads (default 9,10:
 #                       1 MiB sequential read, 4 KiB random read); the summary
@@ -602,13 +603,13 @@ arm_bench_args() {
 }
 
 # profile_value <arm> <attr> <value>: resolve "auto" for the arm's geometry.
-# stripe_cache_size=auto follows raidkm's start: 1024 stripes, capped by a
-# 128 MiB cache (about 4.2 KiB per member per stripe), never below 256.
+# stripe_cache_size=auto follows raidkm's start: 4096 stripes, capped by a
+# 256 MiB cache (about 4.2 KiB per member per stripe), never below 256.
 profile_value() {
 	if [ "$2" = stripe_cache_size ] && [ "$3" = auto ]; then
 		arm_select "$1"
-		local v=$(( 131072 * 10 / (AN * 42 + 10) ))
-		[ "$v" -gt 1024 ] && v=1024
+		local v=$(( 262144 * 10 / (AN * 42 + 10) ))
+		[ "$v" -gt 4096 ] && v=4096
 		[ "$v" -lt 256 ] && v=256
 		echo "$v"
 	else

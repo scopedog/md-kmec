@@ -950,6 +950,13 @@ struct r5conf {
 	int			raid_disks;
 	unsigned int		max_nr_stripes;
 	unsigned int		min_nr_stripes;
+	/*
+	 * Auto-sized cache only (0 once stripe_cache_size is written): the
+	 * size, within the memory budget, up to which raid5d grows the cache
+	 * in batches while requests wait for a stripe head.
+	 */
+	unsigned int		rk_grow_max;
+	unsigned long		rk_grow_hold;	/* batch growth held until (jiffies) */
 #if PAGE_SIZE != DEFAULT_STRIPE_SIZE
 	unsigned long	stripe_size;
 	unsigned int	stripe_shift;

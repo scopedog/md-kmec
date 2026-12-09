@@ -980,7 +980,7 @@ then available, which is the usual reason to convert.
 | `worker_thread_cnt` | **Recommended knob.** Total worker threads for the array — the natural "I want N parallel workers" model | `nproc/2`, floor 2 |
 | `group_thread_cnt` | Same state, stock-compatible view: threads *per* worker group. Either knob updates the other | auto |
 | `skip_copy` | Zero-copy full-stripe writes (needs stable pages — free for O_DIRECT workloads) | `1` |
-| `stripe_cache_size` | Auto-sized when the array is created. Raise to `4096` when a rebuild runs or the write load keeps many full stripes in flight; do not pin it to stock's 256 | **1024** (128 MiB cache budget, floor 256) |
+| `stripe_cache_size` | Auto-sized when the array is created, and grown in batches up to its memory budget while requests wait for a stripe head. Writing it sets the floor and turns the batch growth off (md's own one head at a time remains, as in stock md); do not pin it to stock's 256. The budget is per array | **4096** (256 MiB cache budget, floor 256) |
 | `rk_row_write` | Full-row writes: a whole, aligned row goes to the members as one request each instead of through the 4 KiB stripe cache. `0` sends every write through the stripe cache, which levels off around 4–6 GiB/s per array with most CPUs idle. Like every sysfs knob it is not kept across a restart: to keep it off, load the module with `default_row_write=N` | **`1`** |
 | `rk_row_write_depth` | Rows in flight on the row path; a row that finds none free takes the stripe cache (`write_nobuf` in `rk_row_stats`). Each context holds m chunks of parity buffer, and the pool keeps what a burst built until the value changes or the array stops. Writing N fixes it; writing `0` returns to auto, which a reshape recomputes for the new row | auto: 256 MiB of row data in flight, at least 64 rows, at most 256 MiB of parity buffers and 1024 rows (256 at 2+2 × 512K) |
 | `preread_bypass_threshold` | Irrelevant to full-row writes | stock |
@@ -996,6 +996,7 @@ then available, which is the usual reason to convert.
 | `rk_stash_seed` | stash-meta: write `<start> <sectors>` lines (array sectors) to mark rows that hold metadata; `tools/raidkm-stash-seed.sh` writes what mkfs made | — |
 | `rk_dcl_reshape` | Declustered: reshape control/state | — |
 | `stripe_cache_active` | Read-only occupancy | — |
+| `rk_stripe_cache_max` | Read-only: `<allocated> <limit>` — stripe heads allocated now (`stripe_cache_size` is the floor) and the auto-growth limit (`0` once `stripe_cache_size` was written by hand) | — |
 
 Rounding caveat on `worker_thread_cnt`: the value is divided across the worker
 groups (one per node ID up to the highest possible node, `nr_node_ids`) with
@@ -1065,15 +1066,21 @@ everything else is already default or automatic.
 9. `skip_copy` and worker groups are already on by default. On many-core hosts,
    raising `worker_thread_cnt` toward `nproc` may help concurrent writes —
    measure rather than assume.
-10. `stripe_cache_size` auto-sizes to **1024** at creation — leave it there,
-    and do not pin it to stock's 256. Raise it to `4096` if a rebuild runs
-    (a row in flight holds every stripe head of its chunk, 32 at 128 KiB, so
-    the default 16 rows want 512) or if the write load keeps many full rows
-    in flight. It costs about 42 KiB per head on ten members, so 4096 is
-    ~170 MiB. It is not a throughput dial: md grows the cache past the sysfs
-    floor on demand, and 256 / 1024 / 4096 measured the same sequential write
-    (2026-09-22). What it buys is the rebuild's rows and no growth-window
-    stalls. An early brd-ramdisk sweep lost 15–25% going 256 →
+10. `stripe_cache_size` auto-sizes to **4096** at creation (fewer on very
+    wide arrays: a 256 MiB budget) — leave it there, and do not pin it to
+    stock's 256. While requests wait for a stripe head, raidkm grows an
+    auto-sized cache in batches up to the budget (`rk_stripe_cache_max`), and
+    the shrinker gives the growth back under memory pressure. The budget is
+    per array (~100 MiB at the start on 4+2, up to 256 MiB under load): with
+    many arrays on one host, set `default_stripe_cache_size` lower. A full cache is
+    expensive: each release wakes every waiting request, and with io_uring
+    each request in flight waits on its own worker thread (64 KiB random
+    writes, 8 × QD64, 4+2: 9.8k IOPS on 35 cores at 4096 heads, 25.9k on 11
+    once grown). Writing `stripe_cache_size` by hand sets the floor and turns
+    the batch growth off (md's own one head at a time remains); size it for
+    the load then: a row in flight holds every
+    stripe head of its chunk (32 at 128 KiB), a 16 KiB partial-row write 4, a
+    64 KiB one 16. About 27 KiB per head on 4+2, 44 KiB on ten members. An early brd-ramdisk sweep lost 15–25% going 256 →
     8192; that is a memcpy-bound artifact with no device latency to hide the
     cache churn, and it does not carry over to real devices.
 11. `preread_bypass_threshold` (irrelevant to full-row writes) is not worth

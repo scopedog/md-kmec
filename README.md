@@ -334,15 +334,24 @@ item is expanded in the sections that follow.
 9. `skip_copy` and worker groups are **already on by default**.  On many-core
    hosts, raising `worker_thread_cnt` toward `nproc` may help concurrent writes
    — measure rather than assume.
-10. `stripe_cache_size` **auto-sizes to 1024** at creation — leave it there,
-    and do not pin it to stock's 256.  Raise it to `4096` if a rebuild runs
-    (a row in flight holds every stripe head of its chunk, 32 at a 128 KiB
-    chunk, so the default 16 rows want 512) or if the write load keeps many
-    full rows in flight.  About 42 KiB per head on ten members, so 4096 is
-    ~170 MiB.  It is not a throughput dial: md grows the cache past the sysfs
-    floor on demand (`R5_ALLOC_MORE`), and 256 / 1024 / 4096 measured the same
-    sequential write (2026-09-22).  What it buys is the rebuild's rows in
-    flight and no growth-window stalls.  A large cache (up to 32768) costs
+10. `stripe_cache_size` **auto-sizes to 4096** at creation (fewer on very
+    wide arrays: the start and the growth share a 256 MiB budget) — leave it
+    there, and do not pin it to stock's 256.  While requests wait for a stripe
+    head, raidkm grows an auto-sized cache in batches up to that budget (about
+    9,800 heads on 4+2; `rk_stripe_cache_max` shows `<allocated> <limit>`),
+    and the kernel's shrinker gives the growth back under memory pressure.
+    The budget is per array: on 4+2 each array holds ~100 MiB from its start
+    and up to 256 MiB under load, so on a host with many arrays set
+    `default_stripe_cache_size` lower.  A full cache is expensive: each release wakes every waiting request, and
+    with io_uring every request in flight waits on its own worker thread —
+    64 KiB random writes at 8 × QD64 on 4+2 ran at 9.8k IOPS on 35 cores with
+    4096 heads, 25.9k on 11 once the cache had grown (2026-12-09).  Writing
+    `stripe_cache_size` by hand sets the floor and turns raidkm's batch
+    growth off (md's own one head at a time remains, as in stock md); size it
+    for the load then: a row in flight holds every stripe
+    head of its chunk (32 at 128 KiB), a 16 KiB partial-row write 4 and a
+    64 KiB one 16.  About 27 KiB per head on 4+2, 44 KiB on ten members.  A
+    large cache (up to 32768) costs
     full-row writes nothing: the stripe cache's hash has a bucket per head
     there.  Before 2026-12-08 it had 512 buckets, and at 32768 every
     full-row write's check of its row walked chains of ~64 heads
@@ -921,14 +930,16 @@ win sitting unused.  The one knob worth revisiting per host:
   Same underlying state as `worker_thread_cnt`; either knob updates the other.
   Useful when migrating tuning scripts from stock RAID5/6 or when you want explicit
   per-group control on multi-NUMA hosts.
-- **`stripe_cache_size`** — new arrays start at **1024** stripes (capped at a
-  128 MiB cache for very wide arrays; module parameter
-  `default_stripe_cache_size`).  At the old 256 start, fresh arrays under
-  1 MiB × QD8 × 4 writers intermittently stalled at a third of their throughput,
-  because the cache only grows in narrow windows; 1024 removed the stalls and
-  added ~15% healthy write.  Every 1 MiB row in flight holds 32 stripe heads, so
-  a heavier write load than that (more jobs or deeper queues) may want more —
-  measure.  (An early brd-ramdisk sweep found 256 → 8192 *lost* 15–25%: no device
+- **`stripe_cache_size`** — new arrays start at **4096** stripes (capped at a
+  256 MiB cache for very wide arrays; module parameter
+  `default_stripe_cache_size`) and grow in batches up to that budget while
+  requests wait for a stripe head (`rk_stripe_cache_max`: `<allocated>
+  <limit>`); a size written by hand turns the batch growth off.  At the old 256
+  start, fresh arrays under 1 MiB × QD8 × 4 writers intermittently stalled at
+  a third of their throughput, because stock md grows the cache one head at a
+  time and only when raid5d goes idle; 1024 removed those stalls, but small
+  random writes at a high queue depth still filled it (16 KiB at 8 × QD64:
+  33k IOPS on 42 cores at 1024, 103k on 12 with the growth, 2026-12-09).  (An early brd-ramdisk sweep found 256 → 8192 *lost* 15–25%: no device
   latency to hide the cache churn.  That does not carry over to real devices.)
 
 (Measured on brd ramdisks, which are CPU/memcpy-bound; on real disks the worker-
