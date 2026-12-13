@@ -257,7 +257,12 @@ static inline bool raidkm_layout_is_dcl(int layout)
  * the front.  All stripes start life this way.
  *
  * The inactive_list, handle_list and hash bucket lists are all protected by the
- * device_lock.
+ * device_lock.  (raidkm: the inactive lists and hash buckets by the hash
+ * locks; a worker group's handle lists by their lane locks, struct r5lane.
+ * A count that drops to 0 drops under device_lock, or under the stripe's
+ * hash lock when the stripe goes straight to a lane (rk_release_fast):
+ * find_get_stripe() holds the hash lock and takes device_lock, so it never
+ * sees a count of 0 off every list.)
  *  - stripes have a reference counter. If count==0, they are on a list.
  *  - If a stripe might need handling, STRIPE_HANDLE is set.
  *  - When refcount reaches zero, then if STRIPE_HANDLE it is put on
@@ -381,7 +386,7 @@ struct stripe_head {
 	int			bm_seq;		/* sequence number for bitmap flushes */
 	u64			il_seq;		/* intent log: newest entry of its writes (raid_km-intent.c) */
 	struct r5conf		*raid_conf;
-	struct r5worker_group	*group;
+	struct r5lane		*lane;		/* on its lists (STRIPE_ON_LANE): lane->lock */
 
 	/*
 	 * Warm fields: accessed during stripe processing but not on every
@@ -671,6 +676,8 @@ enum {
 				 * computed (raidkm_lost_stripe_untrusted) */
 	STRIPE_LOST_PARK,	/* lost list: held until its row is checked
 				 * (raidkm_lost_stripe_park) */
+	STRIPE_ON_LANE,		/* sh->lru is on sh->lane's lists: set and
+				 * cleared under the lane's lock (r5lane) */
 };
 
 #define STRIPE_EXPAND_SYNC_FLAGS \
@@ -800,12 +807,31 @@ struct r5worker {
 	bool working;
 };
 
-struct r5worker_group {
+/*
+ * A worker group's stripes waiting to be handled are split over lanes, each
+ * with its own lock, so the group's workers do not all queue on one lock
+ * (before 2026-12, conf->device_lock: on a 48-CPU host 24 workers spent half
+ * of all cycles waiting for it under 16 KiB random writes).  A stripe goes to
+ * lane rk_stripe_lane() (stripe number % nr_lanes) of its CPU's group;
+ * worker j is woken for lane j and takes from lane (j % nr_lanes) first,
+ * then from the others.
+ *
+ * lane->lock protects the lane's lists, its stripes_cnt, and sh->lane and
+ * STRIPE_ON_LANE of the stripes on them.  It is a leaf: taken under
+ * device_lock or a hash lock, never the other way round, interrupts off.
+ */
+struct r5lane {
+	spinlock_t lock;
 	struct list_head handle_list;
 	struct list_head loprio_list;
+	int stripes_cnt;
+} ____cacheline_aligned_in_smp;
+
+struct r5worker_group {
 	struct r5conf *conf;
 	struct r5worker *workers;
-	int stripes_cnt;
+	struct r5lane *lanes;
+	int nr_lanes;
 	int index;		/* in its conf->worker_groups array */
 };
 
@@ -1046,9 +1072,13 @@ struct r5conf {
 	spinlock_t		row_wctx_lock;
 	struct list_head	row_wctx_free;		/* idle contexts */
 	int			row_wctx_nr;		/* contexts built */
+	int			row_wctx_used;		/* contexts promised: reserved or in use */
+	struct list_head	row_wctx_waiters;	/* raidkm_row_wctx_reserve, in arrival order */
 	atomic64_t		row_write_done;		/* rows written as one request per member */
 	atomic64_t		row_write_busy;		/* a stripe of the row in use: stripe cache */
 	atomic64_t		row_write_nobuf;	/* no context to spare: stripe cache */
+	atomic64_t		row_write_waited;	/* waited for a context (row_write_wait_ms) */
+	atomic64_t		row_write_wait_timeouts; /* ... and gave up: stripe cache */
 	atomic64_t		row_write_declined;	/* bio not eligible: stripe cache */
 	atomic64_t		row_write_errors;	/* member writes that failed */
 	atomic64_t		row_write_degraded;	/* rows written with a member gone */
@@ -1269,6 +1299,10 @@ struct r5conf {
 
 	struct llist_head	released_stripes;
 	wait_queue_head_t	wait_for_quiescent;
+	/* R5_Overlap waits sleep on the array, not on the stripe they no longer
+	 * hold (raidkm_overlap_woke): bumped by every clear of the bit */
+	atomic_t		overlap_seq;
+	wait_queue_head_t	wait_for_overlap;
 	wait_queue_head_t	wait_for_stripe;
 	wait_queue_head_t	wait_for_reshape;
 	unsigned long		cache_state;
@@ -1861,5 +1895,8 @@ static inline void rk_ro_ack_pending(struct mddev *mddev)
 /* every lookup, in every object that includes this after md.h, goes
  * through the lock above; every new bad block through rk_set_badblocks */
 #pragma GCC poison rdev_has_badblock is_badblock rdev_set_badblocks
+
+/* after a clear of R5_Overlap that found it set (raid_km.c) */
+void raidkm_overlap_woke(struct r5conf *conf);
 
 #endif

@@ -22,9 +22,10 @@
 #       degraded (write_degraded moves) and read back right; they decline
 #       while a spare is being recovered; the rebuild leaves a consistent
 #       array with its row boundary unchanged.
-#   T6  a minimal rk_row_write_depth under many writers: most rows find no context
-#       and go to the stripe cache (write_nobuf moves); fio's own verify
-#       passes.
+#   T6  a minimal rk_row_write_depth under many writers: rows that find no
+#       context wait for one (write_waited moves, write_nobuf does not); with
+#       row_write_wait_ms=0 they go to the stripe cache instead (write_nobuf
+#       moves); fio's own verify passes both ways.
 #   T7  a scrub running while row writes are issued: row writes stand aside
 #       for the pass, and the parity is consistent afterwards.
 #   T8  m=3 (Vandermonde) and m=4 (Cauchy) generators, and the parity-last
@@ -117,13 +118,13 @@ qlim()   { cat "/sys/block/$MDNAME/queue/$1"; }
 ROWB=0	# bytes per row, set by setup
 
 # auto_depth <k> <m>: what default_row_write_depth=-1 gives a k+m array of
-# CHUNK_KB chunks -- 256 MiB of row data, at least 64 rows, at most 256 MiB
-# of parity buffers and 1024 rows (raidkm_row_write_depth_auto)
+# CHUNK_KB chunks -- 8 MiB queued per member, 64 to 256 rows, at most 256 MiB
+# of parity buffers (raidkm_row_write_depth_auto; k does not count)
 auto_depth() {
 	local c=$(( CHUNK_KB * 1024 )) d p
-	d=$(( (256 << 20) / (c * $1) )); [ "$d" -lt 64 ] && d=64
+	d=$(( (8 << 20) / c )); [ "$d" -lt 64 ] && d=64; [ "$d" -gt 256 ] && d=256
 	p=$(( (256 << 20) / (c * $2) )); [ "$p" -lt "$d" ] && d=$p
-	[ "$d" -lt 1 ] && d=1; [ "$d" -gt 1024 ] && d=1024
+	[ "$d" -lt 1 ] && d=1
 	echo "$d"
 }
 # depth_is_auto: the module was loaded with the auto depth
@@ -343,19 +344,33 @@ if [ "$TDEPTH" -lt 1 ]; then
 else
 echo "=== T6: rk_row_write_depth=$TDEPTH under 4 writers x QD8 ==="
 knob rk_row_write_depth "$TDEPTH"
-NB0=$(row_stat write_nobuf); D0=$(row_stat write_done)
-if sudo fio --output="$RK_TMP/t6.fio" --filename="$MD" --direct=1 --ioengine=libaio \
-	--name=v --rw=write --bs=1M --iodepth=8 --numjobs=4 --size=24M \
-	--offset_increment=24M --verify=crc32c --verify_fatal=1 --group_reporting \
-	>/dev/null 2>&1; then
-	rk_pass "T6: fio write+verify clean"
-else
-	rk_fail "T6: fio verify FAILED (see $RK_TMP/t6.fio)"
+WAITP=/sys/module/raidkm/parameters/row_write_wait_ms
+# t6_fio <tag> <offset>: 4 writers x QD8 of 1 MiB with fio's verify
+t6_fio() {
+	sudo fio --output="$RK_TMP/t6-$1.fio" --filename="$MD" --direct=1 --ioengine=libaio \
+		--name=v --rw=write --bs=1M --iodepth=8 --numjobs=4 --size=24M \
+		--offset="$2" --offset_increment=24M --verify=crc32c --verify_fatal=1 --group_reporting \
+		>/dev/null 2>&1 && rk_pass "T6[$1]: fio write+verify clean" \
+		|| rk_fail "T6[$1]: fio verify FAILED (see $RK_TMP/t6-$1.fio)"
+}
+if [ -f "$WAITP" ]; then
+	W0=$(cat "$WAITP")
+	[ "$W0" -gt 0 ] || echo 5000 | sudo tee "$WAITP" >/dev/null
+	NB0=$(row_stat write_nobuf); D0=$(row_stat write_done); WT0=$(row_stat write_waited)
+	t6_fio wait 0
+	NB1=$(row_stat write_nobuf); D1=$(row_stat write_done); WT1=$(row_stat write_waited)
+	[ "$((WT1 - WT0))" -gt 0 ] && [ "$((NB1 - NB0))" = 0 ] && [ "$((D1 - D0))" -gt 0 ] \
+		&& rk_pass "T6[wait]: rows waited for a context ($((D1 - D0)) row path, $((WT1 - WT0)) waited, none to the stripe cache)" \
+		|| rk_fail "T6[wait]: expected waits and no stripe cache (done +$((D1 - D0)), waited +$((WT1 - WT0)), nobuf +$((NB1 - NB0)))"
+	echo 0 | sudo tee "$WAITP" >/dev/null
 fi
+NB0=$(row_stat write_nobuf); D0=$(row_stat write_done)
+t6_fio nowait 0
 NB1=$(row_stat write_nobuf); D1=$(row_stat write_done)
 [ "$((NB1 - NB0))" -gt 0 ] && [ "$((D1 - D0))" -gt 0 ] \
-	&& rk_pass "T6: rows shared out ($((D1 - D0)) row path, $((NB1 - NB0)) without a context -> stripe cache)" \
-	|| rk_fail "T6: expected both paths (done +$((D1 - D0)), nobuf +$((NB1 - NB0)))"
+	&& rk_pass "T6[nowait]: rows shared out ($((D1 - D0)) row path, $((NB1 - NB0)) without a context -> stripe cache)" \
+	|| rk_fail "T6[nowait]: expected both paths (done +$((D1 - D0)), nobuf +$((NB1 - NB0)))"
+[ -f "$WAITP" ] && echo "$W0" | sudo tee "$WAITP" >/dev/null
 fi
 if depth_is_auto; then	# 0 hands it back to the auto depth (and a reshape)
 	knob rk_row_write_depth 0

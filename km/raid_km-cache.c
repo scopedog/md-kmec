@@ -2828,7 +2828,7 @@ void r5c_finish_stripe_write_out(struct r5conf *conf,
 	for (i = sh->disks; i--; ) {
 		clear_bit(R5_InJournal, &sh->dev[i].flags);
 		if (test_and_clear_bit(R5_Overlap, &sh->dev[i].flags))
-			wake_up_bit(&sh->dev[i].flags, R5_Overlap);
+			raidkm_overlap_woke(sh->raid_conf);
 	}
 
 	/*
