@@ -31,8 +31,12 @@
 #   G7  a stripe_cache_size write that is refused (16: too small) changes
 #       nothing: the growth limit stays
 #   G8  a check through the stripe cache (rk_row_sync=0) and no other I/O:
-#       its window takes heads without waiting (R5_GAS_NOBLOCK) and must not
-#       grow the cache in batches (stock's one at a time may add a few)
+#       neither its window nor its wait for a head (R5_GAS_NOGROW) grows the
+#       cache, in batches or one at a time (a few heads of slack)
+#   G9  the same check while 8 x QD64 writers wait for heads of a small cache
+#       (256): a check that waits beside them must not spin on its hash lock
+#       (it did when it left R5_INACTIVE_BLOCKED set on waking); the check
+#       ends, fio verifies, no lockup or splat
 #
 # Skipped (exit 77) without fio or its libaio engine, or on a module without
 # rk_stripe_cache_max.
@@ -170,13 +174,35 @@ if [ -w "$SYS/rk_row_sync" ]; then
 	kill "$sampler" 2>/dev/null; wait "$sampler" 2>/dev/null
 	peak=$(sort -n "$f" | tail -1)
 	rk_log "check through the stripe cache: allocated $a, up to $peak"
-	if [ "${peak:-0}" -lt $((a + RAIDKM_GROW_BATCH)) ]; then
-		rk_pass "G8: a check does not grow the cache in batches ($a -> $peak)"
+	if [ "${peak:-0}" -le $((a + 4)) ]; then
+		rk_pass "G8: a check does not grow the cache ($a -> $peak)"
 	else
 		rk_fail "G8: a check grew the cache $a -> $peak"
 	fi
 else
 	rk_log "G8: no rk_row_sync on this module"
+fi
+
+# ---- G9 --------------------------------------------------------------------------
+if [ -w "$SYS/rk_row_sync" ]; then
+	echo 0 > "$SYS/rk_row_sync"
+	echo 256 > "$SYS/stripe_cache_size"
+	rk_dmesg_clear
+	echo check > "$SYS/sync_action"
+	load --runtime="$SECS" --time_based --verify=crc32c --do_verify=1 \
+		--verify_fatal=1 > /dev/null
+	vrc=$?
+	act=$(cat "$SYS/sync_action")
+	for _ in $(seq 600); do
+		act=$(cat "$SYS/sync_action"); [ "$act" = idle ] && break; sleep 0.5
+	done
+	if [ "$vrc" = 0 ] && [ "$act" = idle ] && rk_dmesg_clean; then
+		rk_pass "G9: a check beside writers waiting for heads ends, fio verify clean"
+	else
+		rk_fail "G9: fio rc $vrc, sync_action $act, dmesg: $(dmesg | grep -m1 -iE 'lockup|stall|WARN|BUG|call trace')"
+	fi
+else
+	rk_log "G9: no rk_row_sync on this module"
 fi
 
 rk_summary

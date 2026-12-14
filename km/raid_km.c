@@ -211,6 +211,21 @@ MODULE_PARM_DESC(stripe_lanes,
 		 "Stripe lanes (locks) per worker group for new arrays and group_thread_cnt changes (0 = auto: one per worker; at most the workers per group).");
 
 /*
+ * 2^stripe_lanes_shift neighbouring stripes share a lane, so one worker
+ * handles a small write's stripes together and its plug merges their
+ * member bios: a 16 KiB write on a 64 KiB chunk sends 6 member I/Os of
+ * 16 KiB instead of 24 of 4 KiB (4+2 on RAM members, 16 KiB and 64 KiB
+ * random writes: 1.06-1.18x at the same CPU on two hosts; 4 KiB writes
+ * 0.96-1.01x).
+ * Read when a stripe goes onto a lane, so a change applies to the next
+ * stripes.
+ */
+static unsigned int stripe_lanes_shift = 2;
+module_param(stripe_lanes_shift, uint, 0644);
+MODULE_PARM_DESC(stripe_lanes_shift,
+		 "2^N neighbouring stripes share a stripe lane (0..10; default 2: 16 KiB).");
+
+/*
  * Starting stripe cache.  The cache grows on demand, but only through a narrow
  * window in raid5_get_active_stripe(): once one request is waiting for a
  * stripe (R5_INACTIVE_BLOCKED), later requests skip the allocation attempt that
@@ -545,12 +560,15 @@ static inline int stripe_hash_locks_hash(struct r5conf *conf, sector_t sect,
  * The lane of @sh among @nr_lanes: the hash lock's key before it is cut to
  * NR_STRIPE_HASH_LOCKS, so any lane count gets an even share (32 hash
  * locks over 24 lanes would give 8 lanes twice the stripes, and lanes past
- * 32 none).  Read once, when @sh goes onto a lane (sh->lane after that).
+ * 32 none), in units of 2^stripe_lanes_shift stripes.  Read once, when @sh
+ * goes onto a lane (sh->lane after that).
  */
 static inline int rk_stripe_lane(struct r5conf *conf, struct stripe_head *sh,
 				 int nr_lanes)
 {
-	unsigned long key = (unsigned long)(sh->sector >> RAID5_STRIPE_SHIFT(conf)) +
+	unsigned int shift = min(READ_ONCE(stripe_lanes_shift), 10U);
+	unsigned long key = (unsigned long)(sh->sector >>
+					    (RAID5_STRIPE_SHIFT(conf) + shift)) +
 			    (unsigned long)sh->dcl_group * 7919;
 
 	return key % nr_lanes;
@@ -1403,7 +1421,12 @@ static void __release_stripe(struct r5conf *conf, struct stripe_head *sh,
  * waiters sleep until fewer than 3/4 of the cache is active and do not ask
  * again, so each release that finds them waiting wakes raid5d too.  Only a
  * request that waits counts: a lookup that may fail (R5_GAS_NOBLOCK:
- * readahead, the resync window, row claims) never grows the cache.  The
+ * readahead, the resync window, row claims) never grows the cache in
+ * batches, and a resync or check grows it not at all (R5_GAS_NOGROW, on
+ * its window and on its wait: the window fills the cache by design, so one
+ * hash list running dry is no sign of starved requests, and a check on an
+ * idle array grew the cache in batches, and one head at a time through
+ * R5_ALLOC_MORE).  The
  * shrinker gives the growth back down to min_nr_stripes under memory
  * pressure, and a failed allocation or a shrink holds the growth off for
  * RAIDKM_STRIPE_CACHE_HOLD, so the two do not fight.  A stripe_cache_size
@@ -2347,14 +2370,24 @@ struct stripe_head *raid5_get_active_stripe(struct r5conf *conf,
 				break;
 			}
 
-			if (!test_bit(R5_DID_ALLOC, &conf->cache_state))
+			if (!(flags & R5_GAS_NOGROW) &&
+			    !test_bit(R5_DID_ALLOC, &conf->cache_state))
 				set_bit(R5_ALLOC_MORE, &conf->cache_state);
 		}
 		if (flags & R5_GAS_NOBLOCK)
 			break;
 
-		/* the first request to wait: an auto-sized cache grows now */
-		if (!test_and_set_bit(R5_INACTIVE_BLOCKED, &conf->cache_state) &&
+		/*
+		 * The first request to wait: an auto-sized cache grows now.
+		 * A background sync waits without setting the flag (and asks
+		 * for no head above), as stock md waits while it is clear: for
+		 * a free head on this hash.  Like every waiter it clears the
+		 * flag on waking: left set, the loop would skip
+		 * get_free_stripe() while the wait condition already holds,
+		 * and spin under the hash lock.
+		 */
+		if (!(flags & R5_GAS_NOGROW) &&
+		    !test_and_set_bit(R5_INACTIVE_BLOCKED, &conf->cache_state) &&
 		    raidkm_cache_starved(conf))
 			md_wakeup_thread(conf->mddev->thread);
 		r5l_wake_reclaim(conf->log, 0);
@@ -19380,8 +19413,50 @@ static struct bio *raidkm_row_read(struct mddev *mddev, struct bio *raid_bio)
  * handle_list.
  */
 /*
+ * The lane of @wg other than @own with the most stripes queued, @own if none
+ * has any.  The counts are read without the lane locks: a stale one only
+ * picks a worse lane for one batch.  Workers look here once their own lane
+ * is empty: the extra workers woken are the lowest-numbered idle ones, so a
+ * fixed scan from a worker's own lane up left the last lanes almost without
+ * help (4+2, 16 lanes, 4 KiB random writes: lane 15 held 350-450 stripes
+ * and the others 0-80, the free lists of its hashes ran dry and their
+ * requests woke on every release to fight over one hash lock; p99 14.7 ms,
+ * 2.2 ms with the longest lane helped, same IOPS).
+ */
+static int rk_lane_longest(struct r5worker_group *wg, int own)
+{
+	int k, best = own, most = 0;
+
+	for (k = 0; k < wg->nr_lanes; k++) {
+		int c = READ_ONCE(wg->lanes[k].stripes_cnt);
+
+		if (k != own && c > most) {
+			most = c;
+			best = k;
+		}
+	}
+	return best;
+}
+
+/* @lane LOCKED if the list asked for has a stripe, else NULL */
+static struct r5lane *rk_lane_try(struct r5lane *lane, bool loprio)
+{
+	struct list_head *l = loprio ? &lane->loprio_list : &lane->handle_list;
+
+	if (list_empty(l))
+		return NULL;
+	spin_lock(&lane->lock);
+	if (!list_empty(l))
+		return lane;
+	spin_unlock(&lane->lock);
+	return NULL;
+}
+
+/*
  * The first lane of @group (ANY_GROUP: of any group) with a stripe on the
- * list asked for, from lane @start on, returned LOCKED; NULL if none.
+ * list asked for, returned LOCKED; NULL if none.  Lane @start (a worker's
+ * own, taken modulo the group's lanes) first, then the longest, then on
+ * from there.
  */
 static struct r5lane *rk_lane_first(struct r5conf *conf, int group,
 				    int start, bool loprio)
@@ -19392,19 +19467,17 @@ static struct r5lane *rk_lane_first(struct r5conf *conf, int group,
 	g1 = group == ANY_GROUP ? conf->group_cnt : group + 1;
 	for (; g < g1; g++) {
 		struct r5worker_group *wg = conf->worker_groups + g;
+		int own = start % wg->nr_lanes, first;
+		struct r5lane *lane = rk_lane_try(wg->lanes + own, loprio);
 
+		if (lane)
+			return lane;
+		first = rk_lane_longest(wg, own);
 		for (k = 0; k < wg->nr_lanes; k++) {
-			struct r5lane *lane = wg->lanes +
-					      (start + k) % wg->nr_lanes;
-			struct list_head *l = loprio ? &lane->loprio_list :
-						       &lane->handle_list;
-
-			if (list_empty(l))
-				continue;
-			spin_lock(&lane->lock);
-			if (!list_empty(l))
+			lane = rk_lane_try(wg->lanes +
+					   (first + k) % wg->nr_lanes, loprio);
+			if (lane)
 				return lane;
-			spin_unlock(&lane->lock);
 		}
 	}
 	return NULL;
@@ -19497,38 +19570,50 @@ again:
 	return sh;
 }
 
+/* move stripes from @lane into @batch until it holds MAX_STRIPE_BATCH */
+static int rk_lane_take(struct r5lane *lane, struct stripe_head **batch, int n)
+{
+	if (list_empty(&lane->handle_list))
+		return n;
+	spin_lock_irq(&lane->lock);
+	while (n < MAX_STRIPE_BATCH && !list_empty(&lane->handle_list)) {
+		struct stripe_head *sh;
+
+		sh = list_first_entry(&lane->handle_list, struct stripe_head,
+				      lru);
+		rk_lane_take_ref(sh);
+		batch[n++] = sh;
+	}
+	spin_unlock_irq(&lane->lock);
+	return n;
+}
+
 /*
- * A worker's batch straight from its group's lanes, its own lane first,
- * without device_lock.  -1: device_lock must choose (__get_priority_stripe):
- * held stripes wait (hold_list, its bypass count), or a journal (low
- * priority lists).  A stripe put on hold_list after the look waits for the
- * next batch.
+ * A worker's batch straight from its group's lanes, without device_lock:
+ * its own lane first, then the longest one (rk_lane_longest), then on from
+ * there.
+ *
+ * -1: device_lock must choose (__get_priority_stripe): held stripes wait
+ * (hold_list, its bypass count), or a journal (low priority lists).  A
+ * stripe put on hold_list after the look waits for the next batch.
  */
 static int rk_lane_dequeue(struct r5conf *conf, struct r5worker *worker,
 			   struct stripe_head **batch)
 {
 	struct r5worker_group *wg = worker->group;
-	int start = worker - wg->workers;
-	int k, n = 0;
+	/* fewer lanes than workers (stripe_lanes): workers share them */
+	int own = (worker - wg->workers) % wg->nr_lanes;
+	int k, n, start;
 
 	if (conf->log || !list_empty_careful(&conf->hold_list))
 		return -1;
-	for (k = 0; k < wg->nr_lanes && n < MAX_STRIPE_BATCH; k++) {
-		struct r5lane *lane = wg->lanes + (start + k) % wg->nr_lanes;
-
-		if (list_empty(&lane->handle_list))
-			continue;
-		spin_lock_irq(&lane->lock);
-		while (n < MAX_STRIPE_BATCH && !list_empty(&lane->handle_list)) {
-			struct stripe_head *sh;
-
-			sh = list_first_entry(&lane->handle_list,
-					      struct stripe_head, lru);
-			rk_lane_take_ref(sh);
-			batch[n++] = sh;
-		}
-		spin_unlock_irq(&lane->lock);
-	}
+	n = rk_lane_take(wg->lanes + own, batch, 0);
+	if (n == MAX_STRIPE_BATCH)
+		return n;
+	start = rk_lane_longest(wg, own);
+	for (k = 0; k < wg->nr_lanes && n < MAX_STRIPE_BATCH; k++)
+		n = rk_lane_take(wg->lanes + (start + k) % wg->nr_lanes,
+				 batch, n);
 	return n;
 }
 
@@ -22759,7 +22844,7 @@ static sector_t raidkm_dcl_populate_request(struct mddev *mddev,
 	if (!raidkm_dcl_pop_admit(conf, sector_nr, sector_nr))
 		return 0;
 	sh = raid5_get_active_stripe(conf, NULL, sector_nr,
-				     root / (int)ge->g, 0);
+				     root / (int)ge->g, R5_GAS_NOGROW);
 	set_bit(STRIPE_SYNC_REQUESTED, &sh->state);
 	set_bit(STRIPE_HANDLE, &sh->state);
 	raid5_release_stripe(sh);
@@ -24148,9 +24233,11 @@ static sector_t raid5_sync_request(struct mddev *mddev, sector_t sector_nr,
 	}
 
 	/* First stripe: block if stripe cache is full, then throttle. */
-	sh = raid5_get_active_stripe(conf, NULL, sector_nr, 0, R5_GAS_NOBLOCK);
+	sh = raid5_get_active_stripe(conf, NULL, sector_nr, 0,
+				     R5_GAS_NOBLOCK | R5_GAS_NOGROW);
 	if (sh == NULL) {
-		sh = raid5_get_active_stripe(conf, NULL, sector_nr, 0, 0);
+		sh = raid5_get_active_stripe(conf, NULL, sector_nr, 0,
+					     R5_GAS_NOGROW);
 		schedule_timeout_uninterruptible(1);
 	}
 
@@ -24184,7 +24271,7 @@ static sector_t raid5_sync_request(struct mddev *mddev, sector_t sector_nr,
 			raidkm_recovery_active_add(mddev,
 						   RAID5_STRIPE_SECTORS(conf));
 			sh = raid5_get_active_stripe(conf, NULL, sector_nr,
-						     grp, 0);
+						     grp, R5_GAS_NOGROW);
 			set_bit(STRIPE_SYNC_REQUESTED, &sh->state);
 			set_bit(STRIPE_HANDLE, &sh->state);
 			raid5_release_stripe(sh);
@@ -24231,7 +24318,7 @@ static sector_t raid5_sync_request(struct mddev *mddev, sector_t sector_nr,
 		    conf->max_nr_stripes / RAID5_SYNC_HWMARK)
 			break;
 		sh = raid5_get_active_stripe(conf, NULL, win_sector, 0,
-					     R5_GAS_NOBLOCK);
+					     R5_GAS_NOBLOCK | R5_GAS_NOGROW);
 		if (!sh)
 			break;
 		/*
@@ -25700,6 +25787,60 @@ static struct md_sysfs_entry
 raidkm_stripe_cache_max_entry = __ATTR(rk_stripe_cache_max, S_IRUGO,
 				       raidkm_stripe_cache_max_show, NULL);
 
+/*
+ * "lanes <g>: <stripes queued per lane>" per worker group, "free <free
+ * stripe heads per hash list>", "active <n>": a lane that falls behind
+ * drains the free lists of its hashes, and their requests wait while the
+ * cache as a whole has room.  Counts each free list under its hash lock,
+ * which holds off the requests on that hash for the walk: root only.
+ * mddev_lock: the worker groups are swapped (and the old ones freed) only
+ * under it (raid5_store_group_thread_cnt).
+ */
+static ssize_t
+raidkm_lane_stats_show(struct mddev *mddev, char *page)
+{
+	struct r5conf *conf;
+	ssize_t ret = 0;
+	int g, i, err;
+
+	err = mddev_lock(mddev);
+	if (err)
+		return err;
+	conf = mddev->private;
+	if (conf) {
+		for (g = 0; conf->worker_groups && g < conf->group_cnt; g++) {
+			struct r5worker_group *wg = conf->worker_groups + g;
+
+			ret += scnprintf(page + ret, PAGE_SIZE - ret,
+					 "lanes %d:", g);
+			for (i = 0; i < wg->nr_lanes; i++)
+				ret += scnprintf(page + ret, PAGE_SIZE - ret,
+						 " %d",
+						 READ_ONCE(wg->lanes[i].stripes_cnt));
+			ret += scnprintf(page + ret, PAGE_SIZE - ret, "\n");
+		}
+		ret += scnprintf(page + ret, PAGE_SIZE - ret, "free");
+		for (i = 0; i < NR_STRIPE_HASH_LOCKS; i++) {
+			struct list_head *l;
+			int n = 0;
+
+			spin_lock_irq(conf->hash_locks + i);
+			list_for_each(l, conf->inactive_list + i)
+				n++;
+			spin_unlock_irq(conf->hash_locks + i);
+			ret += scnprintf(page + ret, PAGE_SIZE - ret, " %d", n);
+		}
+		ret += scnprintf(page + ret, PAGE_SIZE - ret, "\nactive %d\n",
+				 atomic_read(&conf->active_stripes));
+	}
+	mddev_unlock(mddev);
+	return ret;
+}
+
+static struct md_sysfs_entry
+raidkm_lane_stats_entry = __ATTR(rk_lane_stats, S_IRUSR,
+				 raidkm_lane_stats_show, NULL);
+
 static ssize_t
 healed_blocks_show(struct mddev *mddev, char *page)
 {
@@ -27030,6 +27171,7 @@ static struct attribute *raid5_attrs[] =  {
 	&raid5_stripecache_size.attr,
 	&raid5_stripecache_active.attr,
 	&raidkm_stripe_cache_max_entry.attr,
+	&raidkm_lane_stats_entry.attr,
 	&raid5_healed_blocks.attr,
 	&raid5_preread_bypass_threshold.attr,
 	&raid5_group_thread_cnt.attr,
@@ -28592,7 +28734,7 @@ int raidkm_il_list(struct r5conf *conf)
 	int n = conf->raid_disks, m = conf->m, k = n - m, i, g, dd, ret = 0;
 	unsigned int ss = RAID5_STRIPE_SECTORS(conf), sectors;
 	unsigned long e = 0, listed = 0, stripes = 0, settled = 0, serr = 0;
-	DEFINE_XARRAY(done);		/* stripes settled (by member sector) */
+	struct xarray done;		/* stripes settled (by member sector) */
 	int map[RAIDKM_MAX_STRIPE_DISKS];
 	struct stripe_head *sh;
 	bool miss[RAIDKM_MAX_STRIPE_DISKS] = { };
@@ -28605,6 +28747,8 @@ int raidkm_il_list(struct r5conf *conf)
 
 	if (n > RAIDKM_MAX_STRIPE_DISKS)
 		return -EINVAL;
+	/* xa_init, not DEFINE_XARRAY: on the stack its lock needs a lockdep key */
+	xa_init(&done);
 	bitmap_zero(mbits, RK_LOST_MAXDISKS);
 	for (i = 0; i < n; i++) {
 		miss[i] = rk_il_missing(conf, i);

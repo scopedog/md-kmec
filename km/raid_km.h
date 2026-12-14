@@ -1756,6 +1756,9 @@ struct stripe_request_ctx;
 #define R5_GAS_NOBLOCK		(1 << 1)
 /* do not block waiting for quiesce to be released */
 #define R5_GAS_NOQUIESCE	(1 << 2)
+/* background sync: its lookups and waits never make the stripe cache
+ * grow (no R5_ALLOC_MORE, no R5_INACTIVE_BLOCKED): only requests count */
+#define R5_GAS_NOGROW		(1 << 3)
 struct stripe_head *raid5_get_active_stripe(struct r5conf *conf,
 		struct stripe_request_ctx *ctx, sector_t sector,
 		int dcl_group, unsigned int flags);
