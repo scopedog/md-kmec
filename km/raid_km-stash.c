@@ -1555,6 +1555,62 @@ bool raidkm_stash_stripe_live(struct r5conf *conf, sector_t sector)
 	return v && xa_to_value(v) >= READ_ONCE(st->floor_disk);
 }
 
+/* TEST/A-B: hash the old blocks of every RMW, recorded or not (the old cost) */
+static bool stash_old_always;
+module_param(stash_old_always, bool, 0644);
+MODULE_PARM_DESC(stash_old_always,
+		 "TESTING: hash the old blocks of every RMW, also of writes that go with no record (default N)");
+
+static bool rk_bios_meta(struct r5conf *conf, struct r5dev *dev,
+			 struct bio *bi)
+{
+	for (; bi && bi->bi_iter.bi_sector <
+		     dev->sector + RAID5_STRIPE_SECTORS(conf);
+	     bi = r5_next_bio(conf, bi, dev->sector))
+		if (bi->bi_opf & REQ_META)
+			return true;
+	return false;
+}
+
+/*
+ * Does an RMW of this stripe need the old hashes (raidkm_stash_note_old)?
+ * Only its record carries them, and with stash-meta most small writes go
+ * with no record (raidkm_stash_write_stripe: not metadata, a row the map
+ * does not mark, no live record): hashing their old blocks was most of
+ * the stash-meta small-write cost.  True whenever a record may follow.
+ * The answer can turn after it is taken -- the row is marked, a metadata
+ * bio joins the pass -- and the record then goes without old hashes:
+ * recovery reads such entries as it reads an RCW's ("old because not new",
+ * a column to spare for the check), less often solved, never wrong.
+ *
+ * !bios: at read completion, which may run in an interrupt and so cannot
+ * take stripe_lock (handle_stripe takes it with interrupts on) to walk the
+ * bios: a metadata write is not seen there, and raidkm_stash_note_old
+ * (bios, in the md worker) hashes its blocks itself.
+ */
+bool raidkm_stash_wants_old(struct r5conf *conf, struct stripe_head *sh,
+			    bool bios)
+{
+	struct raidkm_stash *st = conf->stash;
+	unsigned long flags;
+	bool meta = false;
+	int i;
+
+	if (!st || READ_ONCE(stash_old_always) || rk_stash_rec(st) ||
+	    sh->stash_st || !rk_stash_meta_only(st) ||
+	    rk_smap_test(st, div_u64(sh->sector, conf->chunk_sectors)) ||
+	    raidkm_stash_stripe_live(conf, sh->sector))
+		return true;
+	if (!bios)
+		return false;
+	spin_lock_irqsave(&sh->stripe_lock, flags);
+	for (i = 0; i < sh->disks && !meta; i++)
+		meta = rk_bios_meta(conf, &sh->dev[i], sh->dev[i].towrite) ||
+		       rk_bios_meta(conf, &sh->dev[i], sh->dev[i].written);
+	spin_unlock_irqrestore(&sh->stripe_lock, flags);
+	return meta;
+}
+
 /* ---- the write side ----------------------------------------------------- */
 
 bool raidkm_stash_row_live(struct r5conf *conf, u64 row)
@@ -4453,7 +4509,7 @@ ssize_t raidkm_stash_show(struct r5conf *conf, char *page)
 	if (!st)
 		return sprintf(page, "off\n");
 	n = sprintf(page,
-		       "scope %s pending %d next_rseq %llu floor_disk %llu stripes %lld forced %lld ios %lld no_space_waits %lld flushes %lld found %lld applied_new %lld applied_old %lld unsolved %lld ignored %lld map %s rpb %u map_bits %lld map_writes %lld map_stashed %lld rec %d rec_only %lld row_recs %lld torn %lld rows_whole %lld rows_torn %lld ext %d gc %d applied_mixed %lld intents %lld intent_torn %lld two_phase %d pf_data_only %d ack_early %d late_b %lld b_retries %lld old_pre %lld old_pre_bad %lld rescued %lld rrow_waits %lld preflushes %lld\n",
+		       "scope %s pending %d next_rseq %llu floor_disk %llu stripes %lld forced %lld ios %lld no_space_waits %lld flushes %lld found %lld applied_new %lld applied_old %lld unsolved %lld ignored %lld map %s rpb %u map_bits %lld map_writes %lld map_stashed %lld rec %d rec_only %lld row_recs %lld torn %lld rows_whole %lld rows_torn %lld ext %d gc %d applied_mixed %lld intents %lld intent_torn %lld two_phase %d pf_data_only %d ack_early %d late_b %lld b_retries %lld old_pre %lld old_pre_bad %lld old_skip %lld rescued %lld rrow_waits %lld preflushes %lld\n",
 		       rk_stash_meta_only(st) ? "meta" : "all",
 		       READ_ONCE(st->pending), st->next_rseq,
 		       READ_ONCE(st->floor_disk),
@@ -4485,6 +4541,7 @@ ssize_t raidkm_stash_show(struct r5conf *conf, char *page)
 		       atomic64_read(&st->b_retries),
 		       atomic64_read(&st->old_pre),
 		       atomic64_read(&st->old_pre_bad),
+		       atomic64_read(&st->old_skip),
 		       atomic64_read(&st->rescued),
 		       atomic64_read(&st->rrow_waits),
 		       atomic64_read(&st->preflushes));

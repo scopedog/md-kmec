@@ -6,7 +6,8 @@
 # Map (first match wins):
 #   *.el9_8*            -> rhel98      RHEL/Rocky 9.8 builtin md (9.8 moved struct mddev)
 #   *.el9*              -> rhel9       RHEL/Rocky 9.x builtin md (5.14-el9, 6.12 backport)
-#   *.el*               -> rhel10      RHEL/Rocky 10.x builtin md
+#   *.el10_2*           -> rhel102     RHEL/Rocky 10.2 builtin md (its own headers: md-rhel102/)
+#   *.el*               -> rhel10      RHEL/Rocky 10.3 builtin md (the mdraid fork's md/)
 #   7.0.0-<abi>-<flavour> -> ubuntu2604 Ubuntu 26.04 kernel 7.0 (builtin md), the
 #                          flavours whose md layout was checked against their BTF
 #                          (md-ubuntu2604/README): UBUNTU2604_FLAVOURS below
@@ -63,6 +64,7 @@ is_ubuntu2604() {
 case "$kver" in
 	*.el9_8*)	echo rhel98; exit 0 ;;
 	*.el9*)		echo rhel9; exit 0 ;;
+	*.el10_2*)	echo rhel102; exit 0 ;;
 	*.el*)		echo rhel10; exit 0 ;;
 esac
 if is_ubuntu2604 "$kver"; then

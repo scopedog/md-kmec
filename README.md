@@ -1147,6 +1147,7 @@ md-kmec/
 │   └── compat-vanilla.h # mainline-kernel shim
 ├── md-rhel9/            # vendored RHEL 9.x md headers (ABI matches in-kernel md-mod)
 ├── md-rhel98/           # vendored RHEL 9.8 md headers
+├── md-rhel102/          # vendored RHEL 10.2 md headers
 ├── md-ubuntu2604/       # vendored Ubuntu 26.04 (7.0.0-43) md headers
 ├── md-vanilla/          # vendored mainline md headers
 ├── tools/
@@ -1257,7 +1258,8 @@ kernel's personality API (`register_md_submodule` etc.) unchanged:
 
 | `TARGET`  | Selected when     | md headers   | Notes |
 |-----------|-------------------|--------------|-------|
-| `rhel10`  | `.el10` release   | built mdraid tree | flat `md_personality` with `.level` |
+| `rhel10`  | `.el10` release (10.3) | built mdraid tree | the fork's md core is 10.3's |
+| `rhel102` | `.el10_2` release | `md-rhel102/` | the 10.2 kernel's own headers: 10.3 moved `struct bitmap_operations` (the ABI check pins it for both); the umbrella builds only isa-l from the fork there |
 | `rhel9`   | `.el9` release    | `md-rhel9/` (9.7 and earlier), `md-rhel98/` on a `.el9_8` release | `md_submodule_head`-style personality (level comes from `head.id`); 9.8 moved `struct mddev`, so 9.8 gets its own headers and `compat-rhel98.h` |
 | `rhel98`  | `.el9_8` release, or forced | `md-rhel98/` | forced for a 9.8-based kernel whose release does not say `.el9_8` (CentOS Stream 9, a local build) |
 | `ubuntu2604` | `7.0.0-<abi>-<flavour>` for the Ubuntu flavours checked against their BTF (generic, aws, azure, azure-fde, gcp, gke, ibm, oracle, vmware, oem, nvidia, nvidia-bos) | `md-ubuntu2604/` | md core is builtin and stock, so the stock 7.0 headers, not the fork's.  Any other 7.x kernel, `realtime` (PREEMPT_RT: another `struct mddev`) included, is refused rather than built against the 6.12 headers |

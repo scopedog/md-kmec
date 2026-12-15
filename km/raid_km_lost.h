@@ -113,6 +113,31 @@ struct raidkm_lost {
 	 * blocks are restored from them */
 	DECLARE_BITMAP(returning, RK_LOST_MAXDISKS);
 	DECLARE_BITMAP(returning_scratch, RK_LOST_MAXDISKS); /* save's own */
+	/* of those, the ones that dropped out with this start's crash
+	 * (fresh when they came back): no write since in a row not yet
+	 * checked, so a block listed for them there is restorable.  The bitmap
+	 * is in memory only: blocks listed after a restart are FINAL (fresh is
+	 * no longer set); blocks listed restorable before it stay restorable
+	 * (saved without RK_LOST_F_FINAL). */
+	DECLARE_BITMAP(fresh_back, RK_LOST_MAXDISKS);
+	/* dropped out with this start's crash, as fresh, but not cleared when
+	 * the member is added (fresh is, at its first add): during a full-list
+	 * give-up it may come back again after leaving again mid-recovery
+	 * (raidkm_lost_member_may_return).  Admission only: what is restored
+	 * still follows fresh / fresh_back.  In memory only. */
+	DECLARE_BITMAP(crash_member, RK_LOST_MAXDISKS);
+	/* a resync was given up because the list was full: a new disk is
+	 * refused, and that resync is not re-armed with a member missing,
+	 * until a whole resync drops dirty_cp (not when the list merely has
+	 * a little room again: the next torn row fills it).  Saved with the
+	 * kept point (RK_LOST_HF_ROOM_GAVEUP), so a restart keeps refusing. */
+	bool			room_gaveup;
+	/* room_gaveup came from disk: fresh is empty after a restart, so the
+	 * member that dropped out with the crash cannot be told from one of
+	 * an earlier crash -- any current member may come back (its blocks
+	 * listed from now on are FINAL: never wrong data, at worst its
+	 * recovery fills the list and stops) */
+	bool			gaveup_loaded;
 	/* per member: the array's event count at the dirty start where it
 	 * was missing but still active in the survivors' superblocks -- it
 	 * dropped out with the crash, so its copy of a restorable block is
@@ -175,6 +200,8 @@ bool raidkm_lost_row_restorable(struct r5conf *conf, u64 row);
 int raidkm_lost_get(struct r5conf *conf, sector_t msect, int member);
 bool raidkm_lost_make_final(struct r5conf *conf, sector_t msect, int member);
 void raidkm_lost_note_returning(struct r5conf *conf, int member, bool back);
+bool raidkm_lost_member_may_return(struct r5conf *conf, struct md_rdev *rdev,
+				   int slot);
 bool raidkm_lost_member_current(struct r5conf *conf, struct md_rdev *rdev,
 				int slot);
 void raidkm_lost_note_missing(struct r5conf *conf, int slot);
@@ -182,7 +209,7 @@ int raidkm_lost_save(struct r5conf *conf);
 void raidkm_lost_verified_all(struct r5conf *conf);
 void raidkm_lost_note_member_added(struct r5conf *conf);
 ssize_t raidkm_lost_show(struct r5conf *conf, char *page);
-int raidkm_lost_sync_skip(struct r5conf *conf, sector_t sector_nr);
+int raidkm_lost_sync_skip(struct r5conf *conf, sector_t sector_nr, bool full);
 void raidkm_lost_note_failure(struct r5conf *conf);
 void raidkm_lost_log_listed(struct r5conf *conf, int epoch,
 			    const unsigned long *miss);

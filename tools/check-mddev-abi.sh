@@ -80,13 +80,20 @@ rhel9)
 	exp_rdev_meta_bdev=
 	exp_bitmap_start_sync=
 	;;
-rhel10)
+rhel10|rhel102)
 	exp_size=2080					# RHEL 10.2 and 10.3 builtin md (10.3 kept it: kABI)
 	mddev_fields="gendisk=120 dm_gendisk=128 level=264 reshape_position=352 \
 	              sync_io_depth=488 normal_io_events=600 recovery_active=608 \
 	              cluster_ops=2040"
 	exp_rdev_meta_bdev=40
-	exp_bitmap_start_sync=				# (not pinned for RHEL)
+	# but not struct bitmap_operations: 10.3 leads it with a submodule head
+	# (vmlinux BTF of 6.12.0-211.67.1.el10_2 and 6.12.0-264.24.1.el10_3), so
+	# 10.3 headers on a 10.2 kernel call the wrong ops (md-rhel102/README)
+	if [ "$abi_target" = rhel102 ]; then
+		exp_bitmap_start_sync=120
+	else
+		exp_bitmap_start_sync=176
+	fi
 	;;
 ubuntu2604)
 	exp_size=1936					# Ubuntu 26.04 builtin md (kernel 7.0)
@@ -168,7 +175,7 @@ fi
 # (e.g. Debian 6.12.90's bitmap rework vs torvalds v6.12.0 added two ops before
 # start_sync), the slot shifts and raidkm jumps to the wrong function -> oops in
 # the bitmap resync.  struct mddev offsets can match while this is broken, so
-# check it explicitly (pinned for the vanilla target).
+# check it explicitly (pinned for vanilla, RHEL 10.2 and 10.3, Ubuntu 26.04).
 if [ -n "$exp_bitmap_start_sync" ]; then
 	bdump=$(pahole -C bitmap_operations $PAHOLE_BTF 2>/dev/null)
 	if [ -n "$bdump" ]; then

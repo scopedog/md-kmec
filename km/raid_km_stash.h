@@ -322,6 +322,7 @@ struct raidkm_stash {
 	atomic64_t		late_b;		/* full records placed after the writes */
 	atomic64_t		old_pre;	/* old hashes taken at read completion, used */
 	atomic64_t		old_pre_bad;	/* TEST verify: such a hash was stale */
+	atomic64_t		old_skip;	/* RMW blocks not hashed: the write goes with no record */
 	atomic_t		n_acked_early;	/* acked early, not yet released */
 	atomic64_t		rrow_waits;	/* stripe writes that waited for a row record's floor */
 	atomic64_t		rescued;	/* idle stripes with bios given one more pass
@@ -423,6 +424,8 @@ bool raidkm_stash_parked(struct r5conf *conf);
 void raidkm_stash_quiesce_kick(struct r5conf *conf);
 bool raidkm_stash_row_live(struct r5conf *conf, u64 row);
 bool raidkm_stash_stripe_live(struct r5conf *conf, sector_t sector);
+bool raidkm_stash_wants_old(struct r5conf *conf, struct stripe_head *sh,
+			    bool bios);
 bool raidkm_stash_hold_data(struct stripe_head *sh);
 bool raidkm_stash_rec_on(struct r5conf *conf);
 struct rk_stash_sst *raidkm_stash_row_record(struct r5conf *conf,

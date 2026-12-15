@@ -1,0 +1,30 @@
+# RHEL 10.2 private md headers (drivers/md/)
+
+EXACT copy of the RHEL 10.2 kernel's drivers/md/ headers, extracted from
+kernel-6.12.0-211.67.1.el10_2.src.rpm (Rocky Linux 10.2 BaseOS source,
+linux-6.12.0-211.67.1.el10_2 tarball).  Same vendoring rule as md-rhel9/,
+md-rhel98/ and md-vanilla/: always the *target kernel's* exact drivers/md/,
+never an approximation.
+
+Why not the mdraid fork's md/: since the fork moved to the RHEL 10.3 md core
+(fork cfd45fc), its headers are 10.3's.  struct mddev keeps the 10.2 layout
+(kABI, 2080 bytes; check-mddev-abi.sh), but 10.3 changed what raidkm calls
+through:
+  md-bitmap.h  struct bitmap_operations leads with a struct md_submodule_head
+               in 10.3, so every op slot (start_write, end_write, start_sync,
+               ...) is at another offset than in the 10.2 kernel
+  md.h         mddev->recovery_active atomic_t (10.2) vs atomic64_t (fork);
+               10.3 has mddev->logical_block_size and bitmap_id (in padding)
+               and moved has_superblocks/fail_last_dev/serialize_policy into
+               mddev->flags
+struct md_personality is the same in both (bitmap_sector at the end:
+void (*)(struct mddev *, sector_t *offset, unsigned long *sectors)), which is
+what RAIDKM_MD_COUNTS_BITMAP needs: md core counts each write in the bitmap,
+raidkm maps it to member rows.
+
+raidkm on RHEL 10.2 builds against these with TARGET=rhel102, detected from
+".el10_2" (tools/detect-target.sh), with compat/compat-rhel10.h (RHEL_MINOR 2
+leaves the 10.3 switches at its end off).  The umbrella builds only isa-l from
+the fork there, as on RHEL 9: the fork's raid456/raid0/dm-raid are 10.3 code.
+
+Files: md.h md-bitmap.h md-cluster.h raid1.h raid5.h raid10.h

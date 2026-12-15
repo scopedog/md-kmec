@@ -27,11 +27,20 @@ struct rk_lost_hdr {
 	__le32	ecrc;		/* crc32c of the count entries */
 	__le32	hcrc;		/* crc32c of the fields above, dirty_cp1 when set,
 				 * and the event counts */
-	__le32	pad;
+	__le32	hflags;		/* RK_LOST_HF_*; not in hcrc (below) */
 	__le64	dirty_cp1;	/* lo->dirty_cp + 1; 0 = none (older lists) */
 	__le32	il_nonce;	/* the intent log the list trusts (its devices' */
 	__le32	il_mask;	/* nonce) and which of them are current; 0 = none */
 };
+
+/*
+ * A resync was given up because the list was full (lo->room_gaveup).  Not
+ * covered by hcrc, unlike dirty_cp1: it only keeps a recovery from
+ * freezing and never decides what a read is served, so a kernel that does
+ * not know it starts the array (as before: a new disk may be taken and its
+ * recovery freeze), and a damaged bit can only refuse a disk or let one in.
+ */
+#define RK_LOST_HF_ROOM_GAVEUP	0x1
 
 struct rk_lost_ent {
 	__le64	msect;
@@ -198,8 +207,14 @@ static int rk_lost_load(struct raidkm_lost *lo)
 	lo->il_mask = le32_to_cpu(((struct rk_lost_hdr *)best)->il_mask);
 	if (((struct rk_lost_hdr *)best)->dirty_cp1) {
 		lo->dirty_cp = le64_to_cpu(((struct rk_lost_hdr *)best)->dirty_cp1) - 1;
-		pr_warn("md/raid:%s: lost list: rows past sector %llu were never checked after a resync given up with members missing\n",
-			mdname(mddev), (unsigned long long)lo->dirty_cp);
+		/* only with a kept point: a whole resync clears both */
+		lo->room_gaveup = le32_to_cpu(((struct rk_lost_hdr *)best)->hflags) &
+				  RK_LOST_HF_ROOM_GAVEUP;
+		lo->gaveup_loaded = lo->room_gaveup;
+		pr_warn("md/raid:%s: lost list: rows past sector %llu were never checked after a resync given up (%s)%s\n",
+			mdname(mddev), (unsigned long long)lo->dirty_cp,
+			lo->room_gaveup ? "the list was full" : "members missing",
+			lo->room_gaveup ? "; a new member is not taken until a whole resync" : "");
 	}
 	for (i = 0; i < RK_LOST_MAXDISKS; i++)
 		lo->cur_events[i] = le64_to_cpu(((__le64 *)(best +
@@ -304,8 +319,10 @@ int raidkm_lost_save(struct r5conf *conf)
 		rcu_read_lock();
 		rd = READ_ONCE(conf->disks[p].rdev);
 		if (rd && test_bit(In_sync, &rd->flags) &&
-		    !test_bit(Faulty, &rd->flags))
+		    !test_bit(Faulty, &rd->flags)) {
 			lo->cur_events[p] = 0;
+			clear_bit(p, lo->crash_member);
+		}
 		rcu_read_unlock();
 	}
 	h = page_address(lo->bounce);
@@ -317,8 +334,11 @@ int raidkm_lost_save(struct r5conf *conf)
 	h->id = cpu_to_le32(lo->id);
 	h->gen = cpu_to_le64(lo->gen + 1);
 	h->count = cpu_to_le32(count);
-	if (lo->dirty_cp != MaxSector)
+	if (lo->dirty_cp != MaxSector) {
 		h->dirty_cp1 = cpu_to_le64((u64)lo->dirty_cp + 1);
+		if (READ_ONCE(lo->room_gaveup))
+			h->hflags = cpu_to_le32(RK_LOST_HF_ROOM_GAVEUP);
+	}
 	h->il_nonce = cpu_to_le32(lo->il_nonce);
 	h->il_mask = cpu_to_le32(lo->il_mask);
 	h->ecrc = cpu_to_le32(crc32c(0, ents, (size_t)count * RK_LOST_ENTRY));
@@ -502,14 +522,17 @@ static void rk_lost_vclear_fn(struct work_struct *work)
  * past the resync point would be decoded as it is, half-written stripes
  * included.  The lost list keeps that point instead, on disk before md
  * records anything; the checks go on (raidkm_lost_gating), and a start
- * takes the point back as its resync point.  0, or -errno: the caller
- * must not let the pass end.
+ * takes the point back as its resync point.  @full: given up because the
+ * list is full (the caller says so in its own message), which is kept too
+ * (room_gaveup, saved): a new member is refused until a whole resync, also
+ * after a restart.  0, or -errno: the caller must not let the pass end.
  */
-int raidkm_lost_sync_skip(struct r5conf *conf, sector_t sector_nr)
+int raidkm_lost_sync_skip(struct r5conf *conf, sector_t sector_nr, bool full)
 {
 	struct raidkm_lost *lo = conf->lost;
 	struct mddev *mddev = conf->mddev;
 	sector_t cp = READ_ONCE(mddev->recovery_cp);
+	bool mark = full && !READ_ONCE(lo->room_gaveup);
 	int ret;
 
 	/* a clean array stays clean (a check or repair skipped with m
@@ -517,11 +540,17 @@ int raidkm_lost_sync_skip(struct r5conf *conf, sector_t sector_nr)
 	if (!READ_ONCE(mddev->degraded) || cp == MaxSector ||
 	    READ_ONCE(lo->consistent) ||
 	    test_bit(MD_RECOVERY_CHECK, &mddev->recovery) ||
-	    cp >= lo->dirty_cp)
+	    (cp >= lo->dirty_cp && !mark))
 		return 0;
-	WRITE_ONCE(lo->dirty_cp, cp);
-	pr_warn("md/raid:%s: lost list: the resync is given up with %d members missing; rows past sector %llu stay checked before use\n",
-		mdname(mddev), mddev->degraded, (unsigned long long)cp);
+	if (cp < lo->dirty_cp) {
+		WRITE_ONCE(lo->dirty_cp, cp);
+		if (!full)
+			pr_warn("md/raid:%s: lost list: the resync is given up with %d members missing; rows past sector %llu stay checked before use\n",
+				mdname(mddev), mddev->degraded,
+				(unsigned long long)cp);
+	}
+	if (full)
+		WRITE_ONCE(lo->room_gaveup, true);
 	/* both copies: a kernel that does not know the point must find no
 	 * good copy without it (the older copy would start it clean) */
 	ret = raidkm_lost_save(conf);
@@ -544,11 +573,14 @@ void raidkm_lost_sync_end(struct r5conf *conf, bool whole)
 		sector_t old = lo->dirty_cp;
 
 		WRITE_ONCE(lo->dirty_cp, MaxSector);
-		if (raidkm_lost_save(conf))
+		if (raidkm_lost_save(conf)) {
 			WRITE_ONCE(lo->dirty_cp, old);	/* still on disk: keep checking */
-		else
+		} else {
+			WRITE_ONCE(lo->room_gaveup, false);
+			WRITE_ONCE(lo->gaveup_loaded, false);
 			pr_info("md/raid:%s: lost list: resync complete, every row is consistent again\n",
 				mdname(conf->mddev));
+		}
 	}
 	lo->pass_start = MaxSector;
 }
@@ -587,7 +619,18 @@ int raidkm_lost_add(struct r5conf *conf, sector_t msect, int member,
 		    enum rk_lost_when when)
 {
 	struct raidkm_lost *lo = conf->lost;
-	bool restorable = test_bit(member, lo->fresh) &&
+	/*
+	 * Fresh: dropped out with this crash.  Fresh back: that member, back
+	 * in its slot with its own data and still behind -- a row checked
+	 * only now (a resync given up with the list full, then its recovery)
+	 * has had no write since the crash either (a write checks its row
+	 * first), so its copy there is the data all the same.  Not a member
+	 * that dropped out at an earlier crash (raidkm_lost_member_current
+	 * is true for it too): the array took writes without it since.
+	 */
+	bool restorable = (test_bit(member, lo->fresh) ||
+			   (test_bit(member, lo->fresh_back) &&
+			    test_bit(member, lo->returning))) &&
 		(when == RK_LOST_AT_START ||
 		 (when == RK_LOST_FIRST && !atomic_read(&lo->vepoch)));
 	unsigned long key = rk_lost_key(msect, member);
@@ -625,6 +668,8 @@ static void rk_lost_slot_final(struct raidkm_lost *lo, int slot)
 			xa_cmpxchg(&lo->map, key, v,
 				   xa_mk_value(RK_LOST_FINAL), GFP_NOIO);
 	clear_bit(slot, lo->fresh);
+	clear_bit(slot, lo->fresh_back);
+	clear_bit(slot, lo->crash_member);
 	lo->cur_events[slot] = 0;
 	WRITE_ONCE(lo->dirty, true);
 }
@@ -656,6 +701,10 @@ int raidkm_lost_slot_added(struct r5conf *conf, int slot, bool back)
 		return 0;
 	if (!back)
 		rk_lost_slot_final(lo, slot);
+	if (back && test_bit(slot, lo->fresh))
+		set_bit(slot, lo->fresh_back);
+	else
+		clear_bit(slot, lo->fresh_back);
 	if (!lo->cur_events[slot])
 		lo->cur_events[slot] = RK_LOST_BEHIND;
 	clear_bit(slot, lo->fresh);
@@ -763,10 +812,12 @@ void raidkm_lost_note_returning(struct r5conf *conf, int member, bool back)
 
 	if (!lo || member < 0 || member >= RK_LOST_MAXDISKS)
 		return;
-	if (back)
+	if (back) {
 		set_bit(member, lo->returning);
-	else
+	} else {
 		clear_bit(member, lo->returning);
+		clear_bit(member, lo->fresh_back);
+	}
 }
 
 bool raidkm_lost_restoring(struct r5conf *conf)
@@ -793,6 +844,21 @@ bool raidkm_lost_member_current(struct r5conf *conf, struct md_rdev *rdev,
 	       lo->cur_events[slot] != RK_LOST_BEHIND;
 }
 
+/*
+ * While a full-list give-up holds (room_gaveup), the one member raid5_add_disk
+ * takes: the current member that dropped out with this start's crash
+ * (crash_member: also when it left again after an earlier add) -- or, once
+ * the give-up came from disk (a restart empties it), any current member
+ * back in its slot.
+ */
+bool raidkm_lost_member_may_return(struct r5conf *conf, struct md_rdev *rdev,
+				   int slot)
+{
+	return raidkm_lost_member_current(conf, rdev, slot) &&
+	       (test_bit(slot, conf->lost->crash_member) ||
+		READ_ONCE(conf->lost->gaveup_loaded));
+}
+
 /* @slot is missing at a dirty start: its copy is current as of now */
 void raidkm_lost_note_missing(struct r5conf *conf, int slot)
 {
@@ -803,6 +869,7 @@ void raidkm_lost_note_missing(struct r5conf *conf, int slot)
 		/* not recorded at an earlier dirty start: it dropped out
 		 * with this crash, no write was made without it */
 		__set_bit(slot, lo->fresh);
+		__set_bit(slot, lo->crash_member);
 		lo->cur_events[slot] = conf->mddev->events;
 	}
 }

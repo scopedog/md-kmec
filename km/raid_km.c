@@ -8538,7 +8538,8 @@ static void raidkm_stash_old_at_read_end(struct stripe_head *sh, int i)
 	    test_bit(R5_InJournal, &dev->flags) ||
 	    test_bit(R5_CsumPending, &dev->flags) ||
 	    test_bit(R5_ReadError, &dev->flags) ||
-	    (!is_parity_disk(sh, i) && !READ_ONCE(dev->towrite)))
+	    (!is_parity_disk(sh, i) && !READ_ONCE(dev->towrite)) ||
+	    !raidkm_stash_wants_old(sh->raid_conf, sh, false))
 		return;
 	a = kmap_local_page(dev->page);
 	dev->stash_old = raidkm_stash_hash((u8 *)a + dev->offset,
@@ -9446,6 +9447,8 @@ static void raidkm_stash_note_old(struct stripe_head *sh, bool rmw)
 {
 	struct raidkm_stash *st = sh->raid_conf->stash;
 	bool verify = raidkm_stash_test_pre_verify();
+	/* no record will carry them: none (raidkm_stash_wants_old) */
+	bool want = rmw && raidkm_stash_wants_old(sh->raid_conf, sh, true);
 	int i;
 
 	for (i = 0; i < sh->disks; i++) {
@@ -9461,6 +9464,10 @@ static void raidkm_stash_note_old(struct stripe_head *sh, bool rmw)
 		    !test_bit(R5_UPTODATE, &dev->flags) ||
 		    test_bit(R5_Wantcompute, &dev->flags))
 			continue;
+		if (!want) {
+			atomic64_inc(&st->old_skip);
+			continue;
+		}
 		if (pre && !verify) {
 			atomic64_inc(&st->old_pre);
 			set_bit(R5_StashOld, &dev->flags);
@@ -24055,7 +24062,7 @@ static sector_t raid5_sync_request(struct mddev *mddev, sector_t sector_nr,
 		/* lost list: the rows past the resync point stay checked
 		 * after md records the array clean -- kept on disk first */
 		if (unlikely(conf->lost) &&
-		    raidkm_lost_sync_skip(conf, sector_nr)) {
+		    raidkm_lost_sync_skip(conf, sector_nr, false)) {
 			pr_err("md/raid:%s: lost list: cannot keep the resync point; the pass is frozen\n",
 			       mdname(mddev));
 			set_bit(MD_RECOVERY_FROZEN, &mddev->recovery);
@@ -24097,12 +24104,41 @@ static sector_t raid5_sync_request(struct mddev *mddev, sector_t sector_nr,
 	if (unlikely(conf->lost) &&
 	    (READ_ONCE(conf->lost->ro_pending) || raidkm_lost_gating(conf) ||
 	     (conf->stash && READ_ONCE(conf->stash->pending)) ||
-	     raidkm_lost_restoring(conf)) &&
-	    raidkm_lost_gate_sync(conf, sector_nr, max_sector)) {
-		pr_err("md/raid:%s: lost list: cannot check or record the rows at %llu; the pass is frozen\n",
-		       mdname(mddev), (unsigned long long)sector_nr);
-		set_bit(MD_RECOVERY_FROZEN, &mddev->recovery);
-		return 0;
+	     raidkm_lost_restoring(conf))) {
+		int gret = raidkm_lost_gate_sync(conf, sector_nr, max_sector);
+
+		/*
+		 * The list is full: the resync cannot list what it finds, and
+		 * md keeps a member that comes back out of its slot until the
+		 * resync ends -- a frozen pass would hold it out for ever, and
+		 * the member that dropped out with the crash is what empties
+		 * the list (its restore).  Give the resync up as with too few
+		 * members (raidkm_lost_sync_skip): the rows past the resync
+		 * point stay checked before use, and md may take the member
+		 * back.  Not a check or repair: those leave the point alone.
+		 */
+		if (gret == -ENOSPC &&
+		    test_bit(MD_RECOVERY_SYNC, &mddev->recovery) &&
+		    !test_bit(MD_RECOVERY_REQUESTED, &mddev->recovery) &&
+		    !raidkm_lost_sync_skip(conf, sector_nr, true) &&
+		    READ_ONCE(conf->lost->dirty_cp) != MaxSector) {
+			pr_warn("md/raid:%s: lost list: full (%ld blocks) at the rows at %llu; the resync is given up, rows past sector %llu stay checked before use.  Re-add the member that dropped out with the crash: its return empties the list.  A new member cannot be rebuilt until a whole resync.\n",
+				mdname(mddev),
+				atomic_long_read(&conf->lost->count),
+				(unsigned long long)sector_nr,
+				(unsigned long long)READ_ONCE(conf->lost->dirty_cp));
+			/* room_gaveup: set and saved by raidkm_lost_sync_skip */
+			/* nothing re-derived: the CRCs still lag */
+			conf->csum_sync_skipped = true;
+			*skipped = 1;
+			return mddev->dev_sectors - sector_nr;
+		}
+		if (gret) {
+			pr_err("md/raid:%s: lost list: cannot check or record the rows at %llu; the pass is frozen\n",
+			       mdname(mddev), (unsigned long long)sector_nr);
+			set_bit(MD_RECOVERY_FROZEN, &mddev->recovery);
+			return 0;
+		}
 	}
 
 	/*
@@ -29552,8 +29588,14 @@ static int raid5_spare_active(struct mddev *mddev)
 	spin_unlock_irqrestore(&conf->device_lock, flags);
 	/* lost list: a member back, and rows past a resync md gave up
 	 * still unresynced -- resync them now that there is parity to do
-	 * it with (raidkm_lost_sync_end then drops the point) */
+	 * it with (raidkm_lost_sync_end then drops the point).  Not after
+	 * a resync given up for a full list with a member still missing:
+	 * it would be given up again at once (sync_request), over and over,
+	 * and md would never get to the recovery of a member that comes
+	 * back -- also with a little room again, which the next torn row
+	 * fills (room_gaveup holds until a whole resync). */
 	if (conf->lost && 2 * mddev->degraded <= conf->m &&
+	    (!mddev->degraded || !READ_ONCE(conf->lost->room_gaveup)) &&
 	    conf->lost->dirty_cp < mddev->recovery_cp) {
 		mddev->recovery_cp = conf->lost->dirty_cp;
 		set_bit(MD_SB_CHANGE_DEVS, &mddev->sb_flags);
@@ -29785,6 +29827,34 @@ static int raid5_add_disk(struct mddev *mddev, struct md_rdev *rdev)
 	    rdev->saved_raid_disk <= last &&
 	    conf->disks[rdev->saved_raid_disk].rdev == NULL)
 		first = rdev->saved_raid_disk;
+
+	/*
+	 * lost list: a new disk is rebuilt from parity, and in a row not yet
+	 * checked a torn stripe's block must be listed first -- after a
+	 * resync given up for a full list, its recovery would stop at the
+	 * first such row and hold the slot.  Refused until a whole resync
+	 * (the member that dropped out with the crash coming back, which
+	 * restores what it can): a little room again (a write over a listed
+	 * block) is not enough, the next torn row fills it.  The member that
+	 * dropped out with this crash is taken, into its own slot (it goes
+	 * elsewhere if that one is taken: rebuilt from parity, refused); one
+	 * from an earlier crash is not (its blocks are not restored: they
+	 * would fill the list too).  After a restart the two cannot be told
+	 * apart (fresh is in memory): any current member is taken then
+	 * (raidkm_lost_member_may_return), or the array could never be
+	 * repaired -- at worst its recovery fills the list again and stops.
+	 */
+	if (unlikely(conf->lost) && READ_ONCE(conf->lost->room_gaveup) &&
+	    raidkm_lost_gating(conf) &&
+	    /* taken only into its own slot (free: first is it then) */
+	    !(rdev->saved_raid_disk >= 0 && first == rdev->saved_raid_disk &&
+	      raidkm_lost_member_may_return(conf, rdev, first))) {
+		pr_err_ratelimited("md/raid:%s: lost list: a resync was given up for a full list (%ld blocks listed now) and rows are still unchecked; %pg is not taken: a new member cannot be rebuilt until a whole resync.  Re-add the member that dropped out with the crash, or copy the data off.\n",
+				   mdname(mddev),
+				   atomic_long_read(&conf->lost->count),
+				   rdev->bdev);
+		return -EBUSY;
+	}
 
 	for (disk = first; disk <= last; disk++) {
 		p = conf->disks + disk;

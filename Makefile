@@ -12,8 +12,12 @@ EXTRA_SYMS := $(MDRAID_BUILD)/Module.symvers
 endif
 
 # Build target selects the md ABI/compat the sources are built against:
-#   rhel10     - RHEL 10 builtin md core (struct mddev 2080); md headers from
+#   rhel10     - RHEL 10.3 builtin md core (struct mddev 2080); md headers from
 #                the mdraid fork; compat/compat-rhel10.h.
+#   rhel102    - RHEL 10.2 builtin md core (the same struct mddev layout, but
+#                10.3 moved struct bitmap_operations); vendored md-rhel102/
+#                headers; compat/compat-rhel10.h (RHEL_MINOR picks the 10.2
+#                side).  Detected from ".el10_2".
 #   rhel9      - RHEL 9.7 builtin md core (5.14-el9, carries the 6.12-era md
 #                backport: md_submodule + bitmap_ops + queue_limits); vendored
 #                md-rhel9/ headers; compat/compat-rhel9.h.
@@ -65,12 +69,17 @@ else ifeq ($(TARGET),rhel10)
 COMPAT_HDR := $(CURDIR)/compat/compat-rhel10.h
 MD_HDRS    := $(MDRAID_BUILD)/md
 ABI_TARGET := rhel10
+else ifeq ($(TARGET),rhel102)
+# the 10.2 kernel's own headers (md-rhel102/README): the fork's md/ is 10.3's
+COMPAT_HDR := $(CURDIR)/compat/compat-rhel10.h
+MD_HDRS    := $(CURDIR)/md-rhel102
+ABI_TARGET := rhel102
 else ifeq ($(TARGET),unsupported)
 ifneq ($(filter-out clean,$(or $(MAKECMDGOALS),all)),)
 $(error kernel $(KVER) is not supported (tools/detect-target.sh))
 endif
 else
-$(error unknown TARGET '$(TARGET)' (rhel10, rhel9, rhel98, ubuntu2604, vanilla))
+$(error unknown TARGET '$(TARGET)' (rhel10, rhel102, rhel9, rhel98, ubuntu2604, vanilla))
 endif
 
 # Override to point the struct-mddev ABI check at a target kernel's BTF/vmlinux

@@ -276,7 +276,8 @@ kernel's personality API unchanged:
 
 | `TARGET` | Selected when | md headers | Personality API |
 |---|---|---|---|
-| `rhel10` | `.el10` | built mdraid tree | flat `md_personality` with `.level` |
+| `rhel10` | `.el10` (10.3) | built mdraid tree | `md_submodule_head` style |
+| `rhel102` | `.el10_2` | `md-rhel102/` | as rhel10; the 10.2 kernel's own headers (10.3 moved `struct bitmap_operations`, which the ABI check pins for both). The umbrella builds only isa-l from the fork there, as on RHEL 9 |
 | `rhel9` | `.el9` (9.7 and earlier) | `md-rhel9/` | `md_submodule_head` style (level from `head.id`) |
 | `rhel98` | `.el9_8`, or forced | `md-rhel98/` | as rhel9; 9.8 moved `struct mddev`. Force it for a 9.8-based kernel whose release lacks `.el9_8` (CentOS Stream 9, a local build) |
 | `ubuntu2604` | `7.0.0-<abi>-<flavour>` | `md-ubuntu2604/` | Ubuntu 26.04: md core is builtin and stock, so raidkm compiles against the stock 7.0 headers. Flavours checked against their BTF: generic, aws, azure, azure-fde, gcp, gke, ibm, oracle, vmware, oem, nvidia, nvidia-bos |
@@ -284,7 +285,7 @@ kernel's personality API unchanged:
 
 Any other 7.x kernel, the Ubuntu `realtime` (PREEMPT_RT) flavour included, is
 refused: its `struct mddev` differs, and the 6.12 headers would build a wrong
-module. Override with `make TARGET=rhel10|rhel9|rhel98|ubuntu2604|vanilla` —
+module. Override with `make TARGET=rhel10|rhel102|rhel9|rhel98|ubuntu2604|vanilla` —
 useful against a KDIR whose release string lacks the distro suffix, e.g. a
 locally-built debug kernel. RHEL 9 is production-grade: the 12-suite matrix
 passes 211 checks under KASAN + lockdep with zero splats.
@@ -486,10 +487,49 @@ and pass half of m, the resync is given up, rows already checked whole stay
 readable, and the other unchecked rows list the missing blocks whole when they
 are used. Such an array is refused again after a clean stop too, until a member
 is back. (`md_mod.start_dirty_degraded=1` starts it; blocks that cannot be
-checked then read as errors.) Two limits there: a rebuild onto a spare lists the
-unchecked rows until the list is full (32512 blocks) and then freezes; and with
-two data members missing, listed blocks are not restored when they return -- they
-read as errors until overwritten, even those that were intact.
+checked then read as errors.) Two limits there: the list holds 32512 blocks; and
+with two data members missing, listed blocks are not restored when they return --
+they read as errors until overwritten, even those that were intact.
+
+A full list. A crash tears only the stripes it had in flight -- hundreds of
+blocks, not tens of thousands -- so the list fills only when parity was never
+right, as over members that held data and were joined with `--assume-clean`
+(mdadm refuses `--lost-list` with `--assume-clean` when it finds data on the
+members; all-zero members and `--write-zeroes` are fine, and `--force` skips the
+check for a re-create over an intact array). When the resync cannot list a torn row
+because the list is full, it is given up as above (`the resync is given up` in
+the log): the rows past the resync point stay checked before use, and a block
+that cannot be listed reads as an error. Then:
+
+- the member that dropped out with the crash, re-added (`mdadm --re-add`), is
+  taken back: its recovery restores the listed blocks from it, which empties the
+  list, and lists and restores the torn rows past the point as it gets to them;
+  after it, the resync runs again with every member and the array is clean.  If
+  it leaves the array during that recovery, it is taken back again, and what is
+  still listed for it is restored; but the torn rows its new recovery lists past
+  the point are final then (they read as errors, never as wrong data), so with
+  many such rows the list can fill again and the recovery stop;
+- a new disk is refused until then, also once a write has made a little room in
+  the list, and also after the array is stopped and assembled again (the list
+  keeps the give-up: `the list was full` when it starts; `a new member cannot be
+  rebuilt until a whole resync` in the log, the
+  disk stays a spare): every torn row's missing block would have to be listed
+  before it is rebuilt.  So is a member that dropped out at an earlier crash: its
+  blocks are not restored, they would fill the list too.  Without the old member,
+  copy the data off: what can be read is right, the rest reads as errors.
+
+After the array is stopped and assembled again, raidkm can no longer tell the
+member that dropped out with the crash from one of an earlier crash: any member
+re-added into its own slot is taken then. Its listed blocks from before the
+restart are restored; blocks listed after the restart are final (they read as
+errors, never as wrong data), so if many rows are still unchecked its recovery
+can fill the list again and stop. Re-add the member before restarting the array
+when you can.
+
+One case still freezes: writes that change part of a listed block make it final
+(it stays an error), and a list full of final blocks leaves the returning
+member's recovery no room either, so it stops at the next torn row. Copy the
+data off then.
 
 When the missing member comes back (`mdadm --re-add`, the same disk), its own
 copy of each listed block is the right data, unless a write touched the block
@@ -993,7 +1033,7 @@ then available, which is the usual reason to convert.
 | `rk_dcl_auto` | Declustered: arm population automatically on member failure (not persisted) | `0` |
 | `rk_lost` | Lost list (`--lost-list`): read-only counters — `count`, `checking` (rows still to check), `rows_verified`, `torn_blocks`, `eio_reads`, `cleared`, `saves`, `save_errors`, `restored`, `restore_skipped`; then per member the recorded event count and `returning` while it restores | — |
 | `rk_lost_list` | Lost list: the listed blocks, `member member-sector` per line (a page's worth) | — |
-| `rk_stash` | Stash mode (`--lost-list=stash`): read-only — `pending` (recovery not run yet: read-only start), `next_rseq`, `floor_disk`, `stripes` (writes stashed), `forced` (full writes stashed because their row still had a live record), `ios`, `no_space_waits`, `flushes`, `preflushes` (stashed writes that waited for a flush of an earlier unrecorded write: volatile caches); from the last start `found`, `applied_new`, `applied_old`, `unsolved`, `ignored`; stash-meta's metadata-row map: `map on\|off`, `rpb` (rows per bit), `map_bits`, `map_writes`, `map_stashed` (writes stashed only because their row is marked) | — |
+| `rk_stash` | Stash mode (`--lost-list=stash`): read-only — `pending` (recovery not run yet: read-only start), `next_rseq`, `floor_disk`, `stripes` (writes stashed), `forced` (full writes stashed because their row still had a live record), `ios`, `no_space_waits`, `flushes`, `preflushes` (stashed writes that waited for a flush of an earlier unrecorded write: volatile caches); from the last start `found`, `applied_new`, `applied_old`, `unsolved`, `ignored`; stash-meta's metadata-row map: `map on\|off`, `rpb` (rows per bit), `map_bits`, `map_writes`, `map_stashed` (writes stashed only because their row is marked); `old_pre` (old-block hashes taken at read completion), `old_skip` (old blocks of an RMW not hashed: the write goes with no record, as most stash-meta file-data writes do) | — |
 | `rk_stash_seed` | stash-meta: write `<start> <sectors>` lines (array sectors) to mark rows that hold metadata; `tools/raidkm-stash-seed.sh` writes what mkfs made | — |
 | `rk_dcl_reshape` | Declustered: reshape control/state | — |
 | `stripe_cache_active` | Read-only occupancy | — |
