@@ -38,6 +38,70 @@ MODULE_PARM_DESC(stash_parity_first,
 		 "stash mode: write a stashed stripe's parity (FUA) before its data (default Y)");
 
 /*
+ * m copies of a record with data, not m + 1: a dirty start without write
+ * records or an intent log may miss at most m - 1 members (2 x missing <= m
+ * at m = 2: one), so m copies leave one present.  The new data was only
+ * ever on its own column's ring; the parity rings carry the record alone.
+ * The written data columns count first (each holds the record with its
+ * data), then parities until m.  A 1-block RMW at m = 2: data + one parity
+ * ring, not both; two blocks or more: no parity ring at all.  Not on a
+ * degraded array.  Not while a slot has a replacement, nor after a slot's
+ * disk changed until the floor on disk passes every record sent before:
+ * the new disk's ring starts empty (raidkm_stash_slot_changed), so a record
+ * with a copy on the old disk would be down to m - 1, and one missing member
+ * at a dirty start could take the last.  A forced start (start_dirty_degraded,
+ * "data corruption possible") with m missing may find no copy of a stripe's
+ * newest record; an older live record of the stripe on a present ring is
+ * then taken as its newest, and its versions no longer match the stripe:
+ * recovery may restore the older version or judge parity torn against the
+ * wrong record.  m + 1 copies avoided that: stash_copies_m=0 keeps them,
+ * and also turns off records without data and their rotation.
+ */
+/*
+ * A 1-block write's record needs no copy of the new data.  It holds the old
+ * and new hash of the block and of every parity, so a start tells the
+ * version of each of those m + 1 members that is present.  A dirty start
+ * without write records or an intent log misses f members, 2f <= m; say
+ * f_u untouched and f_t of the m + 1.  Of the m + 1 - f_t present, at
+ * least half share a version v, and with them and the k - 1 - f_u
+ * untouched columns present, k columns are known at v when
+ * ceil((m + 1 - f_t) / 2) >= f_u + 1 -- true for every split with 2f <= m.
+ * So the stripe always solves at all-new or all-old (raidkm_stash_apply
+ * tries both), and the block goes back to that version: the write was not
+ * acknowledged.  The data's own ring then needs no 4 KiB copy, only the
+ * record.  It needs what that rests on: every entry with its old hash (an
+ * RMW, not an RCW or a skipped old block), every member in sync, a member
+ * write that lands whole (atomic4k, as stash_rmw1: a torn block is of no
+ * version), and no volatile cache (an acknowledged write lost from one
+ * would be restored from its ring for a later record of the stripe,
+ * rk_stash_expect).  Only where rk_stash_m_copies_ok() holds: with write records a
+ * start may miss m members, and then it would not hold (m = 2, both
+ * untouched: one of D, P, Q at a version is not enough).
+ * Fixed cases: tools/raidkm-test-stash.sh LT_ONLY=h3 (S27).
+ */
+static bool stash_rmw1_nodata = true;
+module_param(stash_rmw1_nodata, bool, 0644);
+MODULE_PARM_DESC(stash_rmw1_nodata,
+		 "stash mode: a 1-block write's record carries no copy of the new data (its hashes decide) (default Y)");
+
+/*
+ * A record without data goes to any m rings (rk_stash_m_copies_ok), not
+ * to its stripe's members: m rings in turn, the same ones for N records
+ * running.  Group commit then packs many records into one ring write
+ * (4 KiB random writes, 8+2, QD32: 4.3 member writes per write instead of
+ * 5.4).  Recovery reads every ring.  0: the stripe's own members.
+ */
+static unsigned int stash_rec_rotate = 64;
+module_param(stash_rec_rotate, uint, 0644);
+MODULE_PARM_DESC(stash_rec_rotate,
+		 "stash mode: a record without data goes to m rings in turn, changing every N records (0 = its stripe's members) (default 64)");
+
+static bool stash_copies_m = true;
+module_param(stash_copies_m, bool, 0644);
+MODULE_PARM_DESC(stash_copies_m,
+		 "stash mode: a record with data goes to m rings, not m + 1 (the written data columns, then parities) (default Y)");
+
+/*
  * One block by RMW: its record has the old hash of the block and of every
  * parity, so a start tells each one's version whatever landed, and with one
  * member missing there are at most two unknowns (the missing block, and the
@@ -680,6 +744,33 @@ static bool rk_stash_any_wc(struct raidkm_stash *st)
 		if (st->ring[i].wc)
 			return true;
 	return false;
+}
+
+/* stash_copies_m: is a replacement being built, or ready to take over? */
+static bool rk_stash_any_replacement(struct r5conf *conf)
+{
+	int i;
+
+	for (i = 0; i < conf->raid_disks; i++)
+		if (READ_ONCE(conf->disks[i].replacement))
+			return true;
+	return false;
+}
+
+/*
+ * May a record go to m rings, not m + 1 (stash_copies_m, a record without
+ * data, and a data-less record on rotating rings)?  Only with stash_copies_m
+ * on (0 keeps every record whole on m + 1 rings), and where a dirty start may
+ * miss at most m - 1 members (no write records, no intent log, no stash
+ * devices, not degraded), and where every ring the record goes to stays: no
+ * replacement, and not until the floor on disk passes a slot's disk change.
+ */
+static bool rk_stash_m_copies_ok(struct r5conf *conf, struct raidkm_stash *st)
+{
+	return READ_ONCE(stash_copies_m) && !rk_stash_rec(st) &&
+	       !conf->il && !st->next && !conf->mddev->degraded &&
+	       READ_ONCE(st->floor_disk) >= READ_ONCE(st->cut_hold_rseq) &&
+	       !rk_stash_any_replacement(conf);
 }
 
 /* which members (or their replacements) have a volatile cache; a slot with
@@ -1882,6 +1973,9 @@ static int rk_stash_write_stripe(struct r5conf *conf, struct stripe_head *sh)
 	unsigned int rbytes;
 	int i, j, w = 0, nmem = 0, ne = 0, tries, ndcopy = 0, ntg = 0, nd = 0;
 	bool full, rec_on, with_data = true, phase = false, late = false;
+	bool nodata1 = false;
+	/* read once: 0 (the stripe's members) is writable at any time */
+	unsigned int every = READ_ONCE(stash_rec_rotate);
 	u64 row;
 	unsigned long flags;
 	LIST_HEAD(issue);
@@ -2005,6 +2099,12 @@ static int rk_stash_write_stripe(struct r5conf *conf, struct stripe_head *sh)
 	/* a data-less full record after an intent: its hashes and units
 	 * after the batch's bios (raidkm_stash_batch_tail) */
 	late = phase && !with_data && READ_ONCE(stash_full_late);
+	/* a 1-block write: the record alone (stash_rmw1_nodata); checked
+	 * again once its entries are built (old hashes) */
+	nodata1 = w == 1 && with_data && !phase && !rec_on &&
+		  READ_ONCE(stash_rmw1_nodata) &&
+		  (st->atomic4k || READ_ONCE(stash_rmw1) > 1) &&
+		  !rk_stash_any_wc(st) && rk_stash_m_copies_ok(conf, st);
 	rbytes = sizeof(*rec) + (w + m) * sizeof(struct rk_stash_ent);
 	rec = kzalloc(rbytes, GFP_NOIO);
 	sst = phase ? sst0 :
@@ -2064,6 +2164,41 @@ static int rk_stash_write_stripe(struct r5conf *conf, struct stripe_head *sh)
 		nmem++;
 	}
 
+	/* the record alone: only if every entry has its old hash, and every
+	 * member is in sync (stash_rmw1_nodata) */
+	for (i = 0; i < disks && nodata1; i++)
+		if (!test_bit(R5_Insync, &sh->dev[i].flags))
+			nodata1 = false;
+	for (j = 0; j < ne && nodata1; j++)
+		if (!(rec->e[j].flags & RK_STASH_E_OLD))
+			nodata1 = false;
+	if (nodata1) {
+		for (i = 0; i < nmem; i++)
+			mem[i].data = false;
+		atomic64_inc(&st->nodata1);
+	}
+
+	/* m copies, not m + 1 (stash_copies_m) */
+	if (with_data && !phase && !rec_on && rk_stash_m_copies_ok(conf, st)) {
+		int have = 0;
+		bool cut = false;
+
+		for (i = 0; i < nmem; i++)
+			have += mem[i].data;
+		for (i = 0; i < nmem; i++) {
+			if (mem[i].data)
+				continue;
+			if (have >= m) {
+				mem[i].copy = false;
+				cut = true;
+			} else {
+				have++;
+			}
+		}
+		if (cut)
+			atomic64_inc(&st->copies_m);
+	}
+
 	sst->sh = sh;
 	if (!phase)
 		INIT_LIST_HEAD(&sst->flush);
@@ -2115,6 +2250,20 @@ static int rk_stash_write_stripe(struct r5conf *conf, struct stripe_head *sh)
 				continue;
 			tg[ntg].ring = st->ext0 + i;
 			tg[ntg].nd = nd;
+			tg[ntg].mi = -1;
+			tg[ntg].blks = 0;
+			ntg++;
+		}
+	} else if (!nd && with_data && !phase && !rec_on &&
+		   every && rk_stash_m_copies_ok(conf, st)) {
+		/* m rings in turn (stash_rec_rotate) */
+		unsigned int base =
+			((unsigned int)atomic_inc_return(&st->rec_turn) / every) %
+			disks;
+
+		for (i = 0; i < m && i < disks; i++) {
+			tg[ntg].ring = (base + i) % disks;
+			tg[ntg].nd = 0;
 			tg[ntg].mi = -1;
 			tg[ntg].blks = 0;
 			ntg++;
@@ -4062,6 +4211,9 @@ void raidkm_stash_slot_changed(struct r5conf *conf, int slot)
 	if (slot >= 0 && slot < RK_STASH_MAXDISKS) {
 		spin_lock_irqsave(&st->slock, flags);
 		st->mfloor[slot] = 0;
+		/* m copies again only once every record sent so far is below
+		 * the floor on disk (stash_copies_m) */
+		WRITE_ONCE(st->cut_hold_rseq, st->next_rseq);
 		spin_unlock_irqrestore(&st->slock, flags);
 		WRITE_ONCE(st->floor_push, true);
 		if (!READ_ONCE(st->stopping))
@@ -4509,7 +4661,7 @@ ssize_t raidkm_stash_show(struct r5conf *conf, char *page)
 	if (!st)
 		return sprintf(page, "off\n");
 	n = sprintf(page,
-		       "scope %s pending %d next_rseq %llu floor_disk %llu stripes %lld forced %lld ios %lld no_space_waits %lld flushes %lld found %lld applied_new %lld applied_old %lld unsolved %lld ignored %lld map %s rpb %u map_bits %lld map_writes %lld map_stashed %lld rec %d rec_only %lld row_recs %lld torn %lld rows_whole %lld rows_torn %lld ext %d gc %d applied_mixed %lld intents %lld intent_torn %lld two_phase %d pf_data_only %d ack_early %d late_b %lld b_retries %lld old_pre %lld old_pre_bad %lld old_skip %lld rescued %lld rrow_waits %lld preflushes %lld\n",
+		       "scope %s pending %d next_rseq %llu floor_disk %llu stripes %lld forced %lld ios %lld no_space_waits %lld flushes %lld found %lld applied_new %lld applied_old %lld unsolved %lld ignored %lld map %s rpb %u map_bits %lld map_writes %lld map_stashed %lld rec %d rec_only %lld row_recs %lld torn %lld rows_whole %lld rows_torn %lld ext %d gc %d applied_mixed %lld intents %lld intent_torn %lld two_phase %d pf_data_only %d ack_early %d late_b %lld b_retries %lld old_pre %lld old_pre_bad %lld old_skip %lld rescued %lld rrow_waits %lld preflushes %lld copies_m %lld nodata1 %lld\n",
 		       rk_stash_meta_only(st) ? "meta" : "all",
 		       READ_ONCE(st->pending), st->next_rseq,
 		       READ_ONCE(st->floor_disk),
@@ -4544,6 +4696,8 @@ ssize_t raidkm_stash_show(struct r5conf *conf, char *page)
 		       atomic64_read(&st->old_skip),
 		       atomic64_read(&st->rescued),
 		       atomic64_read(&st->rrow_waits),
-		       atomic64_read(&st->preflushes));
+		       atomic64_read(&st->preflushes),
+		       atomic64_read(&st->copies_m),
+		       atomic64_read(&st->nodata1));
 	return n;
 }

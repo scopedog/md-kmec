@@ -24796,6 +24796,37 @@ static bool raidkm_dcl_recovery_target(struct mddev *mddev)
 	return false;
 }
 
+/*
+ * With lanes, the md thread (raid5d) also takes stripes from them, like a
+ * worker.  Under load that makes it the busiest thread (82-91% of a CPU at
+ * 4 KiB random writes, 8+2, queue depth 32), and every stripe it handles
+ * waits behind its other duties: the release list, the hold list, the
+ * stash's units.  So while at least this many stripes are queued on the
+ * lanes, it leaves them to the group workers, which are awake for them
+ * already (raid5_wakeup_stripe_thread); below that it handles them too,
+ * since a lone stripe would otherwise wait for a worker to wake (8+2, GCP
+ * NVMe: 4 = +3..13% at 4 KiB random writes, QD1 to QD32; leaving every
+ * stripe to the workers: +15% at QD32 but -13% at QD1).  0: as before.
+ */
+static unsigned int stripe_md_lanes_min = 4;
+module_param(stripe_md_lanes_min, uint, 0644);
+MODULE_PARM_DESC(stripe_md_lanes_min,
+		 "with stripe lanes, the md thread leaves them to the group workers while at least this many stripes are queued (0 = it handles them too) (default 4)");
+
+/* stripes queued on every lane (a racy sum: a hint) */
+static int rk_lanes_queued(struct r5conf *conf)
+{
+	int g, k, n = 0;
+
+	for (g = 0; g < conf->group_cnt; g++) {
+		struct r5worker_group *wg = conf->worker_groups + g;
+
+		for (k = 0; k < wg->nr_lanes; k++)
+			n += READ_ONCE(wg->lanes[k].stripes_cnt);
+	}
+	return n;
+}
+
 static void raid5d(struct md_thread *thread)
 {
 	struct mddev *mddev = thread->mddev;
@@ -24927,7 +24958,7 @@ static void raid5d(struct md_thread *thread)
 	while (1) {
 		struct bio *bio;
 		int batch_size, released;
-		unsigned int offset;
+		unsigned int offset, lmin;
 
 		if (test_bit(MD_SB_CHANGE_PENDING, &mddev->sb_flags))
 			break;
@@ -24980,8 +25011,23 @@ static void raid5d(struct md_thread *thread)
 			handled++;
 		}
 
-		batch_size = handle_active_stripes(conf, ANY_GROUP, NULL,
-						   conf->temp_inactive_list);
+		lmin = READ_ONCE(stripe_md_lanes_min);
+		if (lmin && rk_lanes_on(conf) && list_empty(&conf->hold_list) &&
+		    rk_lanes_queued(conf) >= (int)lmin) {
+			/* the workers take the lanes; what the drain made
+			 * inactive goes back to the cache, and the stash/log
+			 * run, as on an empty pass (handle_active_stripes) */
+			spin_unlock_irq(&conf->device_lock);
+			release_inactive_stripe_list(conf,
+						     conf->temp_inactive_list,
+						     NR_STRIPE_HASH_LOCKS);
+			log_flush_stripe_to_raid(conf);
+			spin_lock_irq(&conf->device_lock);
+			batch_size = 0;
+		} else {
+			batch_size = handle_active_stripes(conf, ANY_GROUP,
+						NULL, conf->temp_inactive_list);
+		}
 		if (!batch_size && !released)
 			break;
 		handled += batch_size;

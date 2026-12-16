@@ -239,6 +239,10 @@ struct raidkm_stash {
 	struct list_head	pool;		/* free io units (slock) */
 	int			npool;
 	atomic_t		nopen;		/* rings with an open unit */
+	atomic_t		rec_turn;	/* stash_rec_rotate: records sent */
+	u64			cut_hold_rseq;	/* stash_copies_m: m + 1 copies until
+						 * floor_disk reaches this (a slot's
+						 * disk changed) */
 	spinlock_t		slock;		/* completion side */
 	u64			next_rseq;
 	u64			floor_disk;	/* floor on disk on m members:
@@ -311,6 +315,8 @@ struct raidkm_stash {
 	atomic64_t		no_space_waits;
 	atomic64_t		flushes;
 	atomic64_t		preflushes;	/* stashed writes that waited for one (uf) */
+	atomic64_t		copies_m;	/* records sent to m rings, not m + 1 */
+	atomic64_t		nodata1;	/* 1-block records without data (stash_rmw1_nodata) */
 	atomic64_t		rec_found;
 	atomic64_t		rec_applied_new;
 	atomic64_t		rec_applied_old;

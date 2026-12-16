@@ -80,6 +80,10 @@
 #       (the owner's rack had none), then a member fails while the resync
 #       runs: 0 wrong blocks.
 # LT_ONLY=rec runs S16-S20 only, LT_ONLY=aa S21 only, LT_ONLY=mixed S22 only.
+# LT_ONLY=repl: stash_copies_m held off while a member is hot-replaced.
+# LT_ONLY=h3: S27-S28, records that skip copies (fixed cases).
+# LT_ONLY=s2f: LT_IMAGES (default 5) fresh m=2 images, each with S2: the
+# record layout on many cuts.
 # S22-S26 are opt-in: the default run is S1-S21 (LT_ONLY=mixed / LT_ONLY=h /
 # LT_ONLY=h2 for the others -- run them too before a release).
 # Needs ~6 GB in LT_DIR.
@@ -127,6 +131,12 @@ lt_attach() {
 		l=$(sudo losetup --direct-io=on -f --show "$1/m$i.img") || return 1
 		s=$(sudo blockdev --getsz "$l")
 		echo "0 $s linear $l 0" | sudo dmsetup create rkstash$i || return 1
+		# LT_WT=1: members without a volatile cache (the cut copies what
+		# reached the backing files either way).  On the dm device md
+		# sees: a stacked device takes the loop's cache, not its setting
+		if [ "${LT_WT:-0}" = 1 ]; then
+			echo "write through" | sudo tee /sys/block/$(basename "$(readlink -f /dev/mapper/rkstash$i)")/queue/write_cache >/dev/null
+		fi
 	done
 }
 lt_devs() { local i; for i in "$@"; do echo -n "/dev/mapper/rkstash$i "; done; }
@@ -329,6 +339,10 @@ h_drop() {	# <member> on|off: drop writes to its row-0 chunk only
 		echo "0 $tot linear ${H_LOOP[$i]} 0" | sudo dmsetup load rkstash$i
 	fi
 	sudo dmsetup resume rkstash$i
+	# a reload takes the loop's cache again (LT_WT=1: lt_attach)
+	if [ "${LT_WT:-0}" = 1 ]; then
+		echo "write through" | sudo tee /sys/block/$(basename "$(readlink -f /dev/mapper/rkstash$i)")/queue/write_cache >/dev/null
+	fi
 }
 h_setup() {	# <lost-list mode>: a fresh array, row 0 filled (gen 0), columns mapped
 	local i
@@ -437,6 +451,103 @@ EOF2
 	else
 		rk_fail "S24: torn RCW parity$bad"
 	fi
+}
+
+# ---- S27/S28: records that skip copies (stash_copies_m, no data copy) ------------
+h_readb() {	# <dev> <column> <block> -> the generation in that block, or EIO, or GARBAGE
+	h_py "$1" "$2" "$3" "$((LT_CHUNK * 1024))" <<'EOF2'
+import mmap, os, re, sys
+dev, col, blk, ch = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+fd = os.open(dev, os.O_RDONLY | os.O_DIRECT)
+buf = mmap.mmap(-1, 4096)
+try:
+    os.preadv(fd, [buf], col * ch + blk * 4096)
+except OSError:
+    print("EIO"); sys.exit()
+b = bytes(buf)
+m = re.match(rb"c(\d+)b(\d+)g(\w+)\|", b)
+if not m or int(m.group(1)) != col or int(m.group(2)) != blk:
+    print("GARBAGE"); sys.exit()
+pat = m.group(0)
+print(m.group(3).decode() if b == (pat * (4096 // len(pat) + 1))[:4096] else "GARBAGE")
+EOF2
+}
+h_write2() {	# <dev> <gen>: column 0's last block and column 1's first, one write
+	h_py "$1" "$2" "$((LT_CHUNK * 1024))" <<'EOF2'
+import mmap, os, sys
+dev, gen, ch = sys.argv[1], sys.argv[2], int(sys.argv[3])
+fd = os.open(dev, os.O_RDWR | os.O_DIRECT)
+buf = mmap.mmap(-1, 8192)
+for i, (col, b) in enumerate(((0, ch // 4096 - 1), (1, 0))):
+    pat = ("c%db%dg%s|" % (col, b, gen)).encode()
+    buf[i * 4096:(i + 1) * 4096] = (pat * (4096 // len(pat) + 1))[:4096]
+os.pwritev(fd, [buf], ch - 4096)
+os.fsync(fd)
+EOF2
+}
+# S27: a 1-block write to column 0, every old/new mix of its block, P and Q
+# (a member dropping writes keeps its old block); started without column 2
+# (untouched), without column 0 (written), and without P.  Column 2 must
+# read 0 (or EIO), never anything else; column 0 reads 0 or 1 (or EIO).
+# Run it with stash_rmw1_nodata 1 (no data copy: the default) and 0.
+# S28: a 2-block write (columns 0 and 1: m copies, no parity ring),
+# columns new, P new and Q old and the reverse; started without column 2.
+lt_h3_cases() {
+	local d pq pp qq p q c0 c1 c2 st="" bad="" eio=0 n=0 lb nd1=0 want
+	[ -e "$HOLD" ] || { rk_skip "this raidkm has no stash_test_hold"; return; }
+	sudo modprobe dm-flakey 2>/dev/null
+	for d in old new; do for pp in old new; do for qq in old new; do
+		if ! h_setup stash; then bad="$bad; S27 $d/$pp/$qq: setup"; continue; fi
+		p=$(echo $H_PAR | awk '{print $1}') q=$(echo $H_PAR | awk '{print $2}')
+		echo 1 | sudo tee $HOLD >/dev/null
+		[ $d = old ] && h_drop ${H_COL[0]} on
+		[ $pp = old ] && h_drop $p on
+		[ $qq = old ] && h_drop $q on
+		c1=$(lt_stash nodata1)
+		h_write $MD 0 1
+		[ "$(lt_stash nodata1)" -gt "${c1:-0}" ] && nd1=$((nd1 + 1))
+		h_cut
+		# without an untouched column, the written one, a parity
+		for x in ${H_COL[2]} ${H_COL[0]} $p; do
+			if ! lt_start $x; then bad="$bad; S27 D$d/P$pp/Q$qq -$x: start refused"; continue; fi
+			c0=$(h_read $MD 0) c2=$(h_read $MD 2)
+			lt_teardown
+			n=$((n + 1))
+			st="$st D$d/P$pp/Q$qq-$x:$c0,$c2"
+			case "$c2" in 0) ;; EIO) eio=$((eio + 1)) ;; *) bad="$bad; S27 D$d/P$pp/Q$qq -$x: col2 WRONG ($c2)" ;; esac
+			case "$c0" in 0|1) ;; EIO) eio=$((eio + 1)) ;; *) bad="$bad; S27 D$d/P$pp/Q$qq -$x: col0 WRONG ($c0)" ;; esac
+		done
+	done; done; done
+	# the path under test must run: with stash_rmw1_nodata on, members
+	# that write 4 KiB whole (stash_rmw1=2 trusts them) and no volatile
+	# cache (LT_WT=1)
+	want=$(cat /sys/module/raidkm/parameters/stash_rmw1_nodata 2>/dev/null)
+	[ "$want" = Y ] && [ "$nd1" = 0 ] &&
+		bad="$bad; S27: no record went without data"
+	[ "$want" = N ] && [ "$nd1" != 0 ] && bad="$bad; S27: $nd1 records without data with stash_rmw1_nodata=0"
+	[ -z "$bad" ] && rk_pass "S27: 1-block write ($nd1/8 without data), 8 D/P/Q mixes x 3 missing members ($n starts): never wrong, $eio EIO (stash_rmw1_nodata $(cat /sys/module/raidkm/parameters/stash_rmw1_nodata 2>/dev/null))" \
+		     || rk_fail "S27:${bad#;}"
+	[ "$eio" = 0 ] || echo "    S27 reads:$st"
+	bad="" eio=0 st=""
+	lb=$((LT_CHUNK / 4 - 1))
+	for pq in Pnew Qnew; do
+		if ! h_setup stash; then bad="$bad; S28 $pq: setup"; continue; fi
+		p=$(echo $H_PAR | awk '{print $1}') q=$(echo $H_PAR | awk '{print $2}')
+		echo 1 | sudo tee $HOLD >/dev/null
+		if [ $pq = Pnew ]; then h_drop $q on; else h_drop $p on; fi
+		h_write2 $MD 1
+		h_cut
+		if ! lt_start ${H_COL[2]}; then bad="$bad; S28 $pq: start refused"; continue; fi
+		c0=$(h_readb $MD 0 $lb) c1=$(h_readb $MD 1 0) c2=$(h_read $MD 2)
+		lt_teardown
+		st="$st $pq:$c0,$c1,$c2"
+		case "$c2" in 0) ;; EIO) eio=$((eio + 1)) ;; *) bad="$bad; S28 $pq: col2 WRONG ($c2)" ;; esac
+		for r in "$c0" "$c1"; do
+			case "$r" in 0|1) ;; EIO) eio=$((eio + 1)) ;; *) bad="$bad; S28 $pq: written col WRONG ($r)" ;; esac
+		done
+	done
+	[ -z "$bad" ] && rk_pass "S28: 2-block write (m copies), P/Q split, without an untouched column: never wrong, $eio EIO ($st)" \
+		     || rk_fail "S28:${bad#;} ($st)"
 }
 
 # ---- S25/S26: what a solved record may not rely on, or undo -----------------------
@@ -778,6 +889,110 @@ if [ "${LT_ONLY:-}" = h ]; then
 fi
 if [ "${LT_ONLY:-}" = mixed ]; then
 	lt_mixed_cases
+	sudo rm -rf "$LT_DIR"
+	rk_dmesg_window_close
+	[ "$RK_DMESG_BAD" = 0 ] && rk_pass "no kernel WARN/BUG during the run" \
+				|| rk_fail "kernel WARN/BUG during the run"
+	rk_summary
+	exit
+fi
+# LT_ONLY=s2f: LT_IMAGES m=2 images, S2 on each: the record layout on many cuts
+if [ "${LT_ONLY:-}" = s2f ]; then
+	f_bad=0 f_eio=0 f_new=0 f_old=0 f_uns=0 f_img=0
+	for img in $(seq 1 "${LT_IMAGES:-5}"); do
+		LT_SEED=$((LT_SEED + 1))
+		lt_image 2 10 --lost-list=stash || { rk_fail "s2f: image $img"; continue; }
+		f_img=$((f_img + 1))
+		for miss in $(seq 0 9); do
+			if ! lt_start $miss; then
+				rk_fail "s2f: image $img without $miss: did not start"
+				f_bad=1; continue
+			fi
+			f_eio=$((f_eio + $(lt_eio)))
+			f_new=$((f_new + $(lt_stash applied_new)))
+			f_old=$((f_old + $(lt_stash applied_old)))
+			f_uns=$((f_uns + $(lt_stash unsolved)))
+			if ! v=$(lt_oracle --allow-unreadable); then
+				rk_fail "s2f: image $img without $miss: oracle: $v"
+				f_bad=1
+			fi
+			lt_teardown
+		done
+	done
+	[ "$f_bad" = 0 ] &&
+		rk_pass "s2f: $f_img images x 10 single-missing starts: 0 wrong blocks; $f_new new, $f_old old, $f_uns left; $f_eio read errors (copies_m $(cat /sys/module/raidkm/parameters/stash_copies_m))"
+	sudo rm -rf "$LT_DIR"
+	rk_dmesg_window_close
+	[ "$RK_DMESG_BAD" = 0 ] && rk_pass "no kernel WARN/BUG during the run" \
+				|| rk_fail "kernel WARN/BUG during the run"
+	rk_summary
+	exit
+fi
+# LT_ONLY=repl: stash_copies_m during a hot replace.  m copies (not m + 1)
+# never while a member has a replacement (its new disk's ring starts empty
+# when it takes over), and again once the floor passes the takeover.
+rp_w4k() {	# one O_DIRECT 4 KiB write at array sector $1 (lt_w4k is defined later)
+	sudo dd if=/dev/urandom of=$MD bs=4096 count=1 seek=$(($1 / 8)) \
+		oflag=direct conv=notrunc status=none
+}
+lt_repl_case() {
+	local bad="" c0 c1 c2 i
+	lt_teardown
+	sudo rm -rf "$LT_DIR"
+	sudo mkdir -p "$LT_DIR/live"
+	for i in $(seq 0 6); do sudo truncate -s "$LT_SZ" "$LT_DIR/live/m$i.img"; done
+	lt_attach "$LT_DIR/live" 7 || { rk_fail "repl: attach"; return; }
+	NDEV=6
+	sudo "$MDADM" --create $MD --level=raidkm --parity-count=2 --layout=rotating \
+		--raid-devices=6 --chunk="$LT_CHUNK" --bitmap=internal \
+		--lost-list=stash --run --force $(lt_devs $(lt_all)) >/dev/null 2>&1 ||
+		{ rk_fail "repl: create"; return; }
+	lt_mdname
+	rk_wait_idle
+	for i in $(seq 1 8); do rp_w4k $((i * 2048 + 8)); done
+	c0=$(lt_stash copies_m)
+	[ "${c0:-0}" -gt 0 ] || bad="$bad; no m-copy record before the replace ($c0)"
+	# a slow copy: the replacement stays in progress while we write
+	echo 200 | sudo tee /sys/block/$MDNAME/md/sync_speed_max >/dev/null
+	sudo "$MDADM" $MD --add /dev/mapper/rkstash6 >/dev/null 2>&1
+	sudo "$MDADM" $MD --replace /dev/mapper/rkstash0 --with /dev/mapper/rkstash6 >/dev/null 2>&1
+	for i in $(seq 1 50); do grep -q '(R)' /proc/mdstat && break; sleep 0.1; done
+	grep -q '(R)' /proc/mdstat || bad="$bad; no replacement in progress"
+	c1=$(lt_stash copies_m)
+	for i in $(seq 1 16); do rp_w4k $((i * 2048 + 16)); done
+	c2=$(lt_stash copies_m)
+	[ "$c2" = "$c1" ] || bad="$bad; $((c2 - c1)) m-copy records while a replacement was in progress"
+	echo system | sudo tee /sys/block/$MDNAME/md/sync_speed_max >/dev/null
+	rk_wait_full
+	grep -q '(R)' /proc/mdstat && bad="$bad; the replacement did not take over"
+	# the floor passes the takeover: m copies again
+	for i in $(seq 1 100); do
+		rp_w4k $(((i % 32) * 2048 + 24))
+		[ "$(lt_stash copies_m)" -gt "$c2" ] && break
+		sleep 0.05
+	done
+	[ "$(lt_stash copies_m)" -gt "$c2" ] || bad="$bad; no m-copy record after the takeover"
+	[ -z "$bad" ] && rk_pass "repl: m copies held off during a hot replace, back after it" \
+		     || rk_fail "repl:${bad#;}"
+	lt_teardown
+}
+if [ "${LT_ONLY:-}" = h3 ]; then
+	# the path under test needs members without a volatile cache and
+	# that write 4 KiB whole: write-through dm members, stash_rmw1=2
+	LT_WT=${LT_WT:-1}
+	rmw1_was=$(cat /sys/module/raidkm/parameters/stash_rmw1)
+	echo 2 | sudo tee /sys/module/raidkm/parameters/stash_rmw1 >/dev/null
+	lt_h3_cases
+	echo "$rmw1_was" | sudo tee /sys/module/raidkm/parameters/stash_rmw1 >/dev/null
+	sudo rm -rf "$LT_DIR"
+	rk_dmesg_window_close
+	[ "$RK_DMESG_BAD" = 0 ] && rk_pass "no kernel WARN/BUG during the run" \
+				|| rk_fail "kernel WARN/BUG during the run"
+	rk_summary
+	exit
+fi
+if [ "${LT_ONLY:-}" = repl ]; then
+	lt_repl_case
 	sudo rm -rf "$LT_DIR"
 	rk_dmesg_window_close
 	[ "$RK_DMESG_BAD" = 0 ] && rk_pass "no kernel WARN/BUG during the run" \
