@@ -1434,6 +1434,15 @@ static void __release_stripe(struct r5conf *conf, struct stripe_head *sh,
  */
 #define RAIDKM_STRIPE_CACHE_GROW	64
 #define RAIDKM_STRIPE_CACHE_HOLD	HZ
+/*
+ * Stock's one head at a time (R5_ALLOC_MORE), at most this often.  Stock adds
+ * it when raid5d's loop ends, which under load is rare.  With stripe lanes
+ * the workers release the heads and raid5d's loop ends some 24,000 times a
+ * second, so the same path added ~7,000 heads a second -- past any size set
+ * by hand (which has no budget: rk_grow_max 0): 1024 grew to ~9,000 in 10 s
+ * of 64 KiB random writes (cache-grow G5; stock raid6: +13).
+ */
+#define RAIDKM_STRIPE_CACHE_ONE		(HZ / 10)
 
 static inline bool raidkm_cache_may_grow(struct r5conf *conf)
 {
@@ -1467,10 +1476,10 @@ static inline void raidkm_cache_hold_growth(struct r5conf *conf)
 }
 
 /* stripe heads of this many members that fit in the cache's memory budget */
-static unsigned int raidkm_cache_budget(int disks)
+static unsigned int raidkm_cache_budget(int disks, unsigned long ssize)
 {
 	size_t per = struct_size_t(struct stripe_head, dev, disks) +
-		     (size_t)disks * PAGE_SIZE;
+		     (size_t)disks * max_t(unsigned long, ssize, PAGE_SIZE);
 
 	return clamp_t(unsigned long,
 		       (RAIDKM_STRIPE_CACHE_BUDGET_KB * 1024UL) / per,
@@ -1932,6 +1941,19 @@ init_stripe_shared_pages(struct stripe_head *sh, struct r5conf *conf, int disks)
 }
 #endif
 
+/*
+ * One member's buffer of a stripe head: a page at 4 KiB stripes, one
+ * compound page (rk_stripe_order) when the stripe unit is larger.  The
+ * buffer is contiguous, so page_address() + RAID5_STRIPE_SIZE and a single
+ * bvec of that length (ops_run_io) cover it; put_page() frees either.
+ */
+static struct page *rk_alloc_dev_page(struct r5conf *conf, gfp_t gfp)
+{
+	unsigned int order = rk_stripe_order(conf);
+
+	return order ? alloc_pages(gfp | __GFP_COMP, order) : alloc_page(gfp);
+}
+
 static void shrink_buffers(struct stripe_head *sh)
 {
 	int i;
@@ -1964,7 +1986,7 @@ static int grow_buffers(struct stripe_head *sh, gfp_t gfp)
 	for (i = 0; i < num; i++) {
 		struct page *page;
 
-		if (!(page = alloc_page(gfp))) {
+		if (!(page = rk_alloc_dev_page(sh->raid_conf, gfp))) {
 			return 1;
 		}
 		sh->dev[i].page = page;
@@ -1987,6 +2009,68 @@ static int grow_buffers(struct stripe_head *sh, gfp_t gfp)
 static void stripe_set_idx(sector_t stripe, struct r5conf *conf, int previous,
 			    struct stripe_head *sh);
 
+/*
+ * A cached block the disk may no longer match: not up to date, and, with no
+ * write queued on it, not "overwritten" either.  R5_OVERWRITE outlives the
+ * write that set it (only the skip_copy path clears it), which is harmless
+ * while the page stays up to date; once it is not, a reconstruct-write would
+ * skip reading the block (handle_stripe_dirtying) and encode the parity from
+ * the stale page.  With 4 KiB units skip_copy clears it on most writes; with
+ * larger units (bios come a page at a time: no skip_copy) it stayed set.
+ */
+static inline void rk_dev_invalidate(struct r5dev *dev)
+{
+	clear_bit(R5_UPTODATE, &dev->flags);
+	if (!dev->towrite)
+		clear_bit(R5_OVERWRITE, &dev->flags);
+}
+
+/* sub-unit I/O (STRIPE_SUBIO; see rk_subio_try) */
+/* a member bio of the cycle (ops_run_io): its range of the block.  Never on
+ * a batch, so sh is the stripe the bio is for. */
+static void rk_subio_bio(struct stripe_head *sh, struct bio *bi)
+{
+	bi->bi_iter.bi_sector += sh->sub_off >> 9;
+	bi->bi_io_vec[0].bv_offset += sh->sub_off;
+	bi->bi_io_vec[0].bv_len = sh->sub_len;
+	bi->bi_iter.bi_size = sh->sub_len;
+}
+
+/*
+ * The member sectors this stripe's write cycle writes: the sub-unit range, or
+ * the whole unit.  Bad-block bookkeeping of a write (R5_MadeGood, R5_WriteError)
+ * must cover only them: a sub-unit write that cleared the whole unit's entry
+ * would let a later read take the never-rewritten bad sectors from the disk.
+ * Read on completion and in the next pass, while STRIPE_SUBIO and its range
+ * still hold: rk_subio_maybe_end() runs last in a pass and waits for
+ * dev->written to go, which the clean event of that pass or a later one does,
+ * after the bad-block step of the same pass.
+ */
+static void rk_wr_range(struct r5conf *conf, struct stripe_head *sh,
+			sector_t *first, int *sectors)
+{
+	if (test_bit(STRIPE_SUBIO, &sh->state)) {
+		*first = sh->sector + (sh->sub_off >> 9);
+		*sectors = sh->sub_len >> 9;
+	} else {
+		*first = sh->sector;
+		*sectors = RAID5_STRIPE_SECTORS(conf);
+	}
+}
+
+/* the encode's range (isal_*_syndrome_m callers): offs[0..n) move to it */
+static size_t rk_subio_encode(struct stripe_head *sh, unsigned int *offs,
+			      int n, size_t bytes)
+{
+	int i;
+
+	if (!test_bit(STRIPE_SUBIO, &sh->state))
+		return bytes;
+	for (i = 0; i < n; i++)
+		offs[i] += sh->sub_off;
+	return sh->sub_len;
+}
+
 static void init_stripe(struct stripe_head *sh, sector_t sector, int previous,
 			int dcl_group)
 {
@@ -1999,6 +2083,8 @@ static void init_stripe(struct stripe_head *sh, sector_t sector, int previous,
 	BUG_ON(test_bit(STRIPE_HANDLE, &sh->state));
 	BUG_ON(stripe_operations_active(sh));
 	BUG_ON(sh->batch_head);
+	WARN_ON_ONCE(test_bit(STRIPE_SUBIO, &sh->state));
+	sh->rk_wr_jif = jiffies - HZ;
 
 	pr_debug("init_stripe called, stripe %llu\n",
 		(unsigned long long)sector);
@@ -5912,6 +5998,8 @@ again:
 			bi->bi_io_vec[0].bv_len = RAID5_STRIPE_SIZE(conf);
 			bi->bi_io_vec[0].bv_offset = sh->dev[i].offset;
 			bi->bi_iter.bi_size = RAID5_STRIPE_SIZE(conf);
+			if (test_bit(STRIPE_SUBIO, &sh->state))
+				rk_subio_bio(sh, bi);
 			/*
 			 * If this is discard request, set bi_vcnt 0. We don't
 			 * want to confuse SCSI because SCSI will replace payload
@@ -5960,6 +6048,8 @@ again:
 			rbi->bi_io_vec[0].bv_len = RAID5_STRIPE_SIZE(conf);
 			rbi->bi_io_vec[0].bv_offset = sh->dev[i].offset;
 			rbi->bi_iter.bi_size = RAID5_STRIPE_SIZE(conf);
+			if (test_bit(STRIPE_SUBIO, &sh->state))
+				rk_subio_bio(sh, rbi);
 			/*
 			 * If this is discard request, set bi_vcnt 0. We don't
 			 * want to confuse SCSI because SCSI will replace payload
@@ -6255,11 +6345,27 @@ ops_run_compute5(struct stripe_head *sh, struct raid5_percpu *percpu)
  * makes the same choice).  ISA-L's m == 2 matrix is raid6's (P = XOR,
  * Q = sum 2^d D_d), so the parity bytes are the same either way.  The scrub
  * pair ops_run_check_pq / handle_parity_checks6 must agree on this.
+ *
+ * And at m == 2 when the stripe unit is larger than a page: the async_tx
+ * P+Q helpers are page-sized inside.  async_gen_syndrome's synchronous path
+ * stands in raid6's ONE zero page for a NULL source (RMW: the blocks not
+ * written) and pq_scribble_page, ONE page, for a NULL P or Q, which
+ * async_syndrome_val passes for every Q check -- at 16 KiB the first reads
+ * 12 KiB past the zero page into the parity, the second writes 12 KiB past
+ * the scribble page (memory corruption).  These stripes take the ISA-L
+ * branches, whose encode and update call raid6_call.gen_syndrome /
+ * xor_syndrome directly for m == 2, k >= 2 (any length, and fast without
+ * GFNI, where ISA-L in the kernel is scalar); the scrub re-encode is ISA-L's.
  */
 static inline bool raidkm_sh_isal(struct r5conf *conf, struct stripe_head *sh)
 {
-	return conf->m > 2 || sh->disks - raidkm_sh_m(sh) < 2;
+	return conf->m > 2 || sh->disks - raidkm_sh_m(sh) < 2 ||
+	       (conf->m == 2 && RAID5_STRIPE_SIZE(conf) > PAGE_SIZE);
 }
+
+/* a zero source as long as the largest stripe unit (raid6's zero page is
+ * one page: isal_gen_syndrome_m reads a whole unit from it) */
+static const u8 rk_zero_unit[RK_STRIPE_SIZE_MAX] __aligned(PAGE_SIZE);
 
 /* set_syndrome_sources - populate source buffers for gen_syndrome
  * @srcs - (struct page *) array of size sh->disks
@@ -7132,6 +7238,7 @@ ops_run_prexor5(struct stripe_head *sh, struct raid5_percpu *percpu,
  * ops_run_reconstruct6 (where they're primarily used) but
  * ops_run_prexor6 needs the update helper too. */
 static void isal_update_syndrome_m(struct stripe_head *sh,
+				   struct raid5_percpu *percpu,
 				   struct page **blocks, unsigned int *offs,
 				   int k, size_t bytes);
 
@@ -7161,8 +7268,10 @@ ops_run_prexor6(struct stripe_head *sh, struct raid5_percpu *percpu,
 		 */
 		if (tx)
 			async_tx_quiesce(&tx);
-		isal_update_syndrome_m(sh, blocks, offs, count,
-				       RAID5_STRIPE_SIZE(conf));
+		isal_update_syndrome_m(sh, percpu, blocks, offs, count,
+				       rk_subio_encode(sh, offs,
+						       count + raidkm_sh_m(sh),
+						       RAID5_STRIPE_SIZE(conf)));
 		ops_complete_prexor(sh);
 		return NULL;
 	}
@@ -7453,9 +7562,20 @@ static void isal_gen_syndrome_m(struct stripe_head *sh,
 	for (i = 0; i < k; i++)
 		src[i] = blocks[i]
 			? (unsigned char *)page_address(blocks[i]) + offs[i]
-			: (unsigned char *)raid6_get_zero_page(); /* RHEL 10.2 port fix #2 */
+			: (unsigned char *)rk_zero_unit;
 	for (i = 0; i < m; i++)
 		dst[i] = (unsigned char *)page_address(blocks[k + i]) + offs[k + i];
+
+	/* m == 2 above one page (see raidkm_sh_isal): raid6_call takes any
+	 * length -- only the async_tx wrappers are one page -- and its SIMD
+	 * engine needs no GFNI; same bytes as ISA-L's m=2 matrix.  It wraps
+	 * kernel_fpu itself.  raid6 wants at least 4 disks. */
+	if (m == 2 && k >= 2) {
+		src[k] = dst[0];
+		src[k + 1] = dst[1];
+		raid6_call.gen_syndrome(k + 2, bytes, (void **)src);
+		return;
+	}
 
 	/* ec_encode_data_avx{2,512}_gfni self-wrap kernel_fpu_begin/end
 	 * (see isa-l/gfni_glue.c).  ec_encode_data_base is plain C.  Do
@@ -7493,6 +7613,7 @@ static void isal_gen_syndrome_m(struct stripe_head *sh,
  * ec_encode_data_update_*_gfni self-wrap kernel_fpu — do NOT wrap.
  */
 static void isal_update_syndrome_m(struct stripe_head *sh,
+				   struct raid5_percpu *percpu,
 				   struct page **blocks, unsigned int *offs,
 				   int k, size_t bytes)
 {
@@ -7506,6 +7627,32 @@ static void isal_update_syndrome_m(struct stripe_head *sh,
 	for (i = 0; i < m; i++)
 		coding[i] = (unsigned char *)page_address(blocks[k + i]) +
 			    offs[k + i];
+
+	/* m == 2: raid6 folds data slots start..stop into P/Q in place (the
+	 * stock PQ_XOR_DST op, without its one-page scratch); see
+	 * isal_gen_syndrome_m */
+	if (m == 2 && k >= 2 && raid6_call.xor_syndrome) {
+		/* per-cpu scratch, as isal_gen_syndrome_m's src */
+		void **ptrs = ((struct raidkm_decode_scratch *)percpu->km_decode)->pw;
+		int start = -1, stop = -1;
+
+		for (i = 0; i < k; i++) {
+			ptrs[i] = blocks[i]
+				? page_address(blocks[i]) + offs[i]
+				: (void *)rk_zero_unit;
+			if (blocks[i]) {
+				if (start < 0)
+					start = i;
+				stop = i;
+			}
+		}
+		if (start < 0)
+			return;
+		ptrs[k] = coding[0];
+		ptrs[k + 1] = coding[1];
+		raid6_call.xor_syndrome(k + 2, start, stop, bytes, ptrs);
+		return;
+	}
 
 	for (i = 0; i < k; i++) {
 		unsigned char *src;
@@ -7528,6 +7675,10 @@ static void isal_update_syndrome_m(struct stripe_head *sh,
 						   src, coding);
 	}
 }
+
+/* the raid6 pointer list of the PPL m == 2 encodes (255 pointers: too
+ * big for their stack frames); used with preemption off */
+static DEFINE_PER_CPU(void *[RAIDKM_MAX_STRIPE_DISKS], rk_ppl_ptrs);
 
 /*
  * raid_km redesign: compute all m partial parities for a PPL-logged
@@ -7580,7 +7731,7 @@ void raidkm_compute_partial_parity(struct stripe_head *sh)
 		 * its physical slot, so the positional coefficient is correct
 		 * under either layout.
 		 */
-		void *ptrs[RAIDKM_MAX_STRIPE_DISKS];
+		void **ptrs = *get_cpu_ptr(&rk_ppl_ptrs);
 
 		for (i = 0; i < k; i++) {
 			int slot = raidkm_data_slot(sh, i);
@@ -7591,6 +7742,7 @@ void raidkm_compute_partial_parity(struct stripe_head *sh)
 		ptrs[k]     = page_address(sh->ppl_pages[0]);
 		ptrs[k + 1] = page_address(sh->ppl_pages[1]);
 		raid6_call.gen_syndrome(k + 2, bytes, ptrs);
+		put_cpu_ptr(&rk_ppl_ptrs);
 		return;
 	}
 
@@ -7650,7 +7802,7 @@ void raidkm_ppl_encode_modified(struct r5conf *conf, void **src,
 	/* raid6 wants at least 4 disks: k == 1 takes ISA-L, as
 	 * raidkm_compute_partial_parity() does, so both sides agree */
 	if (m == 2 && k >= 2) {
-		void *ptrs[RAIDKM_MAX_STRIPE_DISKS];
+		void **ptrs = *get_cpu_ptr(&rk_ppl_ptrs);
 		int c;
 
 		for (c = 0; c < k; c++)
@@ -7658,6 +7810,7 @@ void raidkm_ppl_encode_modified(struct r5conf *conf, void **src,
 		ptrs[k]     = cod[0];
 		ptrs[k + 1] = cod[1];
 		raid6_call.gen_syndrome(k + 2, bytes, ptrs);
+		put_cpu_ptr(&rk_ppl_ptrs);
 	} else {
 		/*
 		 * PPL recovery runs at assembly against the current geometry
@@ -7735,16 +7888,18 @@ again:
 		 * Quiesce before reading, otherwise we'd encode stale bytes
 		 * and the parity would not match a fresh full-stripe encode.
 		 */
+		size_t bytes;
+
 		if (tx)
 			async_tx_quiesce(&tx);
+		bytes = rk_subio_encode(sh, offs, count + raidkm_sh_m(sh),
+					RAID5_STRIPE_SIZE(sh->raid_conf));
 		if (synflags == SYNDROME_SRC_WRITTEN)
-			isal_update_syndrome_m(sh, blocks, offs,
-					       count,
-					       RAID5_STRIPE_SIZE(sh->raid_conf));
+			isal_update_syndrome_m(sh, percpu, blocks, offs,
+					       count, bytes);
 		else
 			isal_gen_syndrome_m(sh, percpu, blocks, offs,
-					    count,
-					    RAID5_STRIPE_SIZE(sh->raid_conf));
+					    count, bytes);
 		if (last_stripe) {
 			atomic_inc(&head_sh->count);
 			ops_complete_reconstruct(head_sh);
@@ -8125,6 +8280,11 @@ static void raid5_grow_cache(struct r5conf *conf)
 			  conf->rk_grow_max - conf->max_nr_stripes);
 	else if (READ_ONCE(conf->rk_grow_max) && !raidkm_cache_may_grow(conf))
 		n = 0;	/* an auto-sized cache stays within its budget */
+	else if (time_before(jiffies, READ_ONCE(conf->rk_grow_one) +
+					RAIDKM_STRIPE_CACHE_ONE))
+		n = 0;	/* stock's pace (RAIDKM_STRIPE_CACHE_ONE) */
+	else
+		WRITE_ONCE(conf->rk_grow_one, jiffies);
 	while (n > 0 && grow_one_stripe(conf, __GFP_NOWARN))
 		n--;
 	/* memory is short: no batches for a while */
@@ -8225,7 +8385,7 @@ static int resize_chunks(struct r5conf *conf, int new_disks, int new_sectors)
 
 		percpu = per_cpu_ptr(conf->percpu, cpu);
 		err = scribble_alloc(percpu, new_disks,
-				     new_sectors / RAID5_STRIPE_SECTORS(conf));
+				     new_sectors / (DEFAULT_STRIPE_SIZE >> 9));
 		if (err)
 			break;
 	}
@@ -8436,7 +8596,7 @@ static int __resize_stripes(struct r5conf *conf, int newsize)
 #else
 		for (i=conf->raid_disks; i < newsize; i++)
 			if (nsh->dev[i].page == NULL) {
-				struct page *p = alloc_page(GFP_NOIO);
+				struct page *p = rk_alloc_dev_page(conf, GFP_NOIO);
 				nsh->dev[i].page = p;
 				nsh->dev[i].orig_page = p;
 				nsh->dev[i].offset = 0;
@@ -8487,7 +8647,8 @@ static int resize_stripes(struct r5conf *conf, int newsize)
 	memalloc_noio_restore(noio);
 	if (!err && READ_ONCE(conf->rk_grow_max))
 		WRITE_ONCE(conf->rk_grow_max,
-			   max(raidkm_cache_budget(newsize),
+			   max(raidkm_cache_budget(newsize,
+						   RAID5_STRIPE_SIZE(conf)),
 			       conf->min_nr_stripes));
 	return err;
 }
@@ -8792,6 +8953,8 @@ static void raid5_end_write_request(struct bio *bi)
 	int disks = sh->disks, i;
 	struct md_rdev *rdev;
 	int replacement = 0;
+	sector_t wr_first;
+	int wr_sectors;
 
 	for (i = 0 ; i < disks; i++) {
 		/* WRITE-side map: must match the ops_run_io issue lookup
@@ -8824,11 +8987,11 @@ static void raid5_end_write_request(struct bio *bi)
 		BUG();
 		return;
 	}
+	rk_wr_range(conf, sh, &wr_first, &wr_sectors);
 	if (replacement) {
 		if (bi->bi_status)
 			md_error(conf->mddev, rdev);
-		else if (rk_has_badblock(rdev, sh->sector,
-					 RAID5_STRIPE_SECTORS(conf)))
+		else if (rk_has_badblock(rdev, wr_first, wr_sectors))
 			set_bit(R5_MadeGoodRepl, &sh->dev[i].flags);
 	} else {
 		if (bi->bi_status) {
@@ -8838,8 +9001,7 @@ static void raid5_end_write_request(struct bio *bi)
 			if (!test_and_set_bit(WantReplacement, &rdev->flags))
 				set_bit(MD_RECOVERY_NEEDED,
 					&rdev->mddev->recovery);
-		} else if (rk_has_badblock(rdev, sh->sector,
-					   RAID5_STRIPE_SECTORS(conf))) {
+		} else if (rk_has_badblock(rdev, wr_first, wr_sectors)) {
 			set_bit(R5_MadeGood, &sh->dev[i].flags);
 			if (test_bit(R5_ReadError, &sh->dev[i].flags))
 				/* That was a successful write so make
@@ -9623,6 +9785,234 @@ schedule_reconstruction(struct stripe_head *sh, struct stripe_head_state *s,
 }
 
 /*
+ * Sub-unit I/O (stripe unit > page).  A write cycle whose bios cover only
+ * part of the unit reads, encodes and writes only that part of each block,
+ * page aligned: a 4 KiB random write in a 16 KiB unit moves 4 KiB per member
+ * instead of 16.  Parity is computed position by position, so a range of P
+ * and Q depends on the same range of the data and nothing else.
+ *
+ * handle_stripe enters it (rk_subio_try) before its first read when the
+ * stripe is idle -- nothing locked, no read bio, no compute, check or
+ * reconstruct -- healthy, not syncing and not batched, after dropping its
+ * cached blocks: every block of the cycle is then valid in the range only,
+ * which is all the cycle reads, encodes (isal_*_syndrome_m) and writes
+ * (ops_run_io).  Until the stripe has no bio and nothing in flight, a bio
+ * that reaches outside the range bounces (stripe_bio_overlaps); a bio inside
+ * it joins, as on any stripe.  The end (rk_subio_maybe_end, last thing in
+ * handle_stripe) drops the blocks again and wakes the bounced.  Entry, end
+ * and the bounce test are under stripe_lock.  Only the m >= 2 encode paths
+ * (raidkm_sh_isal) take a range: m == 1 never enters.
+ */
+static int rk_subio = 1;
+module_param(rk_subio, int, 0644);
+MODULE_PARM_DESC(rk_subio, "stripe unit > page: partial writes move only the page-aligned range they cover (default 1)");
+
+#define RK_PAGE_SECTORS	(PAGE_SIZE >> 9)
+
+/* stripe_lock held, STRIPE_SUBIO set */
+static bool rk_subio_outside(struct stripe_head *sh, struct bio *bi,
+			     int dd_idx)
+{
+	struct r5dev *dev = &sh->dev[dd_idx];
+	sector_t lo = max(bi->bi_iter.bi_sector, dev->sector);
+	sector_t hi = min(bio_end_sector(bi),
+			  dev->sector + RAID5_STRIPE_SECTORS(sh->raid_conf));
+	sector_t off = dev->sector + (sh->sub_off >> 9);
+
+	return lo < off || hi > off + (sh->sub_len >> 9);
+}
+
+/* someone bounced off the stripe and waits for it (R5_Overlap) */
+static bool rk_subio_has_waiter(struct stripe_head *sh)
+{
+	int i;
+
+	for (i = 0; i < sh->disks; i++)
+		if (test_bit(R5_Overlap, &sh->dev[i].flags))
+			return true;
+	return false;
+}
+
+/*
+ * Sub-unit mode is for random writes.  In a sequential stream the next
+ * writes land beside the first in the same unit; in sub-unit mode each
+ * would bounce off the range and sleep for the whole cycle -- in the
+ * submitter, which for io_uring is the one task issuing every write of the
+ * stream (raidkm takes no REQ_NOWAIT), so the stream stops each time.
+ * Joining one full-unit cycle is what the plain path does well.  A stream
+ * is told by its source (rk_subio_seq_neighbour): the stripe it came from
+ * has a write queued or in flight, or had one added in the last
+ * RK_SUBIO_SEQ_MS -- a stream that stalled for a cycle (a few ms on NVMe)
+ * found its source idle, bounced, stalled again, and kept doing so.  A look,
+ * not a lock on the other stripe: a wrong guess only costs bytes (a random
+ * write whose neighbour was just written goes in a full unit).
+ */
+#define RK_SUBIO_SEQ_MS	10
+
+/* the stripe at @sector has a write queued or in flight on a member block
+ * (only the members @sh writes, with @same_dev), or had one added in the
+ * last RK_SUBIO_SEQ_MS */
+static bool rk_subio_head_writing(struct r5conf *conf, struct stripe_head *sh,
+				  sector_t sector, bool same_dev)
+{
+	struct stripe_head *psh;
+	bool busy = false;
+	int h, i;
+
+	h = stripe_hash_locks_hash(conf, sector, sh->dcl_group);
+	spin_lock_irq(conf->hash_locks + h);
+	psh = __find_stripe(conf, sector, sh->generation, sh->dcl_group);
+	busy = psh && time_before(jiffies, READ_ONCE(psh->rk_wr_jif) +
+				  msecs_to_jiffies(RK_SUBIO_SEQ_MS) + 1);
+	for (i = 0; psh && !busy && i < sh->disks && i < psh->disks; i++)
+		busy = (!same_dev || READ_ONCE(sh->dev[i].towrite)) &&
+		       (READ_ONCE(psh->dev[i].towrite) ||
+			READ_ONCE(psh->dev[i].written) ||
+			test_bit(R5_Wantdrain, &psh->dev[i].flags));
+	spin_unlock_irq(conf->hash_locks + h);
+	return busy;
+}
+
+/*
+ * Where a sequential stream comes from.  Inside a chunk, from the unit one
+ * back on the same member.  Into the first unit of a chunk, from the end of
+ * the previous chunk in data order: the same row's last unit on the member
+ * before (the stripe one chunk on, less a unit), or, for the row's first
+ * data member, the previous row's last unit (the stripe one unit back, on
+ * the last data member).  Missing the chunk starts put one unit in four
+ * of a sequential 4 KiB stream at 16 KiB into sub-unit mode.
+ */
+static bool rk_subio_seq_neighbour(struct r5conf *conf, struct stripe_head *sh)
+{
+	sector_t ss = RAID5_STRIPE_SECTORS(conf);
+	bool chunk_start = !(sh->sector & (conf->chunk_sectors - 1));
+
+	if (sh->sector >= ss &&
+	    rk_subio_head_writing(conf, sh, sh->sector - ss, !chunk_start))
+		return true;
+	return chunk_start && conf->chunk_sectors > ss &&
+	       rk_subio_head_writing(conf, sh,
+				     sh->sector + conf->chunk_sectors - ss,
+				     false);
+}
+
+static void rk_subio_try(struct r5conf *conf, struct stripe_head *sh,
+			 struct stripe_head_state *s)
+{
+	sector_t ss = RAID5_STRIPE_SECTORS(conf), lo = ss, hi = 0;
+	int i;
+
+	if (ss <= RK_PAGE_SECTORS || !READ_ONCE(rk_subio) || !s->to_write ||
+	    s->to_read || s->failed || s->syncing || s->replacing ||
+	    s->expanding || s->expanded || s->locked || s->compute ||
+	    s->written || s->injournal || s->to_fill || sh->batch_head ||
+	    sh->reconstruct_state || sh->check_state ||
+	    stripe_operations_active(sh) || !raidkm_sh_isal(conf, sh) ||
+	    test_bit(STRIPE_SUBIO, &sh->state) ||
+	    test_bit(STRIPE_SUBIO_OFF, &sh->state) ||
+	    test_bit(STRIPE_DISCARD, &sh->state) ||
+	    test_bit(STRIPE_ROW_SYNC, &sh->state) ||
+	    test_bit(STRIPE_SYNC_REQUESTED, &sh->state) ||
+	    test_bit(STRIPE_SYNCING, &sh->state) ||
+	    test_bit(STRIPE_COMPUTE_RUN, &sh->state) ||
+	    test_bit(STRIPE_BIOFILL_RUN, &sh->state) ||
+	    /* without the preread token the cycle would wait on
+	     * delayed_list, the range bouncing its neighbours meanwhile */
+	    !test_bit(STRIPE_PREREAD_ACTIVE, &sh->state) ||
+	    rk_subio_seq_neighbour(conf, sh))
+		return;
+
+	spin_lock_irq(&sh->stripe_lock);
+	for (i = 0; i < sh->disks; i++) {
+		struct r5dev *dev = &sh->dev[i];
+		struct bio *bi;
+
+		if (dev->toread || dev->read || dev->written ||
+		    test_bit(R5_LOCKED, &dev->flags) ||
+		    test_bit(R5_Wantcompute, &dev->flags))
+			goto out;	/* raced in since analyse_stripe */
+		for (bi = dev->towrite; bi;
+		     bi = r5_next_bio(conf, bi, dev->sector)) {
+			lo = min(lo, max(bi->bi_iter.bi_sector, dev->sector) -
+				     dev->sector);
+			hi = max(hi, min(bio_end_sector(bi), dev->sector + ss) -
+				     dev->sector);
+		}
+	}
+	lo = round_down(lo, RK_PAGE_SECTORS);
+	hi = round_up(hi, RK_PAGE_SECTORS);
+	if (hi <= lo || hi - lo >= ss)
+		goto out;
+	for (i = 0; i < sh->disks; i++)
+		rk_dev_invalidate(&sh->dev[i]);
+	s->uptodate = 0;
+	sh->sub_off = lo << 9;
+	sh->sub_len = (hi - lo) << 9;
+	set_bit(STRIPE_SUBIO, &sh->state);
+out:
+	spin_unlock_irq(&sh->stripe_lock);
+}
+
+/*
+ * End of sub-unit mode, last thing in handle_stripe: when the stripe has no
+ * bio left and nothing in flight; or, nothing in flight, earlier, when
+ * something waits for it -- a bounced bio, a sync request (handle_stripe does
+ * not start a sync in this mode), or a write parked on delayed_list for a
+ * preread token, under which the range would bounce its neighbours for as
+ * long as the throttle lasts.  The bios still queued then go on in full
+ * units: the blocks are dropped, so their next cycle reads them whole.
+ */
+static void rk_subio_maybe_end(struct r5conf *conf, struct stripe_head *sh)
+{
+	bool woke = false, idle = true, early;
+	int i;
+
+	if (test_bit(STRIPE_SUBIO_OFF, &sh->state) &&
+	    !raidkm_sh_has_bios(sh))
+		clear_bit(STRIPE_SUBIO_OFF, &sh->state);
+	if (!test_bit(STRIPE_SUBIO, &sh->state) ||
+	    sh->reconstruct_state || sh->check_state ||
+	    stripe_operations_active(sh) ||
+	    test_bit(STRIPE_COMPUTE_RUN, &sh->state) ||
+	    test_bit(STRIPE_BIOFILL_RUN, &sh->state))
+		return;
+	spin_lock_irq(&sh->stripe_lock);
+	for (i = 0; i < sh->disks; i++) {
+		struct r5dev *dev = &sh->dev[i];
+
+		if (dev->read || dev->written ||
+		    test_bit(R5_LOCKED, &dev->flags) ||
+		    test_bit(R5_Wantcompute, &dev->flags)) {
+			spin_unlock_irq(&sh->stripe_lock);
+			return;		/* in flight */
+		}
+		if (dev->toread || dev->towrite)
+			idle = false;
+	}
+	early = test_bit(STRIPE_DELAYED, &sh->state) ||
+		test_bit(STRIPE_SYNC_REQUESTED, &sh->state) ||
+		rk_subio_has_waiter(sh);
+	if (!idle && !early) {
+		spin_unlock_irq(&sh->stripe_lock);
+		return;
+	}
+	for (i = 0; i < sh->disks; i++)
+		rk_dev_invalidate(&sh->dev[i]);
+	if (!idle)	/* what is left goes in full units */
+		set_bit(STRIPE_SUBIO_OFF, &sh->state);
+	clear_bit(STRIPE_SUBIO, &sh->state);
+	for (i = 0; i < sh->disks; i++)
+		if (test_and_clear_bit(R5_Overlap, &sh->dev[i].flags))
+			woke = true;
+	spin_unlock_irq(&sh->stripe_lock);
+	if (woke)
+		raidkm_overlap_woke(conf);
+	/* a sync request waits for the next pass */
+	if (!idle || test_bit(STRIPE_SYNC_REQUESTED, &sh->state))
+		set_bit(STRIPE_HANDLE, &sh->state);
+}
+
+/*
  * A discard is done with @sh and took it out of the hash (stripe_lock held):
  * whoever still holds it from before must get the sector's stripe again
  * (raid5_get_active_stripe) instead of joining this one
@@ -9645,6 +10035,16 @@ static bool stripe_bio_overlaps(struct stripe_head *sh, struct bio *bi,
 
 	/* Don't allow new IO added to stripes in batch list */
 	if (sh->batch_head)
+		return true;
+
+	/* sub-unit I/O: the cycle's blocks are valid in its range only.  Once
+	 * a bio or a sync request waits for the stripe, in-range bios wait
+	 * too, so the range drains and neither is starved (a sync does not
+	 * start in this mode: a hot block rewritten at depth would keep a new
+	 * cycle in flight at every pass, and the resync would never end) */
+	if (test_bit(STRIPE_SUBIO, &sh->state) &&
+	    (rk_subio_outside(sh, bi, dd_idx) || rk_subio_has_waiter(sh) ||
+	     test_bit(STRIPE_SYNC_REQUESTED, &sh->state)))
 		return true;
 
 	/*
@@ -9759,6 +10159,7 @@ static bool __add_stripe_bio(struct stripe_head *sh, struct bio *bi,
 		bip = &sh->dev[dd_idx].towrite;
 		if (!*bip)
 			firstwrite = true;
+		WRITE_ONCE(sh->rk_wr_jif, jiffies);
 	} else {
 		bip = &sh->dev[dd_idx].toread;
 	}
@@ -12134,7 +12535,7 @@ static bool raidkm_csum_sync_reread(struct r5conf *conf, struct stripe_head *sh)
 		    !dev->towrite && !dev->written &&
 		    !test_bit(R5_Wantwrite, &dev->flags) &&
 		    !test_bit(R5_InJournal, &dev->flags))
-			clear_bit(R5_UPTODATE, &dev->flags);
+			rk_dev_invalidate(dev);
 	}
 	return true;
 }
@@ -12189,6 +12590,7 @@ static void handle_stripe(struct stripe_head *sh)
 		if (!test_bit(STRIPE_R5C_PARTIAL_STRIPE, &sh->state) &&
 		    !test_bit(STRIPE_R5C_FULL_STRIPE, &sh->state) &&
 		    !test_bit(STRIPE_DISCARD, &sh->state) &&
+		    !test_bit(STRIPE_SUBIO, &sh->state) &&
 		    raidkm_csum_sync_reread(conf, sh) &&
 		    test_and_clear_bit(STRIPE_SYNC_REQUESTED, &sh->state)) {
 			set_bit(STRIPE_SYNCING, &sh->state);
@@ -12383,6 +12785,8 @@ static void handle_stripe(struct stripe_head *sh)
 				 test_bit(R5_Discard, &qdev->flags))))) &&
 	    !(unlikely(conf->stash) && raidkm_stash_ack_wait(sh)))
 		handle_stripe_clean_event(conf, sh, disks);
+
+	rk_subio_try(conf, sh, &s);
 
 	if (s.just_cached)
 		r5c_handle_cached_data_endio(conf, sh, disks);
@@ -12628,19 +13032,22 @@ finish:
 			struct md_rdev *rdev;
 			struct r5dev *dev = &sh->dev[i];
 			int pd = raidkm_sh_pdisk(conf, sh, i);
+			sector_t wr_first;
+			int wr_sectors;
 
+			rk_wr_range(conf, sh, &wr_first, &wr_sectors);
 			if (test_and_clear_bit(R5_WriteError, &dev->flags)) {
 				/* We own a safe reference to the rdev */
 				rdev = conf->disks[pd].rdev;
-				if (!rk_set_badblocks(rdev, sh->sector,
-							RAID5_STRIPE_SECTORS(conf), 0))
+				if (!rk_set_badblocks(rdev, wr_first,
+						      wr_sectors, 0))
 					md_error(conf->mddev, rdev);
 				rdev_dec_pending(rdev, conf->mddev);
 			}
 			if (test_and_clear_bit(R5_MadeGood, &dev->flags)) {
 				rdev = conf->disks[pd].rdev;
-				rdev_clear_badblocks(rdev, sh->sector,
-						     RAID5_STRIPE_SECTORS(conf), 0);
+				rdev_clear_badblocks(rdev, wr_first,
+						     wr_sectors, 0);
 				rdev_dec_pending(rdev, conf->mddev);
 			}
 			if (test_and_clear_bit(R5_MadeGoodRepl, &dev->flags)) {
@@ -12648,8 +13055,8 @@ finish:
 				if (!rdev)
 					/* rdev have been moved down */
 					rdev = conf->disks[pd].rdev;
-				rdev_clear_badblocks(rdev, sh->sector,
-						     RAID5_STRIPE_SECTORS(conf), 0);
+				rdev_clear_badblocks(rdev, wr_first,
+						     wr_sectors, 0);
 				rdev_dec_pending(rdev, conf->mddev);
 			}
 		}
@@ -12670,6 +13077,7 @@ finish:
 			md_wakeup_thread(conf->mddev->thread);
 	}
 
+	rk_subio_maybe_end(conf, sh);
 	clear_bit_unlock(STRIPE_ACTIVE, &sh->state);
 }
 
@@ -14166,6 +14574,8 @@ static bool __raidkm_row_claim_stripe(struct r5conf *conf,
 	 * flag only after the verdict).
 	 */
 	if (conf->csum && !list_empty(&sh->csum_list))
+		busy = true;
+	if (test_bit(STRIPE_SUBIO, &sh->state))
 		busy = true;
 	for (i = 0; !busy && i < sh->disks; i++)
 		if (sh->dev[i].toread || sh->dev[i].towrite ||
@@ -16459,13 +16869,14 @@ static bool raidkm_row_write_lock(struct r5conf *conf,
 			   test_bit(STRIPE_BIT_DELAY, &sh->state) ||
 			   test_bit(STRIPE_IL_WAIT, &sh->state) ||
 			   test_bit(STRIPE_ROW_SYNC, &sh->state) ||
+			   test_bit(STRIPE_SUBIO, &sh->state) ||
 			   (conf->stash &&
 			    (test_bit(STRIPE_STASH_PARKED, &sh->state) ||
 			     sh->stash_st || raidkm_sh_has_bios(sh)))))
 			busy = true;
 		else if (sh)
 			for (i = 0; i < sh->disks; i++)
-				clear_bit(R5_UPTODATE, &sh->dev[i].flags);
+				rk_dev_invalidate(&sh->dev[i]);
 		spin_unlock_irq(conf->hash_locks + h);
 	}
 	if (busy)
@@ -19760,7 +20171,8 @@ again:
 		raid5_release_stripe(sh);
 		goto again;
 	}
-	if (test_bit(STRIPE_DISCARD, &sh->state)) {
+	if (test_bit(STRIPE_DISCARD, &sh->state) ||
+	    test_bit(STRIPE_SUBIO, &sh->state)) {
 		seq = raidkm_overlap_mark(conf, &sh->dev[sh->pd_idx].flags);
 		spin_unlock_irq(&sh->stripe_lock);
 		raid5_release_stripe(sh);
@@ -25241,12 +25653,38 @@ raid5_show_stripe_size(struct mddev  *mddev, char *page)
 	return ret;
 }
 
-#if PAGE_SIZE != DEFAULT_STRIPE_SIZE
+/*
+ * Features that keep 4 KiB stripe units (they record, list or checksum per
+ * 4 KiB stripe): a larger unit is refused while one is on.  The unit is not
+ * kept on disk, so an assembled array starts at 4 KiB, where each of them
+ * starts; the ones that can be switched on later (journal, PPL, reshape)
+ * check rk_stripe_is_default().
+ */
+static const char *rk_big_stripe_blocker(struct r5conf *conf)
+{
+	if (conf->stash)
+		return "the stash";
+	if (conf->lost)
+		return "the lost list";
+	if (conf->il)
+		return "the intent log";
+	if (conf->csum)
+		return "native checksums";
+	if (conf->dcl)
+		return "a declustered layout";
+	if (raid5_has_log(conf))
+		return "a journal";
+	if (raid5_has_ppl(conf))
+		return "PPL";
+	return NULL;
+}
+
 static ssize_t
 raid5_store_stripe_size(struct mddev  *mddev, const char *page, size_t len)
 {
 	struct r5conf *conf;
 	unsigned long new;
+	const char *why;
 	int err;
 	int size;
 
@@ -25256,13 +25694,14 @@ raid5_store_stripe_size(struct mddev  *mddev, const char *page, size_t len)
 		return -EINVAL;
 
 	/*
-	 * The value should not be bigger than PAGE_SIZE. It requires to
-	 * be multiple of DEFAULT_STRIPE_SIZE and the value should be power
-	 * of two.
+	 * A power of two, a multiple of DEFAULT_STRIPE_SIZE; at most PAGE_SIZE
+	 * on larger pages (they share pages between members), at most
+	 * RK_STRIPE_SIZE_MAX on 4 KiB pages (a compound page per member).
 	 */
-	if (new % DEFAULT_STRIPE_SIZE != 0 ||
-			new > PAGE_SIZE || new == 0 ||
-			new != roundup_pow_of_two(new))
+	if (new % DEFAULT_STRIPE_SIZE != 0 || new == 0 ||
+	    new != roundup_pow_of_two(new) ||
+	    new > (PAGE_SIZE == DEFAULT_STRIPE_SIZE ?
+		   RK_STRIPE_SIZE_MAX : PAGE_SIZE))
 		return -EINVAL;
 	if (raid5_tunable_is(mddev, R5T_STRIPE_SIZE, new))
 		return len;
@@ -25288,10 +25727,22 @@ raid5_store_stripe_size(struct mddev  *mddev, const char *page, size_t len)
 		err = -EBUSY;
 		goto out_unlock;
 	}
-	/* the stash records and solves 4 KiB stripes (raidkm_stash_init) */
-	if (conf->stash) {
-		err = -EINVAL;
-		goto out_unlock;
+	if (new > DEFAULT_STRIPE_SIZE) {
+		/* a stripe unit never crosses a chunk */
+		if ((mddev->chunk_sectors << 9) % new ||
+		    (mddev->new_chunk_sectors << 9) % new) {
+			pr_err("md/raid:%s: stripe_size %lu: the chunk size is not a multiple of it\n",
+			       mdname(mddev), new);
+			err = -EINVAL;
+			goto out_unlock;
+		}
+		why = rk_big_stripe_blocker(conf);
+		if (why) {
+			pr_err("md/raid:%s: stripe_size %lu: not with %s (4 KiB stripes only)\n",
+			       mdname(mddev), new, why);
+			err = -EINVAL;
+			goto out_unlock;
+		}
 	}
 
 	mutex_lock(&conf->cache_size_mutex);
@@ -25302,10 +25753,23 @@ raid5_store_stripe_size(struct mddev  *mddev, const char *page, size_t len)
 	conf->stripe_size = new;
 	conf->stripe_shift = ilog2(new) - 9;
 	conf->stripe_sectors = new >> 9;
+	if (conf->rk_grow_max) {
+		/* auto-sized cache: the same memory budget, in heads of the
+		 * new unit (raidkm_cache_budget), as at creation */
+		unsigned int budget = raidkm_cache_budget(conf->pool_size, new);
+
+		conf->rk_grow_max = budget;
+		conf->min_nr_stripes = min_t(unsigned int, budget,
+					     RAIDKM_STRIPE_CACHE_START);
+		size = clamp_t(int, size, conf->min_nr_stripes, budget);
+	}
 	if (grow_stripes(conf, size)) {
 		pr_warn("md/raid:%s: couldn't allocate buffers\n",
 				mdname(mddev));
 		err = -ENOMEM;
+	} else {
+		pr_info("md/raid:%s: stripe_size %lu, %d stripe heads\n",
+			mdname(mddev), new, size);
 	}
 	mutex_unlock(&conf->cache_size_mutex);
 
@@ -25318,12 +25782,6 @@ static struct md_sysfs_entry
 raid5_stripe_size = __ATTR(stripe_size, 0644,
 			 raid5_show_stripe_size,
 			 raid5_store_stripe_size);
-#else
-static struct md_sysfs_entry
-raid5_stripe_size = __ATTR(stripe_size, 0444,
-			 raid5_show_stripe_size,
-			 NULL);
-#endif
 
 static ssize_t
 raid5_show_preread_threshold(struct mddev *mddev, char *page)
@@ -27464,7 +27922,12 @@ static void free_scratch_buffer(struct r5conf *conf, struct raid5_percpu *percpu
 static int alloc_scratch_buffer(struct r5conf *conf, struct raid5_percpu *percpu)
 {
 	if (conf->effective_level == 6 && !percpu->spare_page) {
-		percpu->spare_page = alloc_page(GFP_KERNEL);
+		/* one stripe unit (m>2 scrub, syndrome check): sized for the
+		 * largest, so a stripe_size change needs no re-allocation */
+		percpu->spare_page = RK_STRIPE_SIZE_MAX > PAGE_SIZE ?
+			alloc_pages(GFP_KERNEL | __GFP_COMP,
+				    get_order(RK_STRIPE_SIZE_MAX)) :
+			alloc_page(GFP_KERNEL);
 		if (!percpu->spare_page)
 			return -ENOMEM;
 	}
@@ -27476,12 +27939,14 @@ static int alloc_scratch_buffer(struct r5conf *conf, struct raid5_percpu *percpu
 			return -ENOMEM;
 	}
 
+	/* stripes of the smallest unit: stripe_size can drop back to it at
+	 * run time (raid5_store_stripe_size), which resizes no scribble */
 	if (scribble_alloc(percpu,
 			   max(conf->raid_disks,
 			       conf->previous_raid_disks),
 			   max(conf->chunk_sectors,
 			       conf->prev_chunk_sectors)
-			   / RAID5_STRIPE_SECTORS(conf))) {
+			   / (DEFAULT_STRIPE_SIZE >> 9))) {
 		free_scratch_buffer(conf, percpu);
 		return -ENOMEM;
 	}
@@ -27826,11 +28291,9 @@ static struct r5conf *setup_conf(struct mddev *mddev)
 	if (conf == NULL)
 		goto abort;
 
-#if PAGE_SIZE != DEFAULT_STRIPE_SIZE
 	conf->stripe_size = DEFAULT_STRIPE_SIZE;
 	conf->stripe_shift = ilog2(DEFAULT_STRIPE_SIZE) - 9;
 	conf->stripe_sectors = DEFAULT_STRIPE_SIZE >> 9;
-#endif
 	INIT_LIST_HEAD(&conf->free_list);
 	INIT_LIST_HEAD(&conf->pending_list);
 	conf->pending_data = kcalloc(PENDING_IO_MAX,
@@ -28241,12 +28704,15 @@ static struct r5conf *setup_conf(struct mddev *mddev)
 		/* the same bounds raid_km_set_cache_size() accepts */
 		conf->min_nr_stripes = clamp(scs, 17, RAID5_MAX_NR_STRIPES);
 	} else if (scs < 0) {
-		unsigned int budget = raidkm_cache_budget(max_disks);
+		unsigned int budget = raidkm_cache_budget(max_disks,
+						RAID5_STRIPE_SIZE(conf));
 
 		conf->min_nr_stripes = min_t(unsigned int, budget,
 					     RAIDKM_STRIPE_CACHE_START);
 		conf->rk_grow_max = budget;
 	}
+	/* jiffies start 5 min before the wrap: 0 would read as just now */
+	conf->rk_grow_one = jiffies - RAIDKM_STRIPE_CACHE_ONE;
 	conf->row_write_depth_auto = rwd <= 0;
 	conf->row_write_depth = conf->row_write_depth_auto ?
 		raidkm_row_write_depth_auto(conf) :
@@ -29762,6 +30228,9 @@ static int raid5_add_disk(struct mddev *mddev, struct md_rdev *rdev)
 		if (conf->lost)
 			return -EINVAL;
 
+		/* the journal keeps 4 KiB stripes (rk_big_stripe_blocker) */
+		if (!rk_stripe_is_default(conf))
+			return -EINVAL;
 		rdev->raid_disk = 0;
 		/*
 		 * The array is in readonly mode if journal is missing, so no
@@ -30165,6 +30634,12 @@ static int check_reshape(struct mddev *mddev)
 
 	if (raid5_has_log(conf) || raid5_has_ppl(conf))
 		return -EINVAL;
+	/* reshape bands and their checksums are in 4 KiB units */
+	if (!rk_stripe_is_default(conf)) {
+		pr_err("md/raid:%s: reshape needs stripe_size %d\n",
+		       mdname(mddev), DEFAULT_STRIPE_SIZE);
+		return -EINVAL;
+	}
 	/* lost list v1: its entries are member positions of this geometry */
 	if (conf->lost && (mddev->delta_disks ||
 			   mddev->new_layout != mddev->layout ||
@@ -30486,6 +30961,14 @@ static int raid5_start_reshape(struct mddev *mddev)
 		pr_err("md/raid:%s: intent log: a reshape is not supported with it\n",
 		       mdname(mddev));
 		return -EBUSY;
+	}
+	/* every reshape starts here (sync_action "reshape" too, and a staged
+	 * layout change that check_reshape let through): its bands and their
+	 * checksums are in 4 KiB units */
+	if (!rk_stripe_is_default(conf)) {
+		pr_err("md/raid:%s: reshape needs stripe_size %d\n",
+		       mdname(mddev), DEFAULT_STRIPE_SIZE);
+		return -EINVAL;
 	}
 	if (conf->dcl)
 		return raidkm_dcl_start_reshape(mddev);
@@ -31415,6 +31898,11 @@ static int raid5_change_consistency_policy(struct mddev *mddev, const char *buf)
 	if (!conf) {
 		mddev_unlock_and_resume(mddev);
 		return -ENODEV;
+	}
+	/* PPL and the journal keep 4 KiB stripes (rk_big_stripe_blocker) */
+	if (!rk_stripe_is_default(conf)) {
+		mddev_unlock_and_resume(mddev);
+		return -EINVAL;
 	}
 
 	if (strncmp(buf, "ppl", 3) == 0) {

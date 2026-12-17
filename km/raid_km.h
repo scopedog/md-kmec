@@ -399,6 +399,10 @@ struct stripe_head {
 						 * of a row share one device sector
 						 * (D3).  Always 0 on non-declustered
 						 * arrays. */
+	unsigned short		sub_off, sub_len; /* STRIPE_SUBIO: the byte
+						 * range of each block in use */
+	unsigned long		rk_wr_jif;	/* jiffies a write was last
+						 * added (rk_subio_seq_neighbour) */
 	atomic_t		row_wpending;	/* row layer: member writes of this
 						 * stripe still out (+1 guard while
 						 * ops_run_io is issuing them) */
@@ -678,6 +682,12 @@ enum {
 				 * (raidkm_lost_stripe_park) */
 	STRIPE_ON_LANE,		/* sh->lru is on sh->lane's lists: set and
 				 * cleared under the lane's lock (r5lane) */
+	STRIPE_SUBIO,		/* stripe unit > page: this write cycle reads,
+				 * encodes and writes only bytes sub_off ..
+				 * sub_off + sub_len of each block (rk_subio_*);
+				 * set and cleared under stripe_lock */
+	STRIPE_SUBIO_OFF,	/* sub-unit mode ended early (rk_subio_maybe_end):
+				 * not again until the stripe has no bio left */
 };
 
 #define STRIPE_EXPAND_SYNC_FLAGS \
@@ -983,11 +993,12 @@ struct r5conf {
 	 */
 	unsigned int		rk_grow_max;
 	unsigned long		rk_grow_hold;	/* batch growth held until (jiffies) */
-#if PAGE_SIZE != DEFAULT_STRIPE_SIZE
+	unsigned long		rk_grow_one;	/* last one-head growth (jiffies) */
+	/* the stripe unit: every arch (raidkm: 4 KiB pages may take up to
+	 * RK_STRIPE_SIZE_MAX, one compound page per member, rk_stripe_order) */
 	unsigned long	stripe_size;
 	unsigned int	stripe_shift;
 	unsigned long	stripe_sectors;
-#endif
 
 	/* reshape_progress is the leading edge of a 'reshape'
 	 * It has value MaxSector when no reshape is happening
@@ -1635,15 +1646,25 @@ static inline unsigned char *raidkm_g_base(struct stripe_head *sh)
 	return conf->ec_g_tbls_base;
 }
 
-#if PAGE_SIZE == DEFAULT_STRIPE_SIZE
-#define RAID5_STRIPE_SIZE(conf)	STRIPE_SIZE
-#define RAID5_STRIPE_SHIFT(conf)	STRIPE_SHIFT
-#define RAID5_STRIPE_SECTORS(conf)	STRIPE_SECTORS
-#else
 #define RAID5_STRIPE_SIZE(conf)	((conf)->stripe_size)
 #define RAID5_STRIPE_SHIFT(conf)	((conf)->stripe_shift)
 #define RAID5_STRIPE_SECTORS(conf)	((conf)->stripe_sectors)
-#endif
+
+/*
+ * Largest stripe unit (raidkm, 4 KiB pages): a 16 KiB write is one stripe
+ * head instead of four.  Above PAGE_SIZE each member's buffer is one
+ * compound page of this order; at 4 KiB it is order 0, as before.
+ */
+#define RK_STRIPE_SIZE_MAX	16384
+static inline bool rk_stripe_is_default(struct r5conf *conf)
+{
+	return RAID5_STRIPE_SIZE(conf) == DEFAULT_STRIPE_SIZE;
+}
+static inline unsigned int rk_stripe_order(struct r5conf *conf)
+{
+	return RAID5_STRIPE_SIZE(conf) > PAGE_SIZE ?
+		get_order(RAID5_STRIPE_SIZE(conf)) : 0;
+}
 
 /* bio's attached to a stripe+device for I/O are linked together in bi_sector
  * order without overlap.  There may be several bio's per stripe+device, and
