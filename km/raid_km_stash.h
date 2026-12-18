@@ -430,6 +430,8 @@ bool raidkm_stash_parked(struct r5conf *conf);
 void raidkm_stash_quiesce_kick(struct r5conf *conf);
 bool raidkm_stash_row_live(struct r5conf *conf, u64 row);
 bool raidkm_stash_stripe_live(struct r5conf *conf, sector_t sector);
+bool raidkm_stash_sh_live(struct r5conf *conf, struct stripe_head *sh);
+const char *raidkm_stash_big_blocker(struct r5conf *conf, unsigned long size);
 bool raidkm_stash_wants_old(struct r5conf *conf, struct stripe_head *sh,
 			    bool bios);
 bool raidkm_stash_hold_data(struct stripe_head *sh);
@@ -445,6 +447,7 @@ int raidkm_stash_map_seed(struct r5conf *conf, const char *page, size_t len);
 void raidkm_stash_note_member_added(struct r5conf *conf, int slot);
 void raidkm_stash_slot_changed(struct r5conf *conf, int slot);
 void raidkm_stash_unrec_done(struct r5conf *conf, sector_t sector, bool row);
+void raidkm_stash_sh_unrec_done(struct r5conf *conf, struct stripe_head *sh);
 
 /* raid_km.c: crc32c through the arch driver when there is one (headers) */
 u32 raidkm_crc32c_buf(const void *buf, unsigned int len);

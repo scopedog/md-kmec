@@ -358,6 +358,24 @@ rk_wait_idle() {
 	done
 }
 
+# RK_TEST_STRIPE_SIZE=16384 (or 8192): the suite's writes run at that stripe
+# unit -- md/stripe_size, set once the new array is idle.  A start is always
+# at 4 KiB (the unit is not kept on disk), so the recovery reads what writes
+# at that unit left behind.  A refusal fails the caller: never a quiet run
+# at 4 KiB.  [md device, default $MD]
+rk_set_test_stripe_size() {
+	local ss=${RK_TEST_STRIPE_SIZE:-} md name
+	[ -n "$ss" ] || return 0
+	md=${1:-$MD}
+	name=$(basename "$(readlink -f "$md")")
+	rk_wait_idle
+	if ! echo "$ss" | sudo tee "/sys/block/$name/md/stripe_size" >/dev/null 2>&1 ||
+	   [ "$(cat "/sys/block/$name/md/stripe_size" 2>/dev/null)" != "$ss" ]; then
+		echo "stripe_size $ss refused on $name: $(sudo dmesg | grep stripe_size | tail -1)" >&2
+		return 1
+	fi
+}
+
 # rk_freeze_sync / rk_thaw_sync: hold md's sync thread (resync, reshape,
 # a failed reshape band's automatic retry) off the array and let it go again.
 # "frozen" stops the running sync thread before the write returns; "idle"

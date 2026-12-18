@@ -82,8 +82,13 @@
 # LT_ONLY=rec runs S16-S20 only, LT_ONLY=aa S21 only, LT_ONLY=mixed S22 only.
 # LT_ONLY=repl: stash_copies_m held off while a member is hot-replaced.
 # LT_ONLY=h3: S27-S28, records that skip copies (fixed cases).
+# LT_ONLY=big: S29 (RK_TEST_STRIPE_SIZE above 4096): a unit written whole
+#       before, then in part in one column -- recorded, not a full write.
 # LT_ONLY=s2f: LT_IMAGES (default 5) fresh m=2 images, each with S2: the
 # record layout on many cuts.
+# RK_TEST_STRIPE_SIZE=16384: the writes before each cut at a 16 KiB unit (the
+# start, and so the recovery, at 4 KiB); write records keep 4 KiB stripes,
+# so S16-S20 skip and LT_ONLY=h / mixed / rec do not apply.
 # S22-S26 are opt-in: the default run is S1-S21 (LT_ONLY=mixed / LT_ONLY=h /
 # LT_ONLY=h2 for the others -- run them too before a release).
 # Needs ~6 GB in LT_DIR.
@@ -159,6 +164,7 @@ lt_image() {
 		>/dev/null 2>&1 || return 1
 	lt_mdname
 	rk_wait_idle
+	rk_set_test_stripe_size || return 1
 	LT_BLOCKS=$(( $(sudo blockdev --getsize64 $MD) / 4096 * 3 / 4 ))
 	sudo rm -f "$LT_DIR/journal" "$LT_DIR/gens"
 	# LT_ROWW=1: the direct row path on (rk_row_write)
@@ -357,6 +363,7 @@ h_setup() {	# <lost-list mode>: a fresh array, row 0 filled (gen 0), columns map
 		--run --force $(lt_devs $(lt_all)) >/dev/null 2>&1 || return 1
 	lt_mdname
 	rk_wait_idle
+	rk_set_test_stripe_size || return 1
 	# dirty until the cut, however long the steps before it take
 	echo 600 | sudo tee /sys/block/$MDNAME/md/safe_mode_delay >/dev/null
 	h_fill $MD 0
@@ -550,6 +557,42 @@ lt_h3_cases() {
 		     || rk_fail "S28:${bad#;} ($st)"
 }
 
+# ---- S29: above 4 KiB, a unit every column of which was written whole before
+# (its pages cached: R5_OVERWRITE stays set), then one write that covers
+# column 0's unit only in part and columns 1-7 whole: not a full write -- the
+# unit gets a record like every other unit of the row the write touches.
+lt_big_cases() {
+	local ss=${RK_TEST_STRIPE_SIZE:-4096} n0 n1 units
+	if [ "$ss" -le 4096 ]; then
+		rk_skip_check "S29: needs RK_TEST_STRIPE_SIZE above 4096"
+		return
+	fi
+	# h_setup fills row 0 column by column (each column's units written whole)
+	if ! h_setup stash; then rk_fail "S29: setup/map"; lt_teardown; return; fi
+	units=$(( LT_CHUNK * 1024 / ss ))
+	n0=$(lt_stash stripes)
+	# one write from the last 4 KiB of column 0's first unit to the end of
+	# column 7's: unit 0 = column 0 in part, columns 1-7 whole; units 1.. =
+	# columns 0-6 whole, column 7 not written
+	h_py $MD "$((LT_CHUNK * 1024))" "$ss" <<'EOF2'
+import mmap, os, sys
+dev, ch, ss = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+start, end = ss - 4096, 7 * ch + ss
+fd = os.open(dev, os.O_RDWR | os.O_DIRECT)
+buf = mmap.mmap(-1, end - start)
+buf[:] = b"S29|" * ((end - start) // 4)
+os.pwritev(fd, [buf], start)
+os.fsync(fd)
+EOF2
+	n1=$(lt_stash stripes)
+	if [ $((n1 - n0)) -ge "$units" ]; then
+		rk_pass "S29: $ss-byte units: a unit written whole before, now in part in one column: recorded ($((n1 - n0)) records for $units units)"
+	else
+		rk_fail "S29: $ss-byte units: $((n1 - n0)) records for $units units (one taken as a full write)"
+	fi
+	lt_teardown
+}
+
 # ---- S25/S26: what a solved record may not rely on, or undo -----------------------
 h_row() {	# <dev> <gen>: row 0, every column, as one full-row write
 	h_py "$1" "$2" "$((LT_CHUNK * 1024))" "$H_K" <<'EOF2'
@@ -693,6 +736,10 @@ lt_mixed_cases() {
 # ---- S16-S20: write records, two members missing at m=2 -----------------------
 lt_rec_cases() {
 	local bad pairs p a b e e0 v st nwrong
+	if [ -n "${RK_TEST_STRIPE_SIZE:-}" ]; then
+		rk_skip_check "S16-S20: write records keep 4 KiB stripes (RK_TEST_STRIPE_SIZE=$RK_TEST_STRIPE_SIZE)"
+		return
+	fi
 	LT_SEED=$((LT_SEED + 10))
 	# rows: 8 data x LT_CHUNK KiB = 128 blocks at 64 KiB
 	local row=$(( 8 * LT_CHUNK / 4 ))
@@ -949,6 +996,7 @@ lt_repl_case() {
 		{ rk_fail "repl: create"; return; }
 	lt_mdname
 	rk_wait_idle
+	rk_set_test_stripe_size || { rk_fail "repl: stripe_size"; return; }
 	for i in $(seq 1 8); do rp_w4k $((i * 2048 + 8)); done
 	c0=$(lt_stash copies_m)
 	[ "${c0:-0}" -gt 0 ] || bad="$bad; no m-copy record before the replace ($c0)"
@@ -976,6 +1024,15 @@ lt_repl_case() {
 		     || rk_fail "repl:${bad#;}"
 	lt_teardown
 }
+if [ "${LT_ONLY:-}" = big ]; then
+	lt_big_cases
+	sudo rm -rf "$LT_DIR"
+	rk_dmesg_window_close
+	[ "$RK_DMESG_BAD" = 0 ] && rk_pass "no kernel WARN/BUG during the run" \
+				|| rk_fail "kernel WARN/BUG during the run"
+	rk_summary
+	exit
+fi
 if [ "${LT_ONLY:-}" = h3 ]; then
 	# the path under test needs members without a volatile cache and
 	# that write 4 KiB whole: write-through dm members, stash_rmw1=2
@@ -1367,6 +1424,7 @@ else
 fi
 lt_teardown
 
+lt_big_cases
 lt_rec_cases
 lt_aa_cases
 

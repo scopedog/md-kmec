@@ -2017,10 +2017,14 @@ static void stripe_set_idx(sector_t stripe, struct r5conf *conf, int previous,
  * skip reading the block (handle_stripe_dirtying) and encode the parity from
  * the stale page.  With 4 KiB units skip_copy clears it on most writes; with
  * larger units (bios come a page at a time: no skip_copy) it stayed set.
+ * An old hash taken at the block's read (R5_StashOldPre) goes with it: a
+ * sub-unit cycle hashed only its range, and the next read may not hash
+ * (raidkm_stash_old_at_read_end), so raidkm_stash_note_old rehashes.
  */
 static inline void rk_dev_invalidate(struct r5dev *dev)
 {
 	clear_bit(R5_UPTODATE, &dev->flags);
+	clear_bit(R5_StashOldPre, &dev->flags);
 	if (!dev->towrite)
 		clear_bit(R5_OVERWRITE, &dev->flags);
 }
@@ -2535,8 +2539,7 @@ static bool stripe_can_batch(struct stripe_head *sh)
 	if (raid5_has_log(conf) || raid5_has_ppl(conf))
 		return false;
 	/* stash mode: a stripe with a live record writes through the stash */
-	if (unlikely(conf->stash) &&
-	    raidkm_stash_stripe_live(conf, sh->sector))
+	if (unlikely(conf->stash) && raidkm_stash_sh_live(conf, sh))
 		return false;
 	/* raid_km redesign: with the phase 4 routing fixes, batching is
 	 * correctness-safe for m > 2 — but measurement on md-kmec-rhel10
@@ -8682,6 +8685,45 @@ static void shrink_stripes(struct r5conf *conf)
 }
 
 /*
+ * The old hashes of @dev: one per 4 KiB piece the cycle writes
+ * (raidkm_sh_pieces), in dev->stash_old[piece]; a stripe above 4 KiB is
+ * recorded per piece (rk_stash_write_stripe).
+ */
+static void raidkm_stash_old_hashes(struct stripe_head *sh, struct r5dev *dev)
+{
+	int p, p0, np;
+
+	raidkm_sh_pieces(sh->raid_conf, sh, &p0, &np);
+	for (p = p0; p < p0 + np; p++) {
+		unsigned int off = dev->offset + (p << 12);
+		void *a = kmap_local_page(rk_page_at(dev->page, off));
+
+		dev->stash_old[p] = raidkm_stash_hash((u8 *)a +
+						      offset_in_page(off), 4096);
+		kunmap_local(a);
+	}
+}
+
+/* stash_test_pre_verify: do the hashes taken at read completion still
+ * match the pages? */
+static bool raidkm_stash_old_check(struct stripe_head *sh, struct r5dev *dev)
+{
+	bool ok = true;
+	int p, p0, np;
+
+	raidkm_sh_pieces(sh->raid_conf, sh, &p0, &np);
+	for (p = p0; p < p0 + np && ok; p++) {
+		unsigned int off = dev->offset + (p << 12);
+		void *a = kmap_local_page(rk_page_at(dev->page, off));
+
+		ok = dev->stash_old[p] ==
+		     raidkm_stash_hash((u8 *)a + offset_in_page(off), 4096);
+		kunmap_local(a);
+	}
+	return ok;
+}
+
+/*
  * Stash mode, a read just completed (completion context, any CPU): the hash
  * of a block a write here may change by RMW -- a parity, or a data block
  * with a write queued -- while the page holds what the member holds.  The
@@ -8692,7 +8734,6 @@ static void shrink_stripes(struct r5conf *conf)
 static void raidkm_stash_old_at_read_end(struct stripe_head *sh, int i)
 {
 	struct r5dev *dev = &sh->dev[i];
-	void *a;
 
 	if (!raidkm_stash_old_at_read() ||
 	    test_bit(STRIPE_SYNCING, &sh->state) ||
@@ -8702,10 +8743,7 @@ static void raidkm_stash_old_at_read_end(struct stripe_head *sh, int i)
 	    (!is_parity_disk(sh, i) && !READ_ONCE(dev->towrite)) ||
 	    !raidkm_stash_wants_old(sh->raid_conf, sh, false))
 		return;
-	a = kmap_local_page(dev->page);
-	dev->stash_old = raidkm_stash_hash((u8 *)a + dev->offset,
-				RAID5_STRIPE_SIZE(sh->raid_conf));
-	kunmap_local(a);
+	raidkm_stash_old_hashes(sh, dev);
 	smp_mb__before_atomic();		/* the hash before the flag */
 	set_bit(R5_StashOldPre, &dev->flags);
 }
@@ -9618,8 +9656,6 @@ static void raidkm_stash_note_old(struct stripe_head *sh, bool rmw)
 		/* taken at read completion (raidkm_stash_old_at_read_end);
 		 * consumed here either way */
 		bool pre = test_and_clear_bit(R5_StashOldPre, &dev->flags);
-		void *a;
-		u64 h;
 
 		clear_bit(R5_StashOld, &dev->flags);
 		if (!rmw || (!is_parity_disk(sh, i) && !dev->towrite) ||
@@ -9635,19 +9671,15 @@ static void raidkm_stash_note_old(struct stripe_head *sh, bool rmw)
 			set_bit(R5_StashOld, &dev->flags);
 			continue;
 		}
-		a = kmap_local_page(dev->page);
-		h = raidkm_stash_hash((u8 *)a + dev->offset,
-				      RAID5_STRIPE_SIZE(sh->raid_conf));
-		kunmap_local(a);
 		if (pre) {
 			atomic64_inc(&st->old_pre);
-			if (h != dev->stash_old) {
+			if (!raidkm_stash_old_check(sh, dev)) {
 				atomic64_inc(&st->old_pre_bad);
 				WARN_ONCE(1, "raidkm stash: stale old hash taken at read completion (sector %llu dev %d)\n",
 					  (unsigned long long)sh->sector, i);
 			}
 		}
-		dev->stash_old = h;
+		raidkm_stash_old_hashes(sh, dev);
 		set_bit(R5_StashOld, &dev->flags);
 	}
 }
@@ -11069,13 +11101,12 @@ static void handle_stripe_clean_event(struct r5conf *conf,
 	/* stash: its writes had no record.  Every pass that may return one,
 	 * after its members' completions and before the return */
 	if (unlikely(conf->stash) && test_bit(STRIPE_STASH_UNREC, &sh->state)) {
-		raidkm_stash_unrec_done(conf, sh->sector, false);
+		raidkm_stash_sh_unrec_done(conf, sh);
 		if (sh->batch_head) {
 			struct stripe_head *bsh;
 
 			list_for_each_entry(bsh, &sh->batch_list, batch_list)
-				raidkm_stash_unrec_done(conf, bsh->sector,
-							false);
+				raidkm_stash_sh_unrec_done(conf, bsh);
 		}
 	}
 	for (i = disks; i--; )
@@ -25659,15 +25690,41 @@ raid5_show_stripe_size(struct mddev  *mddev, char *page)
  * kept on disk, so an assembled array starts at 4 KiB, where each of them
  * starts; the ones that can be switched on later (journal, PPL, reshape)
  * check rk_stripe_is_default().
+ *
+ * The lost list, the stash and the intent log take a larger unit on a
+ * running array: everything they do per 4 KiB stripe after the start --
+ * the stash's records, its live map -- goes per 4 KiB piece of the unit,
+ * and the rest (recovery, the lost list's row checks and listing, the
+ * intent log's listing) runs at the start, at 4 KiB.  So the lost list
+ * must be quiet (raidkm_lost_quiet), and stays so: nothing lists a block
+ * on a running array the start left quiet, and a resize that would resync
+ * new rows is refused above 4 KiB (raid5_resize).  A save still owed
+ * (ro_pending: the intent log's devices, a read-only start) is no reason:
+ * raidkm_lost_bio makes it before the first write, whatever the unit.
  */
-static const char *rk_big_stripe_blocker(struct r5conf *conf)
+static bool raidkm_lost_quiet(struct r5conf *conf)
 {
-	if (conf->stash)
-		return "the stash";
-	if (conf->lost)
-		return "the lost list";
-	if (conf->il)
-		return "the intent log";
+	struct raidkm_lost *lo = conf->lost;
+	struct mddev *mddev = conf->mddev;
+
+	return !atomic_long_read(&lo->count) &&
+	       READ_ONCE(mddev->recovery_cp) == MaxSector &&
+	       READ_ONCE(lo->dirty_cp) == MaxSector &&
+	       !READ_ONCE(lo->room_gaveup) && !raidkm_lost_restoring(conf);
+}
+
+static const char *rk_big_stripe_blocker(struct r5conf *conf,
+					 unsigned long size)
+{
+	const char *why;
+
+	if (conf->stash) {
+		why = raidkm_stash_big_blocker(conf, size);
+		if (why)
+			return why;
+	}
+	if (conf->lost && !raidkm_lost_quiet(conf))
+		return "the lost list while it lists blocks or checks rows (after a dirty start, until a resync or re-add clears it)";
 	if (conf->csum)
 		return "native checksums";
 	if (conf->dcl)
@@ -25736,7 +25793,7 @@ raid5_store_stripe_size(struct mddev  *mddev, const char *page, size_t len)
 			err = -EINVAL;
 			goto out_unlock;
 		}
-		why = rk_big_stripe_blocker(conf);
+		why = rk_big_stripe_blocker(conf, new);
 		if (why) {
 			pr_err("md/raid:%s: stripe_size %lu: not with %s (4 KiB stripes only)\n",
 			       mdname(mddev), new, why);

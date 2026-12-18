@@ -119,6 +119,7 @@ lt_image() {
 		>/dev/null 2>&1 || return 1
 	lt_mdname
 	rk_wait_idle
+	rk_set_test_stripe_size || return 1
 	LT_BLOCKS=$(( $(sudo blockdev --getsize64 $MD) / 4096 * 3 / 4 ))
 	sudo rm -f "$LT_DIR/journal" "$LT_DIR/gens"
 	sudo python3 "$PCIO" run --dev $MD --blocks "$LT_BLOCKS" --threads 8 \

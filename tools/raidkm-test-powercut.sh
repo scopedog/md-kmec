@@ -476,6 +476,7 @@ pc_create() {
 		$clean $snapopt ${PC_CREATE_EXTRA:-} "${LW_DEVS[@]}" --run --force \
 		>/dev/null 2>&1 || return 1
 	rk_wait_idle
+	rk_set_test_stripe_size || return 1
 }
 
 # The cut: see the header.  Echoes the lengths of the journal, the snapshot

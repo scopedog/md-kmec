@@ -367,6 +367,9 @@ enum reconstruct_states {
 struct raidkm_csum_cache;
 
 #define DEFAULT_STRIPE_SIZE	4096
+/* 4 KiB pieces in the largest stripe unit (RK_STRIPE_SIZE_MAX / 4096) */
+#define RK_SH_PIECES_MAX	4
+
 struct stripe_head {
 	/*
 	 * Hot fields: accessed on every stripe operation.
@@ -477,7 +480,9 @@ struct stripe_head {
 		sector_t	sector;			/* sector of this page */
 		unsigned long	flags;
 		u32		log_checksum;
-		u64		stash_old;	/* stash: xxh64 before the write */
+		/* stash: xxh64 of each 4 KiB piece before the write
+		 * (RK_SH_PIECES_MAX = RK_STRIPE_SIZE_MAX / 4 KiB) */
+		u64		stash_old[RK_SH_PIECES_MAX];
 		unsigned short	write_hint;
 	} dev[]; /* allocated depending of RAID geometry ("disks" member) */
 };
@@ -1664,6 +1669,37 @@ static inline unsigned int rk_stripe_order(struct r5conf *conf)
 {
 	return RAID5_STRIPE_SIZE(conf) > PAGE_SIZE ?
 		get_order(RAID5_STRIPE_SIZE(conf)) : 0;
+}
+
+/*
+ * The page holding byte @off of a stripe buffer.  A buffer above 4 KiB is
+ * one compound page from alloc_pages(): a naturally aligned block of at most
+ * 16 KiB, which never spans a memory section, so its struct pages are
+ * consecutive (and 7.0 has no nth_page()).
+ */
+static inline struct page *rk_page_at(struct page *pg, unsigned int off)
+{
+	return pg + (off >> PAGE_SHIFT);
+}
+
+/*
+ * The 4 KiB pieces of @sh a write cycle writes: [*first, *first + *n), in
+ * pieces of the unit.  The sub-unit range (STRIPE_SUBIO), else the whole
+ * unit.  The stash records and hashes per piece: a unit above 4 KiB is
+ * recorded as the 4 KiB stripes it covers (one record each), so the rings
+ * and the recovery, which always runs at 4 KiB (the unit is not kept on
+ * disk), keep their 4 KiB format.
+ */
+static inline void raidkm_sh_pieces(struct r5conf *conf, struct stripe_head *sh,
+				    int *first, int *n)
+{
+	if (test_bit(STRIPE_SUBIO, &sh->state)) {
+		*first = sh->sub_off >> 12;
+		*n = sh->sub_len >> 12;
+	} else {
+		*first = 0;
+		*n = RAID5_STRIPE_SIZE(conf) >> 12;
+	}
 }
 
 /* bio's attached to a stripe+device for I/O are linked together in bi_sector

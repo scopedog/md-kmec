@@ -107,6 +107,7 @@ fs_image() {
 		--raid-devices=$N --chunk=64 --bitmap=internal "$1" --run --force \
 		$(fs_devs $(seq 0 $((N - 1)))) >/dev/null 2>&1 || return 1
 	rk_wait_idle
+	rk_set_test_stripe_size || return 1
 	if [ $FST = xfs ]; then
 		sudo mkfs.xfs -q -f $MD || return 1
 		case $1 in

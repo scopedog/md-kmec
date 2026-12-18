@@ -98,7 +98,8 @@ it_drop_cfg() {	# forget every array's log devices in the kernel
 it_create() {	# it_create [mdadm args...]
 	sudo "$MDADM" --create $MD --level=raidkm --parity-count=${IT_M:-2} --layout=rotating \
 		--raid-devices=10 --chunk=64 --bitmap=internal --metadata=1.2 \
-		--assume-clean --run --force "$@" $MEMS >/dev/null 2>&1
+		--assume-clean --run --force "$@" $MEMS >/dev/null 2>&1 &&
+		rk_set_test_stripe_size
 }
 
 it_verify() {	# it_verify <md> <truth> -> "ok N eio N wrong N"

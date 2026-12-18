@@ -414,7 +414,10 @@ static int rk_stash_gcd(void)
 
 static bool rk_stash_rec(struct raidkm_stash *st)
 {
-	return st->rec || READ_ONCE(stash_test_rec);
+	/* (the test switch only at 4 KiB: write records keep 4 KiB stripes,
+	 * raidkm_stash_big_blocker) */
+	return st->rec || (READ_ONCE(stash_test_rec) &&
+			   RAID5_STRIPE_SIZE(st->conf) == RK_STASH_BLK);
 }
 
 /* rings in use: the members', or the stash devices' after them */
@@ -475,6 +478,20 @@ static bool rk_stash_writes_meta(struct r5conf *conf, struct stripe_head *sh)
 	return false;
 }
 
+/* this cycle's bios (dev->written) cover @dev's whole block */
+static bool rk_stash_dev_whole(struct r5conf *conf, struct r5dev *dev)
+{
+	sector_t cov = dev->sector;
+	sector_t end = dev->sector + RAID5_STRIPE_SECTORS(conf);
+	struct bio *bi;
+
+	for (bi = dev->written; bi && bi->bi_iter.bi_sector <= cov && cov < end;
+	     bi = r5_next_bio(conf, bi, dev->sector))
+		if (bio_end_sector(bi) > cov)
+			cov = bio_end_sector(bi);
+	return cov >= end;
+}
+
 /* testing only: find the records but put nothing right, so the suites can
  * show what the stash adds on the same crash image */
 static bool stash_test_no_apply;
@@ -510,6 +527,15 @@ static u64 rk_stash_page_hash(struct page *pg, unsigned int off)
 
 	kunmap_local(a);
 	return h;
+}
+
+/* 4 KiB piece @p of a stripe block at @pg + @off (a unit above 4 KiB is one
+ * compound page per member) */
+static u64 rk_stash_piece_hash(struct page *pg, unsigned int off, int p)
+{
+	off += p << 12;
+	return rk_stash_page_hash(rk_page_at(pg, off),
+				  offset_in_page(off));
 }
 
 static struct md_rdev *rk_stash_rdev(struct raidkm_stash *st, int member)
@@ -836,23 +862,35 @@ void raidkm_stash_unrec_done(struct r5conf *conf, sector_t sector, bool row)
 		;
 }
 
+/* every 4 KiB stripe of @sh (a unit above 4 KiB is recorded per piece) */
+void raidkm_stash_sh_unrec_done(struct r5conf *conf, struct stripe_head *sh)
+{
+	sector_t p;
+
+	for (p = 0; p < RAID5_STRIPE_SECTORS(conf); p += 8)
+		raidkm_stash_unrec_done(conf, sh->sector + p, false);
+}
+
 static bool stash_test_no_preflush;
 module_param(stash_test_no_preflush, bool, 0644);
 MODULE_PARM_DESC(stash_test_no_preflush,
 		 "TESTING ONLY: a stashed write does not wait for the flush of an earlier unrecorded one (negative control, cost)");
 
-/* must a stashed write of @sector wait for a flush round?  Asks for it. */
+/* must a stashed write of the stripe at @sector wait for a flush round?
+ * Asks for it.  Every 4 KiB stripe of the unit. */
 static bool rk_stash_uf_wait(struct raidkm_stash *st, sector_t sector, u64 row)
 {
 	unsigned long flags;
 	bool queue = false;
+	sector_t p;
 	u64 need;
 
 	if (!st->uf_row || !rk_stash_any_wc(st) ||
 	    READ_ONCE(stash_test_no_preflush))
 		return false;
-	need = max(READ_ONCE(*rk_stash_uf_row(st, row)),
-		   READ_ONCE(*rk_stash_uf_sh(st, sector)));
+	need = READ_ONCE(*rk_stash_uf_row(st, row));
+	for (p = 0; p < RAID5_STRIPE_SECTORS(st->conf); p += 8)
+		need = max(need, READ_ONCE(*rk_stash_uf_sh(st, sector + p)));
 	if (need <= smp_load_acquire(&st->uf_done))
 		return false;
 	atomic64_inc(&st->preflushes);
@@ -1646,6 +1684,49 @@ bool raidkm_stash_stripe_live(struct r5conf *conf, sector_t sector)
 	return v && xa_to_value(v) >= READ_ONCE(st->floor_disk);
 }
 
+/* any 4 KiB stripe of @sh may still hold a live record (the whole unit,
+ * not only the cycle's range: a write's range is decided later) */
+bool raidkm_stash_sh_live(struct r5conf *conf, struct stripe_head *sh)
+{
+	sector_t p;
+
+	for (p = 0; p < RAID5_STRIPE_SECTORS(conf); p += 8)
+		if (raidkm_stash_stripe_live(conf, sh->sector + p))
+			return true;
+	return false;
+}
+
+/*
+ * May the stripe unit go above 4 KiB (raid5_store_stripe_size)?  NULL = yes.
+ * A unit above 4 KiB is recorded as the 4 KiB stripes it covers: every
+ * record of a write goes to a ring in one unit, so one write's records must
+ * fit a ring block.  Write records (intents, late and row records) and
+ * stash devices keep 4 KiB stripes.  Recovery has run (pending): it reads at
+ * 4 KiB, through the stripe cache.
+ */
+const char *raidkm_stash_big_blocker(struct r5conf *conf, unsigned long size)
+{
+	struct raidkm_stash *st = conf->stash;
+	size_t rec = sizeof(struct rk_stash_rec) +
+		     conf->raid_disks * sizeof(struct rk_stash_ent);
+
+	if (st->rec || READ_ONCE(stash_test_rec))
+		return "write records (stash+rec)";
+	if (st->next)
+		return "stash devices";
+	if (READ_ONCE(st->pending))
+		return "the stash before its start recovery";
+	/* per-piece old hashes (r5dev.stash_old): a 64 KiB-page kernel takes
+	 * units up to PAGE_SIZE */
+	BUILD_BUG_ON(RK_STRIPE_SIZE_MAX / RK_STASH_BLK > RK_SH_PIECES_MAX);
+	if (size / RK_STASH_BLK > RK_SH_PIECES_MAX)
+		return "the stash above 16 KiB";
+	if (sizeof(struct rk_stash_hdr) + (size / RK_STASH_BLK) * rec >
+	    RK_STASH_BLK)
+		return "the stash at this many members (one write's records must fit a 4 KiB ring block)";
+	return NULL;
+}
+
 /* TEST/A-B: hash the old blocks of every RMW, recorded or not (the old cost) */
 static bool stash_old_always;
 module_param(stash_old_always, bool, 0644);
@@ -1690,7 +1771,7 @@ bool raidkm_stash_wants_old(struct r5conf *conf, struct stripe_head *sh,
 	if (!st || READ_ONCE(stash_old_always) || rk_stash_rec(st) ||
 	    sh->stash_st || !rk_stash_meta_only(st) ||
 	    rk_smap_test(st, div_u64(sh->sector, conf->chunk_sectors)) ||
-	    raidkm_stash_stripe_live(conf, sh->sector))
+	    raidkm_stash_sh_live(conf, sh))
 		return true;
 	if (!bios)
 		return false;
@@ -1970,8 +2051,10 @@ static int rk_stash_write_stripe(struct r5conf *conf, struct stripe_head *sh)
 		int	mi;	/* mem[] index; -1: a stash device */
 		int	blks;	/* a unit to open: its size; 0 the usual */
 	} *tg = NULL;
-	unsigned int rbytes;
+	unsigned int rbytes, rb;
 	int i, j, w = 0, nmem = 0, ne = 0, tries, ndcopy = 0, ntg = 0, nd = 0;
+	int p, p0, np;
+	u8 *recs = NULL;
 	bool full, rec_on, with_data = true, phase = false, late = false;
 	bool nodata1 = false;
 	/* read once: 0 (the stripe's members) is writable at any time */
@@ -2035,7 +2118,7 @@ static int rk_stash_write_stripe(struct r5conf *conf, struct stripe_head *sh)
 		 * would put the older record back over it.  Wait for the floor
 		 * to pass that record (the lazy worker writes it).
 		 */
-		if (!phase && uw && raidkm_stash_stripe_live(conf, sh->sector))
+		if (!phase && uw && raidkm_stash_sh_live(conf, sh))
 			goto wait;
 		return -EAGAIN;
 	}
@@ -2057,8 +2140,32 @@ static int rk_stash_write_stripe(struct r5conf *conf, struct stripe_head *sh)
 			     &sh->dev[raidkm_parity_slot(sh, j)].flags))
 			return -EAGAIN;	/* not a stripe update */
 	row = div_u64(sh->sector, conf->chunk_sectors);
+	/*
+	 * A unit above 4 KiB is recorded as the 4 KiB stripes it covers: one
+	 * record per piece the cycle writes, each as a 4 KiB stripe write of
+	 * the same columns would make, all with this write's rseq (recovery
+	 * always runs at 4 KiB: the unit is not kept on disk).  A piece the
+	 * cycle rewrites unchanged gets a record too (old == new): harmless.
+	 * "Full" there means every data column overwritten whole by this
+	 * cycle's bios: four 4 KiB writes to four columns fill the unit's
+	 * columns but each 4 KiB stripe only in part, and its other blocks
+	 * are old data at rest.  Not R5_OVERWRITE: it stays set on a cached
+	 * page after the write that set it (rk_dev_invalidate), and above
+	 * 4 KiB no skip_copy clears it.
+	 */
+	raidkm_sh_pieces(conf, sh, &p0, &np);
 	full = w == k;
+	if (full && !rk_stripe_is_default(conf)) {
+		if (test_bit(STRIPE_SUBIO, &sh->state))
+			full = false;
+		for (i = 0; i < disks && full; i++)
+			if (!is_parity_disk(sh, i) &&
+			    !rk_stash_dev_whole(conf, &sh->dev[i]))
+				full = false;
+	}
 	rec_on = rk_stash_rec(st);
+	if (WARN_ON_ONCE(np > 1 && (rec_on || phase)))
+		goto wait;	/* write records keep 4 KiB stripes */
 	if (rec_on) {
 		void *v = xa_load(&st->live_rrow, row);
 
@@ -2084,10 +2191,9 @@ static int rk_stash_write_stripe(struct r5conf *conf, struct stripe_head *sh)
 		if (rec_on)
 			with_data = !full && !(other && !byrow);
 		else if ((full || (other && !byrow)) &&
-			 !raidkm_stash_stripe_live(conf, sh->sector))
+			 !raidkm_stash_sh_live(conf, sh))
 			return -EAGAIN;
-		if (byrow && (rec_on ||
-			      !raidkm_stash_stripe_live(conf, sh->sector)))
+		if (byrow && (rec_on || !raidkm_stash_sh_live(conf, sh)))
 			atomic64_inc(&st->map_stashed);
 	}
 
@@ -2106,7 +2212,10 @@ static int rk_stash_write_stripe(struct r5conf *conf, struct stripe_head *sh)
 		  (st->atomic4k || READ_ONCE(stash_rmw1) > 1) &&
 		  !rk_stash_any_wc(st) && rk_stash_m_copies_ok(conf, st);
 	rbytes = sizeof(*rec) + (w + m) * sizeof(struct rk_stash_ent);
+	rb = np * rbytes;		/* every piece's record */
 	rec = kzalloc(rbytes, GFP_NOIO);
+	if (np > 1)
+		recs = kmalloc(rb, GFP_NOIO);
 	sst = phase ? sst0 :
 		      kzalloc(struct_size(sst, io, max(w + m, RK_STASH_MAXEXT)),
 			      GFP_NOIO);
@@ -2116,15 +2225,16 @@ static int rk_stash_write_stripe(struct r5conf *conf, struct stripe_head *sh)
 		tg = kmalloc_array(max(w + m, RK_STASH_MAXEXT), sizeof(*tg),
 				   GFP_NOIO);
 	}
-	if (!rec || !sst || (!late && (!mem || !tg))) {
+	if (!rec || !sst || (!late && (!mem || !tg)) || (np > 1 && !recs)) {
 		kfree(rec);
+		kfree(recs);
 		if (!phase)
 			kfree(sst);
 		kfree(mem);
 		kfree(tg);
 		goto wait;
 	}
-	rec->sector = cpu_to_le64(sh->sector);
+	rec->sector = cpu_to_le64(sh->sector + ((sector_t)p0 << 3));
 	rec->pd_idx = cpu_to_le16(sh->pd_idx);
 	rec->nent = w + m;
 	rec->k = k;
@@ -2141,7 +2251,7 @@ static int rk_stash_write_stripe(struct r5conf *conf, struct stripe_head *sh)
 		e->member = i;
 		if (test_bit(R5_StashOld, &dev->flags)) {
 			e->flags |= RK_STASH_E_OLD;
-			e->old_h = cpu_to_le64(dev->stash_old);
+			e->old_h = cpu_to_le64(dev->stash_old[p0]);
 		}
 		if (late) {
 			/* counted now (wpending), before its write goes */
@@ -2149,8 +2259,8 @@ static int rk_stash_write_stripe(struct r5conf *conf, struct stripe_head *sh)
 			nmem++;
 			continue;
 		}
-		e->new_h = cpu_to_le64(rk_stash_page_hash(dev->page,
-							   dev->offset));
+		e->new_h = cpu_to_le64(rk_stash_piece_hash(dev->page,
+							    dev->offset, p0));
 		mem[nmem].member = i;
 		mem[nmem].data = !parity && with_data;
 		/* a data-less record needs m + 1 copies (any m members may be
@@ -2242,6 +2352,26 @@ static int rk_stash_write_stripe(struct r5conf *conf, struct stripe_head *sh)
 	 * with stash devices, one full copy -- the record and every data
 	 * block -- to each working device.
 	 */
+	/* the other pieces' records: the same columns, each its own 4 KiB
+	 * stripe and hashes (rec is the first piece's); rseq comes later */
+	for (p = 0; np > 1 && p < np; p++) {
+		struct rk_stash_rec *r = (void *)(recs + p * rbytes);
+
+		memcpy(r, rec, rbytes);
+		if (!p)
+			continue;
+		r->sector = cpu_to_le64(sh->sector + ((sector_t)(p0 + p) << 3));
+		for (j = 0; j < r->nent; j++) {
+			struct r5dev *dev = &sh->dev[mem[j].member];
+
+			if (r->e[j].flags & RK_STASH_E_OLD)
+				r->e[j].old_h =
+					cpu_to_le64(dev->stash_old[p0 + p]);
+			r->e[j].new_h = cpu_to_le64(
+				rk_stash_piece_hash(mem[j].page, mem[j].off,
+						    p0 + p));
+		}
+	}
 	for (i = 0; i < nmem; i++)
 		nd += mem[i].data;
 	if (st->next) {
@@ -2286,6 +2416,7 @@ static int rk_stash_write_stripe(struct r5conf *conf, struct stripe_head *sh)
 
 		if (rk_stash_refill(st, ntg) || tries > 4) {
 			kfree(rec);
+			kfree(recs);
 			if (!phase)
 				kfree(sst);
 			kfree(mem);
@@ -2305,7 +2436,7 @@ static int rk_stash_write_stripe(struct r5conf *conf, struct stripe_head *sh)
 			struct rk_stash_ring *r = &st->ring[tg[i].ring];
 
 			tg[i].blks = 0;
-			if (r->cur && rk_stash_fits(r->cur, rbytes, tg[i].nd))
+			if (r->cur && rk_stash_fits(r->cur, rb, np * tg[i].nd))
 				continue;
 			opens++;
 			if (oldest && !rk_stash_room(st, r, RK_STASH_IO_BLKS) &&
@@ -2316,6 +2447,7 @@ static int rk_stash_write_stripe(struct r5conf *conf, struct stripe_head *sh)
 			if (!rk_stash_room(st, r, RK_STASH_IO_BLKS)) {
 				spin_unlock(&st->lock);
 				kfree(rec);
+				kfree(recs);
 				if (!phase)
 					kfree(sst);
 				kfree(mem);
@@ -2346,6 +2478,8 @@ static int rk_stash_write_stripe(struct r5conf *conf, struct stripe_head *sh)
 		set_bit(STRIPE_STASHING, &sh->state);
 	}
 	rec->rseq = cpu_to_le64(sst->rseq);
+	for (p = 0; np > 1 && p < np; p++)
+		((struct rk_stash_rec *)(recs + p * rbytes))->rseq = rec->rseq;
 	for (i = 0; i < nmem; i++)
 		set_bit(R5_StashRec, &sh->dev[mem[i].member].flags);
 	if (!sst->noref)
@@ -2357,7 +2491,7 @@ static int rk_stash_write_stripe(struct r5conf *conf, struct stripe_head *sh)
 		int mi = tg[i].mi;
 		u8 *dst;
 
-		if (io && !rk_stash_fits(io, rbytes, tg[i].nd)) {
+		if (io && !rk_stash_fits(io, rb, np * tg[i].nd)) {
 			rk_stash_close(st, io, &issue);
 			io = NULL;
 		}
@@ -2369,26 +2503,36 @@ static int rk_stash_write_stripe(struct r5conf *conf, struct stripe_head *sh)
 			 * others carry the record */
 			continue;
 		}
-		dst = (u8 *)page_address(io->hdr) + io->bytes;
-		memcpy(dst, rec, rbytes);
-		/* mark which entries' data this unit carries, in entry order
-		 * (rec->e[j] and mem[j] were built together) */
-		for (j = 0; j < rec->nent; j++) {
-			struct rk_stash_ent *e =
-				&((struct rk_stash_rec *)dst)->e[j];
-			bool here = mi >= 0 ? (j == mi && mem[j].data) :
-					      mem[j].data;
+		/* every piece's record, each followed (in the unit's data
+		 * order) by the data blocks it carries */
+		for (p = 0; p < np; p++) {
+			dst = (u8 *)page_address(io->hdr) + io->bytes;
+			memcpy(dst, np > 1 ? recs + p * rbytes : (u8 *)rec,
+			       rbytes);
+			/* mark which entries' data this unit carries, in
+			 * entry order (rec->e[j] and mem[j] were built
+			 * together) */
+			for (j = 0; j < rec->nent; j++) {
+				struct rk_stash_ent *e =
+					&((struct rk_stash_rec *)dst)->e[j];
+				bool here = mi >= 0 ?
+					    (j == mi && mem[j].data) :
+					    mem[j].data;
+				unsigned int off;
 
-			e->flags &= ~RK_STASH_E_DATA;
-			if (!here)
-				continue;
-			e->flags |= RK_STASH_E_DATA;
-			io->dpage[io->ndata] = mem[j].page;
-			io->doff[io->ndata] = mem[j].off;
-			io->ndata++;
+				e->flags &= ~RK_STASH_E_DATA;
+				if (!here)
+					continue;
+				e->flags |= RK_STASH_E_DATA;
+				off = mem[j].off + ((p0 + p) << 12);
+				io->dpage[io->ndata] =
+					rk_page_at(mem[j].page, off);
+				io->doff[io->ndata] = offset_in_page(off);
+				io->ndata++;
+			}
+			io->bytes += rbytes;
+			io->nrec++;
 		}
-		io->bytes += rbytes;
-		io->nrec++;
 		if (sst->rseq > io->max_rseq)
 			io->max_rseq = sst->rseq;
 		io->sphase[io->nsh] = phase;
@@ -2407,7 +2551,10 @@ static int rk_stash_write_stripe(struct r5conf *conf, struct stripe_head *sh)
 	/* in the map before any write of this stripe can complete: a later
 	 * write to the row sees it (write records: not needed) */
 	if (!rec_on)
-		rk_stash_live_note(st, sh->sector, row, sst->rseq);
+		for (p = 0; p < np; p++)
+			rk_stash_live_note(st,
+					   sh->sector + ((sector_t)(p0 + p) << 3),
+					   row, sst->rseq);
 	if (!with_data)
 		atomic64_inc(&st->rec_only);
 	else if (full)
@@ -2415,6 +2562,7 @@ static int rk_stash_write_stripe(struct r5conf *conf, struct stripe_head *sh)
 	if (with_data)
 		atomic64_inc(&st->stripes);
 	kfree(rec);
+	kfree(recs);
 	kfree(mem);
 	kfree(tg);
 	rk_stash_issue_list(st, &issue);
