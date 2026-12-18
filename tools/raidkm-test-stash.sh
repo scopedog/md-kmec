@@ -84,6 +84,12 @@
 # LT_ONLY=h3: S27-S28, records that skip copies (fixed cases).
 # LT_ONLY=big: S29 (RK_TEST_STRIPE_SIZE above 4096): a unit written whole
 #       before, then in part in one column -- recorded, not a full write.
+#       At 4096 it runs S30 instead (512-byte sectors): a write that reaches
+#       every data column of a stripe but column 0's block only from byte
+#       512 is recorded, not taken as a full write; and torn (a column
+#       dropping writes), started without column 0, column 0's first
+#       sector -- never written -- reads its old data, not EIO.  Both are
+#       in the default run.
 # LT_ONLY=s2f: LT_IMAGES (default 5) fresh m=2 images, each with S2: the
 # record layout on many cuts.
 # RK_TEST_STRIPE_SIZE=16384: the writes before each cut at a 16 KiB unit (the
@@ -557,6 +563,97 @@ lt_h3_cases() {
 		     || rk_fail "S28:${bad#;} ($st)"
 }
 
+# ---- S30: at 4 KiB on 512-byte sectors.  One write from byte 512 of
+# row 0 to the end of column 7's first block: stripe 0 gets a bio in every
+# data column (w == k) but column 0's block only from byte 512 -- its first
+# sector is old data at rest, so the stripe is a partial write and needs a
+# record; stripes 1.. have column 7 unwritten (partial anyway).
+h_sub4k() {	# <dev>: the S30 write
+	h_py "$1" "$((LT_CHUNK * 1024))" <<'EOF2'
+import mmap, os, sys
+dev, ch = sys.argv[1], int(sys.argv[2])
+start, end = 512, 7 * ch + 4096
+fd = os.open(dev, os.O_RDWR | os.O_DIRECT)
+buf = mmap.mmap(-1, end - start)
+buf[:] = b"S30|" * ((end - start) // 4)
+os.pwritev(fd, [buf], start)
+os.fsync(fd)
+EOF2
+}
+h_sub4k_read() {	# <dev> -> column 0 block 0: "<sector 0>,<bytes 512..>" (old/new/WRONG) or EIO
+	h_py "$1" <<'EOF2'
+import mmap, os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECT)
+buf = mmap.mmap(-1, 4096)
+try:
+    os.preadv(fd, [buf], 0)
+except OSError:
+    print("EIO"); sys.exit()
+b = bytes(buf)
+pat = b"c0b0g0|"
+old = (pat * (4096 // len(pat) + 1))[:4096]
+new = (b"S30|" * 1024)[:4096 - 512]
+head = "old" if b[:512] == old[:512] else "WRONG"
+tail = "old" if b[512:] == old[512:] else ("new" if b[512:] == new else "WRONG")
+print(head + "," + tail)
+EOF2
+}
+lt_wait_floor() {	# until no record is live (the floor passed them all), max 60 s
+	local t
+	for t in $(seq 1 120); do
+		[ "$(lt_stash floor_disk)" -ge "$(lt_stash next_rseq)" ] && return 0
+		sleep 0.5
+	done
+	return 1
+}
+lt_sub4k_cases() {
+	local n0 n1 units lbs r
+	[ -e "$HOLD" ] || { rk_skip_check "S30: this raidkm has no stash_test_hold"; return; }
+	sudo modprobe dm-flakey 2>/dev/null
+	if ! h_setup stash; then rk_fail "S30: setup/map"; lt_teardown; return; fi
+	lbs=$(sudo blockdev --getss $MD)
+	if [ "$lbs" != 512 ]; then
+		rk_skip_check "S30: needs 512-byte sectors (the array has $lbs)"
+		lt_teardown
+		return
+	fi
+	units=$((LT_CHUNK / 4))
+	# the fill's records live would get stripe 0 a record anyway
+	if ! lt_wait_floor; then rk_fail "S30: the fill's records stay live"; lt_teardown; return; fi
+	n0=$(lt_stash stripes)
+	h_sub4k $MD
+	n1=$(lt_stash stripes)
+	if [ $((n1 - n0)) -ge "$units" ]; then
+		rk_pass "S30: 4 KiB stripes, a write into every column but column 0's block from byte 512: recorded ($((n1 - n0)) records for $units stripes)"
+	else
+		rk_fail "S30: 4 KiB stripes: $((n1 - n0)) records for $units stripes (a block written in part taken as a full write)"
+	fi
+	# the same write torn: column 1 keeps its old block (it drops writes),
+	# the record stays live (the flush that would release it never came);
+	# started without column 0, its first sector must read gen 0
+	if ! h_setup stash; then rk_fail "S30 torn: setup/map"; lt_teardown; return; fi
+	if ! lt_wait_floor; then rk_fail "S30 torn: the fill's records stay live"; lt_teardown; return; fi
+	echo 1 | sudo tee $HOLD >/dev/null
+	h_drop ${H_COL[1]} on
+	h_sub4k $MD
+	h_cut
+	if ! lt_start ${H_COL[0]}; then
+		rk_fail "S30 torn: start without column 0 refused"
+		lt_teardown
+		return
+	fi
+	r=$(h_sub4k_read $MD)
+	lt_teardown
+	case "$r" in
+	old,old|old,new)
+		rk_pass "S30 torn: started without column 0: its unwritten first sector reads its old data ($r)" ;;
+	EIO)
+		rk_fail "S30 torn: column 0's block reads EIO: its first sector, never written, is lost" ;;
+	*)
+		rk_fail "S30 torn: column 0's block reads WRONG ($r)" ;;
+	esac
+}
+
 # ---- S29: above 4 KiB, a unit every column of which was written whole before
 # (its pages cached: R5_OVERWRITE stays set), then one write that covers
 # column 0's unit only in part and columns 1-7 whole: not a full write -- the
@@ -564,7 +661,7 @@ lt_h3_cases() {
 lt_big_cases() {
 	local ss=${RK_TEST_STRIPE_SIZE:-4096} n0 n1 units
 	if [ "$ss" -le 4096 ]; then
-		rk_skip_check "S29: needs RK_TEST_STRIPE_SIZE above 4096"
+		lt_sub4k_cases
 		return
 	fi
 	# h_setup fills row 0 column by column (each column's units written whole)

@@ -2146,23 +2146,22 @@ static int rk_stash_write_stripe(struct r5conf *conf, struct stripe_head *sh)
 	 * the same columns would make, all with this write's rseq (recovery
 	 * always runs at 4 KiB: the unit is not kept on disk).  A piece the
 	 * cycle rewrites unchanged gets a record too (old == new): harmless.
-	 * "Full" there means every data column overwritten whole by this
-	 * cycle's bios: four 4 KiB writes to four columns fill the unit's
-	 * columns but each 4 KiB stripe only in part, and its other blocks
-	 * are old data at rest.  Not R5_OVERWRITE: it stays set on a cached
-	 * page after the write that set it (rk_dev_invalidate), and above
-	 * 4 KiB no skip_copy clears it.
+	 *
+	 * "Full" (no record) means every data column overwritten whole by
+	 * this cycle's bios, at any unit.  A bio in every column is not
+	 * enough: on 512-byte sectors a write from byte 512 reaches every
+	 * column of a 4 KiB stripe but leaves column 0's first sector old
+	 * data at rest; above 4 KiB, four 4 KiB writes to four columns fill
+	 * the unit's columns but each 4 KiB stripe only in part.  Not
+	 * R5_OVERWRITE: it stays set on a cached page after the write that
+	 * set it (rk_dev_invalidate), and above 4 KiB no skip_copy clears it.
 	 */
 	raidkm_sh_pieces(conf, sh, &p0, &np);
-	full = w == k;
-	if (full && !rk_stripe_is_default(conf)) {
-		if (test_bit(STRIPE_SUBIO, &sh->state))
+	full = w == k && !test_bit(STRIPE_SUBIO, &sh->state);
+	for (i = 0; i < disks && full; i++)
+		if (!is_parity_disk(sh, i) &&
+		    !rk_stash_dev_whole(conf, &sh->dev[i]))
 			full = false;
-		for (i = 0; i < disks && full; i++)
-			if (!is_parity_disk(sh, i) &&
-			    !rk_stash_dev_whole(conf, &sh->dev[i]))
-				full = false;
-	}
 	rec_on = rk_stash_rec(st);
 	if (WARN_ON_ONCE(np > 1 && (rec_on || phase)))
 		goto wait;	/* write records keep 4 KiB stripes */
