@@ -101,7 +101,11 @@ SMOKE=(functional degraded row-dread-wide row-csum declustered-populate-window
        declustered-populate-window@default_dcl_row_rebuild=0 declustered-degraded replace
        scrub-badblocks degraded-trust-disk row-rebuild-load wide-row row-write
        row-sync tunables cache-grow lanes rowmap snap snap-persist fast-decode journal
-       ppl-refused lost stash intent-log)
+       ppl-refused lost stash intent-log csum-unit declustered-csum%16384)
+# <suite>%<bytes>: run the suite at that stripe unit (RK_TEST_STRIPE_SIZE; the
+# suites that read it set md/stripe_size after each create and assembly).  It
+# goes before an @<param>: declustered-csum%16384@default_dcl_row_rebuild=0.
+# csum-unit runs at 16 KiB on its own (CU_SS).
 # <suite>@<param>=<value>: run the suite with a raidkm module parameter set for
 # new arrays, restored afterwards.  replace@default_row_rebuild=0 covers the
 # 4 KiB stripe-cache rebuild that row rebuild falls back to.
@@ -128,6 +132,9 @@ FULL=("${QUICK[@]}" grow grow-traditional reshape-concurrent declustered-create 
       declustered-rebalance declustered-csum declustered-autoarm declustered-multi declustered-crash
       declustered-row-transitions
       declustered-csum@default_dcl_row_rebuild=0 nowait
+      declustered-csum%16384@default_dcl_row_rebuild=0
+      declustered-populate-window%16384@default_dcl_row_rebuild=0 declustered-io%16384
+      csum-crashlag%16384
       csum-crashlag declustered-discard snap-convert bigrows csum-readonly
       stash-fs)
 NIGHTLY=("${QUICK[@]}" faultinject xfstests mdadm-suite)
@@ -179,10 +186,13 @@ esac
 [ -z "$SUITE_TIMEOUT" ] || [[ "$SUITE_TIMEOUT" =~ ^[1-9][0-9]*$ ]] || die "--suite-timeout must be a positive integer"
 
 for s in "${SUITES[@]}"; do
-	[ -f "$DIR/raidkm-test-${s%%@*}.sh" ] || die "no such suite: tools/raidkm-test-${s%%@*}.sh"
+	[ -f "$DIR/raidkm-test-${s%%[@%]*}.sh" ] || die "no such suite: tools/raidkm-test-${s%%[@%]*}.sh"
 	case "$s" in
 	*@*=*) [[ "${s#*@}" =~ ^[a-z_]+=[A-Za-z0-9_-]+$ ]] || die "bad suite parameter: $s (want suite@param=value)" ;;
 	*@*)   die "bad suite parameter: $s (want suite@param=value)" ;;
+	esac
+	case "$s" in
+	*%*) [[ "$s" =~ ^[a-z0-9-]+%[0-9]+(@|$) ]] || die "bad stripe unit: $s (want suite%bytes)" ;;
 	esac
 done
 
@@ -199,7 +209,7 @@ done
 
 needs_stop_all=0
 for s in "${SUITES[@]}"; do
-	for x in "${STOP_ALL[@]}"; do [ "$s" = "$x" ] && needs_stop_all=1; done
+	for x in "${STOP_ALL[@]}"; do [ "${s%%[@%]*}" = "$x" ] && needs_stop_all=1; done
 done
 [ "$needs_stop_all" = 1 ] && [ "$ALLOW_STOP_ALL" = 0 ] &&
 	die "the selected suites stop EVERY md array on this host; pass --allow-stop-all on a disposable machine"
@@ -362,7 +372,10 @@ nskip=0
 
 for s in "${SUITES[@]}"; do
 	echo "==== $s ===="
-	f="${s//[@=]/_}"			# file-name form of the suite spec
+	f="${s//[@=%]/_}"			# file-name form of the suite spec
+	# <suite>%<bytes>: the suite runs at that stripe unit (RK_TEST_STRIPE_SIZE)
+	unit=
+	[[ "$s" == *%* ]] && { unit=${s#*%}; unit=${unit%%@*}; }
 	pfile= pold=
 	if [[ "$s" == *@* ]]; then
 		pfile="/sys/module/raidkm/parameters/${s#*@}"; pfile="${pfile%%=*}"
@@ -375,7 +388,7 @@ for s in "${SUITES[@]}"; do
 	# flag meant to bound the smoke tier silently cutting xfstests to the
 	# same number just turns a long suite into a timed-out one.
 	limit=${SUITE_TIMEOUT:-2400}
-	declared=${SUITE_TIMEOUTS[${s%%@*}]:-0}
+	declared=${SUITE_TIMEOUTS[${s%%[@%]*}]:-0}
 	[ "$declared" -gt "$limit" ] && limit=$declared
 	# a scratch folder of its own: deleting it afterwards cannot reach
 	# another suite's files, or anything else under RK_TMP (which may be a
@@ -385,7 +398,8 @@ for s in "${SUITES[@]}"; do
 	start=$(date +%s)
 	klog_start "$OUTPUT/$f.dmesg" "$s"
 	timeout --foreground --kill-after=60 "$limit" \
-		bash "$DIR/raidkm-test-${s%%@*}.sh" > "$OUTPUT/$f.log" 2>&1
+		env ${unit:+RK_TEST_STRIPE_SIZE=$unit} \
+		bash "$DIR/raidkm-test-${s%%[@%]*}.sh" > "$OUTPUT/$f.log" 2>&1
 	rc=$?
 	secs=$(( $(date +%s) - start ))
 	[ -n "$pfile" ] && echo "$pold" > "$pfile"
@@ -486,7 +500,7 @@ fi
 	echo "<testsuites name=\"raidkm-test-ci\" tests=\"${#SUITES[@]}\" failures=\"$nfail\" time=\"$total_secs\">"
 	echo "  <testsuite name=\"raidkm-$TIER\" tests=\"${#SUITES[@]}\" failures=\"$nfail\" skipped=\"$nskip\" time=\"$total_secs\" hostname=\"$(hostname | xml_escape)\">"
 	for i in "${!R_NAME[@]}"; do
-		n="${R_NAME[$i]//[@=]/_}"
+		n="${R_NAME[$i]//[@=%]/_}"
 		echo "    <testcase classname=\"raidkm.$TIER\" name=\"$(printf '%s' "${R_NAME[$i]}" | xml_escape)\" time=\"${R_SECS[$i]}\">"
 		if [ "${R_STATUS[$i]}" = skip ]; then
 			echo "      <skipped message=\"$(printf '%s' "${R_NOTE[$i]}" | xml_escape)\"/>"

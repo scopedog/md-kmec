@@ -114,6 +114,14 @@ watch() {
 }
 # same <KiB offset> <KiB count> <file>: the bytes match generation 1
 same() { cmp -s <(dd if=$RK_DIR/g bs=4k skip=$(($1 / 4)) count=$(($2 / 4)) status=none) "$3"; }
+# RK_TEST_STRIPE_SIZE: run at that stripe unit (an assembly starts at 4 KiB)
+tss() {
+	[ -n "${RK_TEST_STRIPE_SIZE:-}" ] || return 0
+	idle
+	echo "$RK_TEST_STRIPE_SIZE" > $SYS/stripe_size 2>/dev/null
+	[ "$(cat $SYS/stripe_size)" = "$RK_TEST_STRIPE_SIZE" ] ||
+		{ fail "stripe_size $RK_TEST_STRIPE_SIZE refused: $(dmesg | grep stripe_size | tail -1)"; return 1; }
+}
 image() {	# the clean image: g on the array, stopped, a copy of each member
 	local i
 	memfree; mkdir -p $MEM
@@ -126,6 +134,7 @@ image() {	# the clean image: g on the array, stopped, a copy of each member
 		"${M[@]}" >$RK_DIR/create.out 2>&1 ||
 		{ echo "create: $(tail -1 $RK_DIR/create.out)"; exit 1; }
 	idle
+	tss || exit 1
 	head -c ${GENMB}M /dev/urandom > $RK_DIR/g
 	dd if=$RK_DIR/g of=$MD bs=1M oflag=direct status=none || { echo "write failed"; exit 1; }
 	DOFF=$($MDADM --examine ${M[0]} | awk '/Data Offset/ {print $4}')
@@ -169,6 +178,7 @@ start() {
 		{ fail "$CASE assemble: $(tail -1 $RK_DIR/watch.out)"; return 1; }
 	watch "udevadm settle" udevadm settle
 	idle
+	tss
 }
 hung() { fail "$CASE read HUNG ($TMO s): $(state), $(ubb) unacknowledged bad block(s)"; exit 1; }
 # the stripe the cases rot: member offset 0 of each data slot, array KiB

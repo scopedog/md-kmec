@@ -320,12 +320,20 @@ rk_create() {
 		--raid-devices="$n" --chunk="$CHUNK_KB" ${RK_CREATE_EXTRA:-} "$@" --run --force \
 		>/dev/null 2>&1 || return 1
 	rk_wait_idle
+	# RK_TEST_STRIPE_SIZE: the suite runs at that unit (an assembly starts
+	# at 4 KiB: set again after each one)
+	rk_set_test_stripe_size
 }
 
 # rk_assemble <dev...> : re-assemble an existing raidkm array (persistence tests).
 rk_assemble() {
 	sudo "$MDADM" --assemble "$MD" "$@" >/dev/null 2>&1 || return 1
 	rk_wait_idle
+	# not a failure: a state that keeps 4 KiB (a declustered population
+	# armed at the start, a lost list still listing) goes on at 4 KiB
+	rk_set_test_stripe_size 2>/dev/null ||
+		echo "  note: stripe_size stays $(cat /sys/block/$MDNAME/md/stripe_size 2>/dev/null) after this assembly" >&2
+	return 0
 }
 
 # Wait for any background resync/recovery/reshape/check to finish.

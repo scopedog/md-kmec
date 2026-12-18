@@ -133,12 +133,21 @@ members() {
 		truncate -s ${MEMSZ}M $MEM/m$i; M+=("$(losetup -f --show $MEM/m$i)")
 	done
 }
+# RK_TEST_STRIPE_SIZE: run at that stripe unit (an assembly starts at 4 KiB)
+tss() {
+	[ -n "${RK_TEST_STRIPE_SIZE:-}" ] || return 0
+	idle
+	echo "$RK_TEST_STRIPE_SIZE" > $SYS/stripe_size 2>/dev/null
+	[ "$(cat $SYS/stripe_size)" = "$RK_TEST_STRIPE_SIZE" ] ||
+		{ fail "stripe_size $RK_TEST_STRIPE_SIZE refused: $(dmesg | grep stripe_size | tail -1)"; return 1; }
+}
 create() {	# create [extra create options]
 	$MDADM --create $MD --level=raidkm --parity-count=2 --layout=rotating \
 		--raid-devices=$NMEM --chunk=$CHUNK --checksum --run --force "$@" \
 		"${M[@]}" >$RK_DIR/create.out 2>&1 ||
 		{ fail "create: $(tail -1 $RK_DIR/create.out)"; return 1; }
 	idle
+	tss
 }
 gen() {	# gen <n>: GENMB MiB of new bytes at offset 0, kept in $RK_DIR/g<n>
 	head -c ${GENMB}M /dev/urandom > $RK_DIR/g$1
@@ -159,6 +168,7 @@ crash() {	# crash <tag> [assemble options]: copy the members of the running
 	for i in $(seq 0 $((NMEM - 1))); do M+=("$(losetup -f --show $MEM/m$i)"); done
 	$MDADM --assemble "$@" $MD "${M[@]}" >$RK_DIR/asm.out 2>&1 ||
 		{ fail "$CASE assemble the crash image: $(tail -1 $RK_DIR/asm.out)"; return 1; }
+	tss
 }
 verify() {	# verify <gen> [want_resync 0|1]: read back, compare, check
 	idle
@@ -191,6 +201,7 @@ stopasm() {
 	$MDADM --assemble $MD "${M[@]}" >$RK_DIR/asm.out 2>&1 ||
 		{ fail "$CASE assemble: $(tail -1 $RK_DIR/asm.out)"; return 1; }
 	idle
+	tss
 }
 state() { cat $SYS/array_state; }
 

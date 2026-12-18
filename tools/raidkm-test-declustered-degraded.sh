@@ -96,6 +96,7 @@ else
 	rk_fail "create/activate failed"; rk_summary; exit 1
 fi
 rk_wait_idle
+rk_set_test_stripe_size || { rk_fail "stripe_size ${RK_TEST_STRIPE_SIZE:-} refused"; rk_summary; exit 1; }
 mm=$(cat /sys/block/$MDNAME/md/mismatch_cnt 2>/dev/null || echo -1)
 [ "$mm" = 0 ] && rk_pass "initial resync clean (mismatch_cnt=0)" \
 	      || rk_fail "initial resync mismatch_cnt=$mm"

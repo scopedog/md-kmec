@@ -2906,11 +2906,17 @@ u32 raidkm_crc32c_buf(const void *buf, unsigned int len)
 	return raidkm_crc32c(0, buf, len);
 }
 
+/*
+ * The CRC of one 4 KiB checksum block at byte @offset of @page.  The region
+ * keeps one CRC per 4 KiB block at every stripe unit; a unit above 4 KiB is
+ * a compound page (rk_page_at) holding RK_CSUM_PIECES(conf) of them.
+ */
 static u32 raidkm_block_crc(struct r5conf *conf, struct page *page,
 			    unsigned int offset)
 {
-	void *addr = kmap_local_page(page);
-	u32 crc = raidkm_crc32c(0, addr + offset, RAID5_STRIPE_SIZE(conf));
+	void *addr = kmap_local_page(rk_page_at(page, offset));
+	u32 crc = raidkm_crc32c(0, addr + offset_in_page(offset),
+				RK_CSUM_BLK);
 
 	kunmap_local(addr);
 	return raidkm_csum_fold(crc);
@@ -3255,11 +3261,16 @@ s64 raidkm_csum_region_start(struct r5conf *conf)
 /* --- addressing within a member's region ------------------------------ */
 static unsigned long raidkm_csum_blkidx(struct r5conf *conf, sector_t sector)
 {
-	return sector >> RAID5_STRIPE_SHIFT(conf);
+	return sector >> RK_CSUM_SHIFT;	/* 4 KiB blocks at every unit */
 }
 static unsigned long raidkm_csum_key(int member, unsigned long blk)
 {
 	return ((unsigned long)member << 40) | (blk / RAIDKM_CSUM_PER_PAGE);
+}
+/* the region page index of key @key (raidkm_csum_key) */
+static unsigned long raidkm_csum_key_page(unsigned long key)
+{
+	return key & ((1UL << 40) - 1);
 }
 static unsigned int raidkm_csum_slot(unsigned long blk)
 {
@@ -3271,9 +3282,12 @@ static unsigned long raidkm_csum_pkey(int member, unsigned long blk)
 	return ((unsigned long)member << 40) | blk;
 }
 
-/* Route a block's region page to its shard (page_index % nr_shards).  Every block
- * of a stripe shares one block-index -> one page_index -> the SAME shard, so a
- * stripe's whole verify and every store for its blocks land on one shard. */
+/* Route a block's region page to its shard (page_index % nr_shards).  Every
+ * member block of a 4 KiB stripe shares one block-index -> one page_index ->
+ * the SAME shard, so its whole verify lands on one shard.  A larger unit
+ * holds several 4 KiB blocks per member, which may straddle two region pages
+ * and so two shards: raidkm_csum_verify_stripe switches shard per block, one
+ * lock at a time. */
 static struct raidkm_csum_shard *raidkm_csum_shard_for(struct raidkm_csum_cache *c,
 						       unsigned long blk)
 {
@@ -3908,8 +3922,15 @@ static void raidkm_csum_fault_batch(struct raidkm_csum_shard *s,
 	 * stripe after the worker's group batch usually misses none or one,
 	 * which faults on its own */
 	for (i = 0; i < n && np < lim; i++) {
-		struct raidkm_csum_page *r = xa_load(&s->pages, keys[i]);
+		struct raidkm_csum_page *r;
 
+		/* a page only into the shard that owns it: a unit above
+		 * 4 KiB may name a second page of another shard
+		 * (raidkm_csum_stripe_keys), which its own fault loads */
+		if (&s->cache->shards[raidkm_csum_key_page(keys[i]) %
+				      s->cache->nr_shards] != s)
+			continue;
+		r = xa_load(&s->pages, keys[i]);
 		if (r) {
 			/* in use: keep it out of this round's eviction */
 			list_move(&r->lru, &s->lru);
@@ -4097,6 +4118,7 @@ struct raidkm_csum_disc {
 	struct rcu_head		rcu;
 	seqlock_t		seq;		/* cur and att */
 	unsigned long		cur, end;	/* blocks, per member */
+	unsigned int		span;		/* blocks of the stripe at cur */
 	unsigned int		ndisks;
 	unsigned long		att[];		/* members attached at cur */
 };
@@ -4125,8 +4147,9 @@ static bool raidkm_csum_in_discard(struct raidkm_csum_cache *c, int member,
 
 			sq = read_seqbegin(&d->seq);
 			cur = d->cur;
-			hit = blk > cur ||
-			      (blk == cur && !test_bit(member, d->att));
+			/* the stripe at cur: its blocks, until attached */
+			hit = blk >= cur + d->span ||
+			      (blk >= cur && !test_bit(member, d->att));
 		} while (read_seqretry(&d->seq, sq));
 		if (hit)
 			break;
@@ -4150,6 +4173,7 @@ static struct raidkm_csum_disc *raidkm_csum_disc_add(struct r5conf *conf,
 	seqlock_init(&d->seq);
 	d->cur = b0;
 	d->end = b1;
+	d->span = RK_CSUM_PIECES(conf);	/* fixed: a unit change suspends */
 	d->ndisks = conf->raid_disks;
 	spin_lock_irq(&c->disc_lock);
 	list_add_rcu(&d->l, &c->disc);
@@ -4433,7 +4457,7 @@ static bool raidkm_csum_drop_rows_io(struct r5conf *conf, u64 first_row,
 				     u64 last_row)
 {
 	struct raidkm_csum_cache *c = conf->csum;
-	unsigned long nb = conf->chunk_sectors >> RAID5_STRIPE_SHIFT(conf);
+	unsigned long nb = conf->chunk_sectors >> RK_CSUM_SHIFT;
 	unsigned long pp = RAIDKM_CSUM_PER_PAGE, ps = PAGE_SIZE >> 9;
 	unsigned long b0 = first_row * nb, b1 = last_row * nb;
 	/* pages touched [p0, p1), of them whole [f0, f1) */
@@ -4596,7 +4620,7 @@ static unsigned int raidkm_csum_stripe_keys(struct r5conf *conf,
 	unsigned long k, blk = raidkm_csum_blkidx(conf, sh->sector);
 	bool wr = false;
 	unsigned int j;
-	int i, t;
+	int i, t, p, np = RK_CSUM_PIECES(conf);
 
 	if (READ_ONCE(csum_test_no_group_fault))
 		return nk;
@@ -4614,11 +4638,17 @@ static unsigned int raidkm_csum_stripe_keys(struct r5conf *conf,
 		for (t = 0; t < 2 && nk < RAIDKM_CSUM_RA_BATCH; t++) {
 			if (pd[t] < 0)
 				continue;
-			k = raidkm_csum_key(pd[t], blk);
-			for (j = 0; j < nk && keys[j] != k; j++)
-				;
-			if (j == nk)
-				keys[nk++] = k;
+			/* a unit above 4 KiB: the first and last piece's
+			 * pages (one region page holds 1022 CRCs, so a unit
+			 * may straddle two) */
+			for (p = 0; p < np && nk < RAIDKM_CSUM_RA_BATCH;
+			     p += max(np - 1, 1)) {
+				k = raidkm_csum_key(pd[t], blk + p);
+				for (j = 0; j < nk && keys[j] != k; j++)
+					;
+				if (j == nk)
+					keys[nk++] = k;
+			}
 		}
 	}
 	return nk;
@@ -4630,12 +4660,13 @@ static unsigned int raidkm_csum_stripe_keys(struct r5conf *conf,
  * the shard lock, pending-aware) -- only a mismatch confirmed here feeds the
  * shipped R5_ReadError/R5_IntegrityHeal heal.  Data AND parity are verified
  * (matches the load-all path). */
-static void raidkm_csum_verify_stripe(struct raidkm_csum_shard *s,
+static void raidkm_csum_verify_stripe(struct raidkm_csum_shard *s0,
 				      struct stripe_head *sh)
 {
-	struct r5conf *conf = s->cache->conf;
+	struct r5conf *conf = s0->cache->conf;
 	bool rederive = raidkm_csum_rederive(conf);
-	int i;
+	struct raidkm_csum_shard *s = s0;
+	int i, p0, np;
 
 	mutex_lock(&s->lock);
 	/* after the worker's group batch too: that one is capped (keys,
@@ -4654,7 +4685,7 @@ static void raidkm_csum_verify_stripe(struct raidkm_csum_shard *s,
 		struct raidkm_csum_page *pg;
 		unsigned long blk;
 		u32 want, got;
-		int pd;
+		int pd, p;
 
 		if (!test_bit(R5_CsumPending, &dev->flags))
 			continue;
@@ -4666,35 +4697,61 @@ static void raidkm_csum_verify_stripe(struct raidkm_csum_shard *s,
 			 * again once R5_UPTODATE is visible, and this dev is
 			 * verified on that pass. */
 			continue;
-		blk = raidkm_csum_blkidx(conf, sh->sector);
+		/* the CRC blocks read: the sub-unit range of a unit above
+		 * 4 KiB, else all of it (one CRC each; the region keeps 4 KiB
+		 * blocks).  Taken per block, with its gate up: a sub-unit
+		 * cycle neither starts nor ends while one is (rk_subio_try,
+		 * rk_subio_maybe_end), so these are the pieces the read end
+		 * checked -- an earlier block's gate, cleared above, no longer
+		 * holds the cycle */
+		raidkm_sh_pieces(conf, sh, &p0, &np);
 		/* declustered: key by the PHYSICAL disk the block was read
 		 * from (read map; monotone marks make the recompute match the
 		 * issued bio -- same argument the endio rdev lookup uses). */
 		pd = raidkm_sh_pdisk(conf, sh, i);
-		if (rederive) {
-			/* resync: refresh an EXISTING stale entry; a miss stays
-			 * absent so --create resync doesn't store CRC-of-zeros. */
-			pg = raidkm_csum_get(s, raidkm_csum_key(pd, blk));
-			if (pg && test_bit(STRIPE_SYNCING, &sh->state) &&
-			    raidkm_csum_get_slot(pg, blk, &want)) {
-				spin_lock(&pg->slock);
-				raidkm_csum_set_slot(s, pg, blk,
-					raidkm_block_crc(conf, dev->page, dev->offset));
-				spin_unlock(&pg->slock);
-				/* not an epoch's: the resync checkpoint
-				 * waits for it (raidkm_csum_sync_note) */
-				raidkm_csum_sync_note(conf);
+		for (p = p0; p < p0 + np; p++) {
+			struct raidkm_csum_shard *ns;
+			unsigned int off = dev->offset + (p << 12);
+
+			blk = raidkm_csum_blkidx(conf, sh->sector) + p;
+			/* a unit may straddle two region pages, so two
+			 * shards: never hold two shard locks at once */
+			ns = raidkm_csum_shard_for(conf->csum, blk);
+			if (ns != s) {
+				mutex_unlock(&s->lock);
+				s = ns;
+				mutex_lock(&s->lock);
 			}
-		} else if (raidkm_csum_expected(s, pd, blk, &want)) {
-			got = raidkm_block_crc(conf, dev->page, dev->offset);
-			if (got != want) {
-				pr_warn_ratelimited("md/raid:%s: native csum mismatch disk %d sector %llu (want %08x got %08x)\n",
-					mdname(conf->mddev), pd,
-					(unsigned long long)sh->sector, want, got);
-				clear_bit(R5_UPTODATE, &dev->flags);
-				set_bit(R5_ReadError, &dev->flags);
-				if (!is_parity_disk(sh, i))
-					set_bit(R5_IntegrityHeal, &dev->flags);
+			if (rederive) {
+				/* resync: refresh an EXISTING stale entry; a
+				 * miss stays absent so --create resync doesn't
+				 * store CRC-of-zeros. */
+				pg = raidkm_csum_get(s, raidkm_csum_key(pd, blk));
+				if (pg && test_bit(STRIPE_SYNCING, &sh->state) &&
+				    raidkm_csum_get_slot(pg, blk, &want)) {
+					spin_lock(&pg->slock);
+					raidkm_csum_set_slot(s, pg, blk,
+						raidkm_block_crc(conf, dev->page,
+								 off));
+					spin_unlock(&pg->slock);
+					/* not an epoch's: the resync checkpoint
+					 * waits for it (raidkm_csum_sync_note) */
+					raidkm_csum_sync_note(conf);
+				}
+			} else if (raidkm_csum_expected(s, pd, blk, &want)) {
+				got = raidkm_block_crc(conf, dev->page, off);
+				if (got != want) {
+					pr_warn_ratelimited("md/raid:%s: native csum mismatch disk %d sector %llu (want %08x got %08x)\n",
+						mdname(conf->mddev), pd,
+						(unsigned long long)sh->sector +
+						(p << 3), want, got);
+					clear_bit(R5_UPTODATE, &dev->flags);
+					set_bit(R5_ReadError, &dev->flags);
+					if (!is_parity_disk(sh, i))
+						set_bit(R5_IntegrityHeal,
+							&dev->flags);
+					break;	/* the whole block heals */
+				}
 			}
 		}
 		/* Lower the gate LAST.  R5_CsumPending is the ONLY fence that
@@ -5124,8 +5181,7 @@ static void raidkm_csum_bmh_mark(struct r5conf *conf, unsigned long blk)
 
 	if (!conf->csum_epoch || !READ_ONCE(mddev->bitmap))
 		return;
-	idx = ((sector_t)blk << RAID5_STRIPE_SHIFT(conf)) >>
-	      raidkm_csum_bmh_shift(mddev);
+	idx = ((sector_t)blk << RK_CSUM_SHIFT) >> raidkm_csum_bmh_shift(mddev);
 	gen = READ_ONCE(c->epoch_gen);
 	e = xa_load(&c->bmh, idx);
 	if (e && xa_to_value(e) >> RAIDKM_CSUM_BMH_SHIFT == gen)
@@ -5272,7 +5328,12 @@ static void raidkm_csum_bmh_release(struct r5conf *conf, unsigned long gen)
 			continue;
 		if (v & RAIDKM_CSUM_BMH_HELD) {
 			raidkm_csum_bmh_range(conf, idx, &sector, &n);
-			if (n)
+			/* the bitmap gone, its holds went with it: md
+			 * destroys it before raid5_free, whose close
+			 * finds entries when no quiesce closed the
+			 * epoch (csum_test_no_hold set after a write);
+			 * the bitmap ops are cleared then */
+			if (n && READ_ONCE(conf->mddev->bitmap))
 				raidkm_bitmap_endwrite(conf->mddev, sector, n,
 						       true);
 		}
@@ -5574,7 +5635,7 @@ static unsigned int raidkm_csum_auto_pages(struct r5conf *conf,
 					   unsigned int nsh)
 {
 	struct mddev *mddev = conf->mddev;
-	u64 blocks = mddev->dev_sectors >> RAID5_STRIPE_SHIFT(conf);
+	u64 blocks = mddev->dev_sectors >> RK_CSUM_SHIFT;
 	/* page p of every member lives in shard p % nsh, and each shard has
 	 * its own ceiling (total / nsh): the shard holding page 0 needs
 	 * ceil(pages per member / nsh) per member.  Sized from the plain
@@ -5889,11 +5950,19 @@ again:
 			int pd = raidkm_sh_pdisk_rw(conf, sh, i,
 						    op_is_write(op));
 
-			if (conf->csum && op == REQ_OP_WRITE)
-				raidkm_csum_store(conf, pd,
-					raidkm_csum_blkidx(conf, sh->sector),
-					raidkm_block_crc(conf, dev->page,
-							 dev->offset));
+			if (conf->csum && op == REQ_OP_WRITE) {
+				/* a unit above 4 KiB: each CRC block the
+				 * cycle writes (the sub-unit range, else all) */
+				unsigned long b0 = raidkm_csum_blkidx(conf,
+								sh->sector);
+				int p, p0, np;
+
+				raidkm_sh_pieces(conf, sh, &p0, &np);
+				for (p = p0; p < p0 + np; p++)
+					raidkm_csum_store(conf, pd, b0 + p,
+						raidkm_block_crc(conf, dev->page,
+							dev->offset + (p << 12)));
+			}
 
 			rdev = conf->disks[pd].rdev;
 			rrdev = conf->disks[pd].replacement;
@@ -8825,18 +8894,27 @@ static void raid5_end_read_request(struct bio * bi)
 				 * SYNCING stripe has (refresh) work to do */
 				defer = test_bit(STRIPE_SYNCING, &sh->state);
 			} else {
-				unsigned long blk =
+				/* each CRC block read: the sub-unit range of
+				 * a unit above 4 KiB, else all of it */
+				unsigned long b0 =
 					raidkm_csum_blkidx(conf, sh->sector);
-				u32 want;
-				int hit = raidkm_csum_peek(conf, pd, blk, &want);
+				int p, p0, np;
 
-				if (hit == 0)
-					defer = false;	/* no stored CRC */
-				else
+				raidkm_sh_pieces(conf, sh, &p0, &np);
+				defer = false;
+				for (p = p0; p < p0 + np && !defer; p++) {
+					u32 want;
+					int hit = raidkm_csum_peek(conf, pd,
+								   b0 + p, &want);
+
+					/* hit 0: no stored CRC */
 					defer = hit < 0 ||
-						raidkm_block_crc(conf,
+						(hit > 0 &&
+						 raidkm_block_crc(conf,
 							sh->dev[i].page,
-							sh->dev[i].offset) != want;
+							sh->dev[i].offset +
+							(p << 12)) != want);
+				}
 			}
 			if (defer)
 				set_bit(R5_CsumPending, &sh->dev[i].flags);
@@ -9961,7 +10039,8 @@ static void rk_subio_try(struct r5conf *conf, struct stripe_head *sh,
 
 		if (dev->toread || dev->read || dev->written ||
 		    test_bit(R5_LOCKED, &dev->flags) ||
-		    test_bit(R5_Wantcompute, &dev->flags))
+		    test_bit(R5_Wantcompute, &dev->flags) ||
+		    test_bit(R5_CsumPending, &dev->flags))
 			goto out;	/* raced in since analyse_stripe */
 		for (bi = dev->towrite; bi;
 		     bi = r5_next_bio(conf, bi, dev->sector)) {
@@ -10012,9 +10091,15 @@ static void rk_subio_maybe_end(struct r5conf *conf, struct stripe_head *sh)
 	for (i = 0; i < sh->disks; i++) {
 		struct r5dev *dev = &sh->dev[i];
 
+		/* R5_CsumPending: read, its verify queued (native
+		 * checksums).  Invalidating it would leave the gate up on a
+		 * block the worker skips (not R5_UPTODATE) and never reads
+		 * again; and the worker verifies the pieces of the cycle the
+		 * read was in, so the cycle stays until the verify is done */
 		if (dev->read || dev->written ||
 		    test_bit(R5_LOCKED, &dev->flags) ||
-		    test_bit(R5_Wantcompute, &dev->flags)) {
+		    test_bit(R5_Wantcompute, &dev->flags) ||
+		    test_bit(R5_CsumPending, &dev->flags)) {
 			spin_unlock_irq(&sh->stripe_lock);
 			return;		/* in flight */
 		}
@@ -13260,8 +13345,9 @@ static struct bio *remove_bio_from_retry(struct r5conf *conf,
  * behaviour (stripe-cache path). */
 static bool raidkm_csum_bio_verifiable(struct r5conf *conf, struct bio *bio)
 {
-	return !(bio->bi_iter.bi_sector & (RAID5_STRIPE_SECTORS(conf) - 1)) &&
-	       !(bio->bi_iter.bi_size & (RAID5_STRIPE_SIZE(conf) - 1));
+	/* whole 4 KiB CRC blocks, at any stripe unit */
+	return !(bio->bi_iter.bi_sector & ((1 << RK_CSUM_SHIFT) - 1)) &&
+	       !(bio->bi_iter.bi_size & (RK_CSUM_BLK - 1));
 }
 
 /* Verify a completed chunk-aligned bypass read against the stored CRCs.  The
@@ -13300,13 +13386,13 @@ static int raidkm_csum_verify_abio(struct r5conf *conf, struct bio *bio,
 		addr = bvec_kmap_local(&bvl);
 		while (len) {
 			unsigned int n = min_t(unsigned int, len,
-					       RAID5_STRIPE_SIZE(conf) - done);
+					       RK_CSUM_BLK - done);
 
 			crc = raidkm_crc32c(crc, addr + off, n);
 			done += n;
 			off += n;
 			len -= n;
-			if (done < RAID5_STRIPE_SIZE(conf))
+			if (done < RK_CSUM_BLK)
 				continue;
 			done = 0;
 			crc = raidkm_csum_fold(crc);
@@ -13595,13 +13681,13 @@ static inline unsigned int raidkm_row_csum_align(struct r5conf *conf)
 {
 	if (!conf->csum)
 		return RAIDKM_PAGE_SECTORS;
-	return max_t(unsigned int, RAIDKM_PAGE_SECTORS,
-		     RAID5_STRIPE_SECTORS(conf));
+	/* whole 4 KiB CRC blocks, at any stripe unit */
+	return max_t(unsigned int, RAIDKM_PAGE_SECTORS, 1 << RK_CSUM_SHIFT);
 }
 
 static inline u32 raidkm_row_block_crc(struct r5conf *conf, const void *buf)
 {
-	return raidkm_csum_fold(raidkm_crc32c(0, buf, RAID5_STRIPE_SIZE(conf)));
+	return raidkm_csum_fold(raidkm_crc32c(0, buf, RK_CSUM_BLK));
 }
 
 /*
@@ -13631,7 +13717,7 @@ static int raidkm_row_csum_check(struct r5conf *conf, int member,
 				 unsigned int len)
 {
 	unsigned long blk = raidkm_csum_blkidx(conf, asect);
-	unsigned int bsize = RAID5_STRIPE_SIZE(conf), off = 0, n, i;
+	unsigned int bsize = RK_CSUM_BLK, off = 0, n, i;
 	u32 want[RAIDKM_ROW_CSUM_BATCH];
 	DECLARE_BITMAP(have, RAIDKM_ROW_CSUM_BATCH);
 	int ret = 0;
@@ -13693,7 +13779,7 @@ static void raidkm_row_csum_store(struct r5conf *conf, int member,
 				  unsigned int len)
 {
 	unsigned long blk = raidkm_csum_blkidx(conf, asect), b0 = blk;
-	unsigned int bsize = RAID5_STRIPE_SIZE(conf), off, shift;
+	unsigned int bsize = RK_CSUM_BLK, off, shift;
 	unsigned long chunk, last = ULONG_MAX;
 	bool pin;
 
@@ -13708,7 +13794,7 @@ static void raidkm_row_csum_store(struct r5conf *conf, int member,
 	raidkm_csum_epoch_note(conf);
 	shift = raidkm_csum_bmh_shift(conf->mddev);
 	for (blk = b0, off = 0; off < len; off += bsize, blk++) {
-		chunk = ((sector_t)blk << RAID5_STRIPE_SHIFT(conf)) >> shift;
+		chunk = ((sector_t)blk << RK_CSUM_SHIFT) >> shift;
 		if (chunk != last)
 			raidkm_csum_bmh_mark(conf, blk);
 		last = chunk;
@@ -13723,7 +13809,7 @@ static void raidkm_row_csum_store_sync(struct r5conf *conf, int member,
 				       unsigned int len, bool rederive)
 {
 	unsigned long blk = raidkm_csum_blkidx(conf, asect);
-	unsigned int bsize = RAID5_STRIPE_SIZE(conf), off;
+	unsigned int bsize = RK_CSUM_BLK, off;
 
 	if (!conf->csum)
 		return;
@@ -17288,7 +17374,7 @@ static void raidkm_row_write_go(struct mddev *mddev,
 	struct r5conf *conf = mddev->private;
 	struct bio *raid_bio = w->raid_bio;
 	unsigned int len = w->chunk_sectors << 9, done;
-	unsigned int bsize = RAID5_STRIPE_SIZE(conf);
+	unsigned int bsize = RK_CSUM_BLK;	/* a CRC block, at any unit */
 	int k = w->k, m = w->m, i;
 
 	/* row readers must not mix old and new members of this row */
@@ -20412,7 +20498,7 @@ static void make_discard_request(struct mddev *mddev, struct bio *bi)
 			/* a write in these rows from here until the discard
 			 * reaches its stripe stores no CRC (raidkm_csum_disc) */
 			unsigned long nb = conf->chunk_sectors >>
-					   RAID5_STRIPE_SHIFT(conf);
+					   RK_CSUM_SHIFT;
 
 			/* the range only where the members trim: with
 			 * nothing trimmed, a CRC stored after the drop is
@@ -20475,7 +20561,8 @@ static void make_discard_request(struct mddev *mddev, struct bio *bi)
 		 * waits for the discard, and its CRC is the one to keep */
 		if (disc)
 			raidkm_csum_disc_advance(disc,
-				(logical_sector >> RAID5_STRIPE_SHIFT(conf)) + 1);
+				(logical_sector + RAID5_STRIPE_SECTORS(conf)) >>
+				RK_CSUM_SHIFT);
 	}
 
 	if (disc)
@@ -23552,7 +23639,7 @@ static void raidkm_dcl_csum_migrate(struct r5conf *conf, u64 row,
 	if (!conf->csum)
 		return;
 	blk0 = raidkm_csum_blkidx(conf, row * conf->chunk_sectors);
-	nblk = sectors >> RAID5_STRIPE_SHIFT(conf);
+	nblk = sectors >> RK_CSUM_SHIFT;
 	for (i = 0; i < nblk; i++) {
 		struct raidkm_csum_shard *s =
 			raidkm_csum_shard_for(conf->csum, blk0 + i);
@@ -23674,7 +23761,7 @@ static int raidkm_dcl_copy_decode(struct r5conf *conf,
 	struct dcl_geom *ge = conf->dcl;
 	int k = (int)ge->k, g = (int)ge->g;
 	sector_t asect = row * conf->chunk_sectors;
-	unsigned int clen = round_down(len, RAID5_STRIPE_SIZE(conf));
+	unsigned int clen = round_down(len, RK_CSUM_BLK);
 	struct raidkm_row_read *rr;
 	int root, group, tslot, i, nsrc = 0, err;
 
@@ -25685,11 +25772,19 @@ raid5_show_stripe_size(struct mddev  *mddev, char *page)
 }
 
 /*
- * Features that keep 4 KiB stripe units (they record, list or checksum per
- * 4 KiB stripe): a larger unit is refused while one is on.  The unit is not
- * kept on disk, so an assembled array starts at 4 KiB, where each of them
+ * Features that keep 4 KiB stripe units (they record or list per 4 KiB
+ * stripe): a larger unit is refused while one is on.  The unit is not kept
+ * on disk, so an assembled array starts at 4 KiB, where each of them
  * starts; the ones that can be switched on later (journal, PPL, reshape)
  * check rk_stripe_is_default().
+ *
+ * Native checksums and declustered layouts take any unit.  The checksum
+ * region keeps one CRC per 4 KiB block (RK_CSUM_BLK), which the stripe
+ * paths store and verify per 4 KiB piece of the unit, so the region reads
+ * the same at every unit.  The declustered map permutes per chunk (one
+ * row), and a unit never crosses a chunk, so a head's pieces all sit on
+ * one disk of one group; a population or copy-back counts its window in
+ * units, so the unit stays while one is armed (raid5_store_stripe_size).
  *
  * The lost list, the stash and the intent log take a larger unit on a
  * running array: everything they do per 4 KiB stripe after the start --
@@ -25725,10 +25820,6 @@ static const char *rk_big_stripe_blocker(struct r5conf *conf,
 	}
 	if (conf->lost && !raidkm_lost_quiet(conf))
 		return "the lost list while it lists blocks or checks rows (after a dirty start, until a resync or re-add clears it)";
-	if (conf->csum)
-		return "native checksums";
-	if (conf->dcl)
-		return "a declustered layout";
 	if (raid5_has_log(conf))
 		return "a journal";
 	if (raid5_has_ppl(conf))
@@ -25784,7 +25875,50 @@ raid5_store_stripe_size(struct mddev  *mddev, const char *page, size_t len)
 		err = -EBUSY;
 		goto out_unlock;
 	}
+	/*
+	 * Declustered: a population or copy-back keeps its completion window
+	 * in stripe-sized granules (reb_win_base, reb_win_bits; based at load
+	 * and at arm), so the unit stays while one is armed -- also paused,
+	 * frozen, read-only or between passes, when no sync runs.  Either way:
+	 * a window of the old unit would drop or misplace completions and
+	 * move the read mark past rows not yet written.
+	 */
+	if (conf->dcl && READ_ONCE(conf->reb_pop) >= 0) {
+		pr_err("md/raid:%s: stripe_size %lu: not while a declustered population or copy-back is armed\n",
+		       mdname(mddev), new);
+		err = -EBUSY;
+		goto out_unlock;
+	}
 	if (new > DEFAULT_STRIPE_SIZE) {
+		sector_t ns = new >> 9;
+		struct md_rdev *rdev;
+		bool off = false;
+
+		/*
+		 * md starts the next resync, check or rebuild where the last
+		 * one stopped, and raid5_sync_request takes that sector as the
+		 * head's: a pass stopped at 4 KiB can leave it on a 4 KiB
+		 * boundary, where a larger unit would build a head across two
+		 * units (across a chunk, at its end).
+		 */
+		if ((mddev->recovery_cp != MaxSector &&
+		     mddev->recovery_cp & (ns - 1)) ||
+		    mddev->resync_min & (ns - 1))
+			off = true;
+		rdev_for_each(rdev, mddev)
+			if (rdev->raid_disk >= 0 &&
+			    !test_bit(In_sync, &rdev->flags) &&
+			    !test_bit(Faulty, &rdev->flags) &&
+			    !test_bit(Journal, &rdev->flags) &&
+			    rdev->recovery_offset != MaxSector &&
+			    rdev->recovery_offset & (ns - 1))
+				off = true;
+		if (off) {
+			pr_err("md/raid:%s: stripe_size %lu: a resync, check or rebuild stopped inside one: let it finish at the current size first\n",
+			       mdname(mddev), new);
+			err = -EBUSY;
+			goto out_unlock;
+		}
 		/* a stripe unit never crosses a chunk */
 		if ((mddev->chunk_sectors << 9) % new ||
 		    (mddev->new_chunk_sectors << 9) % new) {

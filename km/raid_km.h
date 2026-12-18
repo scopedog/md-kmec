@@ -1683,6 +1683,15 @@ static inline struct page *rk_page_at(struct page *pg, unsigned int off)
 }
 
 /*
+ * Native checksums keep one CRC per 4 KiB block on disk at every stripe unit
+ * (the unit is not kept on disk): a unit above 4 KiB holds RK_CSUM_PIECES of
+ * them per member, stored and verified one by one.
+ */
+#define RK_CSUM_BLK		4096
+#define RK_CSUM_SHIFT		3	/* sectors -> 4 KiB block index */
+#define RK_CSUM_PIECES(conf)	(RAID5_STRIPE_SIZE(conf) / RK_CSUM_BLK)
+
+/*
  * The 4 KiB pieces of @sh a write cycle writes: [*first, *first + *n), in
  * pieces of the unit.  The sub-unit range (STRIPE_SUBIO), else the whole
  * unit.  The stash records and hashes per piece: a unit above 4 KiB is

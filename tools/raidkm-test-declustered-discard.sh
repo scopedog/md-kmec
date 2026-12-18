@@ -75,6 +75,7 @@ sudo "$MDADM" --create "$MD" --level=raidkm --parity-count=$M \
    grep -q "$MDNAME : active raidkm" /proc/mdstat ||
 	{ rk_fail "create failed: $(tail -1 "$RK_TMP/dcl-discard-create.log")"; rk_summary; exit 1; }
 rk_wait_idle
+rk_set_test_stripe_size || { rk_fail "stripe_size ${RK_TEST_STRIPE_SIZE:-} refused"; rk_summary; exit 1; }
 SYS=/sys/block/$MDNAME/md
 rm_get() { awk -v k="$1" '$1 == k {print $2}' $SYS/rk_rowmap; }
 # discard I/Os the members completed (field 12 of /sys/block/X/stat)

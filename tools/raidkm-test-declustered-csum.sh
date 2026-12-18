@@ -31,6 +31,11 @@
 #      is detected against the MIGRATED CRC and healed — an absent CRC
 #      would silently trust the corruption.
 #   8. no kernel WARN/BUG across every dmesg window.
+#
+# RK_TEST_STRIPE_SIZE=16384 runs it at that stripe unit (set after the
+# create and after each assembly, which starts at 4 KiB); step 5 then also
+# sees the unit refused, both ways, while the population is armed, and the
+# population run at the unit.
 set -u
 
 . "$(dirname "${BASH_SOURCE[0]}")/raidkm-test-lib.sh"
@@ -156,6 +161,7 @@ sudo "$MDADM" --create "$MD" --level=raidkm --parity-count=$M \
    grep -q "$MDNAME : active raidkm" /proc/mdstat ||
 	{ rk_fail "create with --checksum failed"; rk_summary; exit 1; }
 rk_wait_idle
+rk_set_test_stripe_size || { rk_fail "stripe_size $RK_TEST_STRIPE_SIZE refused"; rk_summary; exit 1; }
 ex=$(sudo "$MDADM" --examine "${MEMBERS[1]}" 2>/dev/null)
 echo "$ex" | grep -q "declustered" && echo "$ex" | grep -q "crc32c" \
 	&& rk_pass "examine shows declustered + crc32c checksum" \
@@ -192,6 +198,7 @@ sudo "$MDADM" --assemble "$MD" "${MEMBERS[@]}" > /dev/null 2>&1 &&
    grep -q "$MDNAME : active raidkm" /proc/mdstat ||
 	{ rk_fail "re-assemble failed"; rk_summary; exit 1; }
 rk_wait_idle
+rk_set_test_stripe_size || rk_fail "stripe_size $RK_TEST_STRIPE_SIZE refused after re-assemble"
 heal_read "$HLC" "$RK_TMP/CSM$HLC" "$HD" "healthy-array heal"
 raw_healed "${MEMBERS[$HD]}" "$row" "$RK_TMP/CSM$HLC" \
 	&& rk_pass "corrupt raw block rewritten (healed) on disk $HD" \
@@ -207,6 +214,7 @@ sudo "$MDADM" --assemble "$MD" "${MEMBERS[@]}" > /dev/null 2>&1 &&
    grep -q "$MDNAME : active raidkm" /proc/mdstat ||
 	{ rk_fail "re-assemble failed"; rk_summary; exit 1; }
 rk_wait_idle
+rk_set_test_stripe_size || rk_fail "stripe_size $RK_TEST_STRIPE_SIZE refused after re-assemble"
 row=$(lc_row "$H2LC")
 corrupt_raw "${MEMBERS[$H2D]}" "$row"
 heal_read "$H2LC" "$RK_TMP/CSM$H2LC" "$H2D" "post-assemble heal (region round-trip)"
@@ -216,14 +224,31 @@ rk_dmesg_window_close
 rk_dmesg_clear
 rk_fail_disks "$FDEV"
 sudo "$MDADM" --remove "$MD" "$FDEV" > /dev/null 2>&1
+SS=$(cat "/sys/block/$MDNAME/md/stripe_size")
+[ -n "${RK_TEST_STRIPE_SIZE:-}" ] && rk_throttle 20000	# armed long enough to try
 if echo "$F" | sudo tee "/sys/block/$MDNAME/md/rk_dcl_populate" > /dev/null 2>&1; then
 	rk_pass "population armed for failed member $F"
 else
 	rk_fail "arming failed"; rk_summary; exit 1
 fi
+if [ -n "${RK_TEST_STRIPE_SIZE:-}" ]; then
+	# the window counts units: no change while armed (back to 4 KiB too)
+	try=$(( SS == 4096 ? 16384 : 4096 ))
+	if ! rk_pop_show | grep -q "^populating"; then
+		rk_skip_check "population no longer armed: refusal not tried ($(rk_pop_show | head -1))"
+	elif echo "$try" | sudo tee "/sys/block/$MDNAME/md/stripe_size" >/dev/null 2>&1 &&
+	     [ "$(cat /sys/block/$MDNAME/md/stripe_size)" = "$try" ]; then
+		rk_fail "stripe_size $SS -> $try accepted while the population is armed"
+	else
+		rk_pass "stripe_size $SS -> $try refused while the population is armed"
+	fi
+fi
 rk_unthrottle
 if rk_wait_populated; then
 	rk_pass "population COMPLETE with csum ($(rk_pop_show))"
+	[ "$(cat "/sys/block/$MDNAME/md/stripe_size")" = "$SS" ] &&
+		rk_pass "the population ran at stripe_size $SS" ||
+		rk_fail "stripe_size $(cat "/sys/block/$MDNAME/md/stripe_size") after the population (was $SS)"
 else
 	rk_fail "population stalled: $(rk_pop_show)"; rk_summary; exit 1
 fi
@@ -284,6 +309,7 @@ sudo "$MDADM" --assemble "$MD" "${MEMBERS[@]}" > /dev/null 2>&1 &&
    grep -q "$MDNAME : active raidkm" /proc/mdstat ||
 	{ rk_fail "re-assemble failed"; rk_summary; exit 1; }
 rk_wait_idle
+rk_set_test_stripe_size || rk_fail "stripe_size $RK_TEST_STRIPE_SIZE refused after re-assemble"
 heal_read "$plc2" "$RK_TMP/CSM$plc2" "$F" "post-copy heal (migrated CRC protects R)"
 
 # ---- 8. kernel health ----------------------------------------------------------

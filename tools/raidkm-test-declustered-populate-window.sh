@@ -83,6 +83,7 @@ create_dcl() {		# fresh declustered array, initial resync allowed to finish
 		--raid-devices="$N" --chunk="$CHUNK_KB" --bitmap=none --run --force \
 		"${MEMBERS[@]}" >/dev/null 2>&1 || return 1
 	rk_wait_idle
+	rk_set_test_stripe_size || return 1
 }
 write_pattern() {
 	dd if=/dev/urandom of="$RK_TMP/popwin-pat" bs=1M count="$PATMB" status=none
