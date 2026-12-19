@@ -2,15 +2,15 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
 # raidkm-test-csum-unit.sh: native checksums (--checksum) at a stripe unit
-# above 4 KiB.  The region keeps one CRC per 4 KiB block whatever the unit
-# (the unit is not kept on disk: an assembly starts at 4 KiB), so a unit of
-# 16 KiB stores and verifies four CRCs per member block.
+# above 4 KiB.  The region keeps one CRC per 4 KiB block whatever the unit,
+# so a unit of 16 KiB stores and verifies four CRCs per member block.  The
+# unit written is kept across assembly (U2 writes 4096 first).
 #
 # 6 members, m=2, chunk 64 KiB, --checksum, md/stripe_size $CU_SS (16384):
 #   U1  writes in a shuffled order and mixed sizes (4K, 12K, 16K, 64K, 1M:
 #       sub-unit, whole units, rows) read back right at the unit, no CRC
 #       mismatch
-#   U2  restart (4 KiB): every block reads back right through the verified
+#   U2  4096 written, restart (4 KiB): every block reads back right through the verified
 #       bypass, a check (every stripe, every member block verified) finds no
 #       mismatch and no CRC mismatch -- the CRCs stored at the unit are the
 #       4 KiB ones
@@ -24,7 +24,8 @@
 #       rotted piece, everything reads back right
 #   U6  written at 4 KiB, then the unit set again: a check at the unit finds
 #       no mismatch and no CRC mismatch
-#   U7  a final restart and check at 4 KiB: clean
+#   U7  a final restart: back at the unit kept ($CU_SS), reads back right,
+#       a check is clean
 #
 #   sudo RAIDKM_KO=.../raidkm.ko ISAL_KO=.../isal_lib.ko MDADM=.../mdadm \
 #        bash tools/raidkm-test-csum-unit.sh
@@ -179,8 +180,11 @@ readback $RK_DIR/g "shuffled writes" && pass "U1: shuffled 4K/12K/16K/64K/1M wri
 [ "$(mm)" = 0 ] && pass "U1: no CRC mismatch" || fail "U1: $(mm) CRC mismatch(es)"
 check "at $CU_SS"
 
-# ---- U2: restart at 4 KiB: the CRCs are the 4 KiB ones
+# ---- U2: restart at 4 KiB: the CRCs are the 4 KiB ones (the unit written is
+# kept across assembly: 4096 first, so the restart reads at 4 KiB what the
+# writes at $CU_SS left)
 CASE=U2
+unit 4096 || fail "U2: 4096 refused"
 if asm; then
 	[ "$(cat $SYS/stripe_size)" = 4096 ] || fail "U2: assembled at $(cat $SYS/stripe_size)"
 	mark
@@ -226,12 +230,15 @@ mark
 check "written at 4 KiB, checked at $CU_SS"
 readback $RK_DIR/g "at $CU_SS" && pass "U6: reads back right at $CU_SS"
 
-# ---- U7: final restart and check at 4 KiB
+# ---- U7: final restart: back at the unit kept
 CASE=U7
 if asm; then
+	[ "$(cat $SYS/stripe_size)" = $CU_SS ] &&
+		pass "U7: restarted at the unit kept ($CU_SS)" ||
+		fail "U7: restarted at $(cat $SYS/stripe_size)"
 	mark
-	readback $RK_DIR/g "final, at 4 KiB" && pass "U7: final read at 4 KiB right"
-	check "final, at 4 KiB"
+	readback $RK_DIR/g "final, at $CU_SS" && pass "U7: final read at $CU_SS right"
+	check "final, at $CU_SS"
 fi
 w=$(dmesg | grep -cE 'WARNING:|BUG:|Call Trace')
 [ "$w" = 0 ] && pass "no kernel WARN/BUG" || fail "kernel WARN/BUG: $w"

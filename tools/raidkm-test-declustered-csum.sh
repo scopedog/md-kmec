@@ -33,7 +33,7 @@
 #   8. no kernel WARN/BUG across every dmesg window.
 #
 # RK_TEST_STRIPE_SIZE=16384 runs it at that stripe unit (set after the
-# create and after each assembly, which starts at 4 KiB); step 5 then also
+# create and after each assembly, as the lib does); step 5 then also
 # sees the unit refused, both ways, while the population is armed, and the
 # population run at the unit.
 set -u

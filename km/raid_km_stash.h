@@ -431,7 +431,8 @@ void raidkm_stash_quiesce_kick(struct r5conf *conf);
 bool raidkm_stash_row_live(struct r5conf *conf, u64 row);
 bool raidkm_stash_stripe_live(struct r5conf *conf, sector_t sector);
 bool raidkm_stash_sh_live(struct r5conf *conf, struct stripe_head *sh);
-const char *raidkm_stash_big_blocker(struct r5conf *conf, unsigned long size);
+const char *raidkm_stash_big_blocker(struct r5conf *conf, unsigned long size,
+				     bool *transient);
 bool raidkm_stash_wants_old(struct r5conf *conf, struct stripe_head *sh,
 			    bool bios);
 bool raidkm_stash_hold_data(struct stripe_head *sh);

@@ -133,7 +133,8 @@ members() {
 		truncate -s ${MEMSZ}M $MEM/m$i; M+=("$(losetup -f --show $MEM/m$i)")
 	done
 }
-# RK_TEST_STRIPE_SIZE: run at that stripe unit (an assembly starts at 4 KiB)
+# RK_TEST_STRIPE_SIZE: run at that stripe unit (the array keeps it across
+# assembly, and takes it at the start of a clean one: written all the same)
 tss() {
 	[ -n "${RK_TEST_STRIPE_SIZE:-}" ] || return 0
 	idle

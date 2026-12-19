@@ -19,7 +19,8 @@
 #   R1b two members (m; array offsets 0 and 64 KiB), --readonly: the same
 #   R2  three members rotted (> m), --readonly: the stripe's 4 KiB pieces
 #       fail with EIO within the timeout, the rest of the array reads back
-#       right, the array stays read-only, a second read of the stripe fails
+#       right (past the first stripe unit: above 4 KiB a CRC mismatch fails
+#       the member's whole block of the unit, the unit of repair), the array stays read-only, a second read of the stripe fails
 #       again, mdadm --stop works
 #   R3  the same, read-auto (md_mod start_ro=1): the same, read-auto kept
 #   R4  the same, read-write: EIO, the bad blocks are acknowledged (written
@@ -114,7 +115,8 @@ watch() {
 }
 # same <KiB offset> <KiB count> <file>: the bytes match generation 1
 same() { cmp -s <(dd if=$RK_DIR/g bs=4k skip=$(($1 / 4)) count=$(($2 / 4)) status=none) "$3"; }
-# RK_TEST_STRIPE_SIZE: run at that stripe unit (an assembly starts at 4 KiB)
+# RK_TEST_STRIPE_SIZE: run at that stripe unit (the array keeps it across
+# assembly, and takes it at the start of a clean one: written all the same)
 tss() {
 	[ -n "${RK_TEST_STRIPE_SIZE:-}" ] || return 0
 	idle
@@ -196,10 +198,12 @@ stripe_eio() {	# stripe_eio <tag>: each 4 KiB piece fails, none hangs
 		fail "$CASE $1: no stripe piece failed"
 }
 rest_ok() {	# the array beyond the stripe reads back right
-	local rc
-	rd $RK_DIR/r 4 $((CHUNK - 4)); rc=$?
+	local rc u=$(( ${RK_TEST_STRIPE_SIZE:-4096} / 1024 ))
+	# from the next stripe unit: a read that met the rot (mdadm's probe of
+	# block 0, at the unit kept) failed the rotted members' whole block
+	rd $RK_DIR/r $u $((CHUNK - u)); rc=$?
 	[ $rc = 2 ] && hung
-	[ $rc = 0 ] && same 4 $((CHUNK - 4)) $RK_DIR/r &&
+	[ $rc = 0 ] && same $u $((CHUNK - u)) $RK_DIR/r &&
 		pass "$CASE the rest of the first chunk reads back right" ||
 		fail "$CASE the rest of the first chunk: rc $rc"
 	rd $RK_DIR/r 1024 $(( (GENMB - 1) * 1024 )); rc=$?
@@ -244,7 +248,7 @@ if start R2 0 1 2 -- --readonly; then
 	rest_ok
 	stripe_eio "second read"
 	[ "$(state)" = readonly ] && pass "R2 still read-only" || fail "R2 state now $(state)"
-	echo "  R2: $(mm) csum mismatch(es), $(ubb) unacknowledged bad block(s)"
+	echo "  R2: $(mm) csum mismatch(es), $(ubb) unacknowledged bad block(s): $(cat $SYS/dev-*/unacknowledged_bad_blocks 2>/dev/null | tr '\n' ' ')"
 	stop_ok
 fi
 

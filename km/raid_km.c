@@ -25743,7 +25743,9 @@ static bool raid5_tunable_is(struct mddev *mddev, enum raid5_tunable t,
 	if (conf) {
 		switch (t) {
 		case R5T_STRIPE_SIZE:
-			same = val == RAID5_STRIPE_SIZE(conf);
+			/* and the one kept across assembly */
+			same = val == RAID5_STRIPE_SIZE(conf) &&
+			       val == conf->rk_unit;
 			break;
 		case R5T_SKIP_COPY:
 			same = val == conf->skip_copy;
@@ -25773,10 +25775,11 @@ raid5_show_stripe_size(struct mddev  *mddev, char *page)
 
 /*
  * Features that keep 4 KiB stripe units (they record or list per 4 KiB
- * stripe): a larger unit is refused while one is on.  The unit is not kept
- * on disk, so an assembled array starts at 4 KiB, where each of them
- * starts; the ones that can be switched on later (journal, PPL, reshape)
- * check rk_stripe_is_default().
+ * stripe): a larger unit is refused while one is on.  An assembled array
+ * starts at 4 KiB, where each of them starts, and takes the unit it keeps on
+ * disk (conf->rk_unit) once its start is done (rk_unit_start); the ones
+ * that can be switched on later (journal, PPL, reshape) check
+ * rk_unit_is_default(): 4 KiB now and after the next start.
  *
  * Native checksums and declustered layouts take any unit.  The checksum
  * region keeps one CRC per 4 KiB block (RK_CSUM_BLK), which the stripe
@@ -25808,18 +25811,22 @@ static bool raidkm_lost_quiet(struct r5conf *conf)
 	       !READ_ONCE(lo->room_gaveup) && !raidkm_lost_restoring(conf);
 }
 
+/* *transient: the reason passes by itself (a saved unit waits for it) */
 static const char *rk_big_stripe_blocker(struct r5conf *conf,
-					 unsigned long size)
+					 unsigned long size, bool *transient)
 {
 	const char *why;
 
+	*transient = false;
 	if (conf->stash) {
-		why = raidkm_stash_big_blocker(conf, size);
+		why = raidkm_stash_big_blocker(conf, size, transient);
 		if (why)
 			return why;
 	}
-	if (conf->lost && !raidkm_lost_quiet(conf))
+	if (conf->lost && !raidkm_lost_quiet(conf)) {
+		*transient = true;
 		return "the lost list while it lists blocks or checks rows (after a dirty start, until a resync or re-add clears it)";
+	}
 	if (raid5_has_log(conf))
 		return "a journal";
 	if (raid5_has_ppl(conf))
@@ -25827,54 +25834,25 @@ static const char *rk_big_stripe_blocker(struct r5conf *conf,
 	return NULL;
 }
 
-static ssize_t
-raid5_store_stripe_size(struct mddev  *mddev, const char *page, size_t len)
+/* why the stripe unit may not change now (rk_stripe_size_check) */
+struct rk_unit_why {
+	const char	*why;		/* NULL: no word (busy) */
+	const char	*blocker;	/* a feature that keeps 4 KiB stripes */
+	bool		transient;	/* passes by itself: a saved unit waits */
+};
+
+/*
+ * May the unit go to @new now?  0, or the errno a write of md/stripe_size
+ * gets, the reason in @w.  Caller holds the reconfig mutex.
+ */
+static int rk_stripe_size_check(struct mddev *mddev, struct r5conf *conf,
+				unsigned long new, struct rk_unit_why *w)
 {
-	struct r5conf *conf;
-	unsigned long new;
-	const char *why;
-	int err;
-	int size;
-
-	if (len >= PAGE_SIZE)
-		return -EINVAL;
-	if (kstrtoul(page, 10, &new))
-		return -EINVAL;
-
-	/*
-	 * A power of two, a multiple of DEFAULT_STRIPE_SIZE; at most PAGE_SIZE
-	 * on larger pages (they share pages between members), at most
-	 * RK_STRIPE_SIZE_MAX on 4 KiB pages (a compound page per member).
-	 */
-	if (new % DEFAULT_STRIPE_SIZE != 0 || new == 0 ||
-	    new != roundup_pow_of_two(new) ||
-	    new > (PAGE_SIZE == DEFAULT_STRIPE_SIZE ?
-		   RK_STRIPE_SIZE_MAX : PAGE_SIZE))
-		return -EINVAL;
-	if (raid5_tunable_is(mddev, R5T_STRIPE_SIZE, new))
-		return len;
-
-	err = mddev_suspend_and_lock(mddev);
-	if (err)
-		return err;
-
-	conf = mddev->private;
-	if (!conf) {
-		err = -ENODEV;
-		goto out_unlock;
-	}
-
-	if (new == conf->stripe_size)
-		goto out_unlock;
-
-	pr_debug("md/raid: change stripe_size from %lu to %lu\n",
-			conf->stripe_size, new);
-
+	memset(w, 0, sizeof(*w));
+	w->transient = true;
 	if (test_bit(MD_RECOVERY_RUNNING, &mddev->recovery) ||
-	    mddev->reshape_position != MaxSector || mddev->sysfs_active) {
-		err = -EBUSY;
-		goto out_unlock;
-	}
+	    mddev->reshape_position != MaxSector || mddev->sysfs_active)
+		return -EBUSY;
 	/*
 	 * Declustered: a population or copy-back keeps its completion window
 	 * in stripe-sized granules (reb_win_base, reb_win_bits; based at load
@@ -25884,10 +25862,8 @@ raid5_store_stripe_size(struct mddev  *mddev, const char *page, size_t len)
 	 * move the read mark past rows not yet written.
 	 */
 	if (conf->dcl && READ_ONCE(conf->reb_pop) >= 0) {
-		pr_err("md/raid:%s: stripe_size %lu: not while a declustered population or copy-back is armed\n",
-		       mdname(mddev), new);
-		err = -EBUSY;
-		goto out_unlock;
+		w->why = "not while a declustered population or copy-back is armed";
+		return -EBUSY;
 	}
 	if (new > DEFAULT_STRIPE_SIZE) {
 		sector_t ns = new >> 9;
@@ -25914,31 +25890,52 @@ raid5_store_stripe_size(struct mddev  *mddev, const char *page, size_t len)
 			    rdev->recovery_offset & (ns - 1))
 				off = true;
 		if (off) {
-			pr_err("md/raid:%s: stripe_size %lu: a resync, check or rebuild stopped inside one: let it finish at the current size first\n",
-			       mdname(mddev), new);
-			err = -EBUSY;
-			goto out_unlock;
+			w->why = "a resync, check or rebuild stopped inside one: let it finish at the current size first";
+			return -EBUSY;
 		}
+		w->transient = false;
 		/* a stripe unit never crosses a chunk */
 		if ((mddev->chunk_sectors << 9) % new ||
 		    (mddev->new_chunk_sectors << 9) % new) {
-			pr_err("md/raid:%s: stripe_size %lu: the chunk size is not a multiple of it\n",
-			       mdname(mddev), new);
-			err = -EINVAL;
-			goto out_unlock;
+			w->why = "the chunk size is not a multiple of it";
+			return -EINVAL;
 		}
-		why = rk_big_stripe_blocker(conf, new);
-		if (why) {
-			pr_err("md/raid:%s: stripe_size %lu: not with %s (4 KiB stripes only)\n",
-			       mdname(mddev), new, why);
-			err = -EINVAL;
-			goto out_unlock;
-		}
+		w->blocker = rk_big_stripe_blocker(conf, new, &w->transient);
+		if (w->blocker)
+			return -EINVAL;
 	}
+	w->transient = false;
+	return 0;
+}
+
+/* a refused write of md/stripe_size, in the words it always had */
+static void rk_stripe_size_say(struct mddev *mddev, unsigned long new,
+			       const struct rk_unit_why *w)
+{
+	if (w->blocker)
+		pr_err("md/raid:%s: stripe_size %lu: not with %s (4 KiB stripes only)\n",
+		       mdname(mddev), new, w->blocker);
+	else if (w->why)
+		pr_err("md/raid:%s: stripe_size %lu: %s\n",
+		       mdname(mddev), new, w->why);
+}
+
+/*
+ * Rebuild the stripe cache at @new with @heads stripe heads: an auto-sized
+ * cache keeps them within the new unit's budget, a sized one
+ * (stripe_cache_size) keeps at least its min_nr_stripes, so never none.
+ * Caller holds the reconfig mutex, the array suspended or quiesced: no
+ * stripe head is in use.
+ */
+static int rk_stripe_size_change(struct mddev *mddev, struct r5conf *conf,
+				 unsigned long new, int heads)
+{
+	int size = heads, err = 0;
+
+	pr_debug("md/raid: change stripe_size from %lu to %lu\n",
+			conf->stripe_size, new);
 
 	mutex_lock(&conf->cache_size_mutex);
-	size = conf->max_nr_stripes;
-
 	shrink_stripes(conf);
 
 	conf->stripe_size = new;
@@ -25953,6 +25950,8 @@ raid5_store_stripe_size(struct mddev  *mddev, const char *page, size_t len)
 		conf->min_nr_stripes = min_t(unsigned int, budget,
 					     RAIDKM_STRIPE_CACHE_START);
 		size = clamp_t(int, size, conf->min_nr_stripes, budget);
+	} else {
+		size = max_t(int, size, conf->min_nr_stripes);
 	}
 	if (grow_stripes(conf, size)) {
 		pr_warn("md/raid:%s: couldn't allocate buffers\n",
@@ -25963,10 +25962,386 @@ raid5_store_stripe_size(struct mddev  *mddev, const char *page, size_t len)
 			mdname(mddev), new, size);
 	}
 	mutex_unlock(&conf->cache_size_mutex);
+	return err;
+}
+
+/*
+ * rk_stripe_size_change, or back to the unit and the head count before if
+ * the cache cannot be built at @new (above 4 KiB a compound page per
+ * member: fragmented memory fails it part way), so the array never runs on
+ * a cache short of heads.  The count is taken here: a failed grow leaves
+ * max_nr_stripes at the heads it built.
+ */
+static int rk_stripe_size_try(struct mddev *mddev, struct r5conf *conf,
+			      unsigned long new)
+{
+	unsigned long old = conf->stripe_size;
+	int heads, err;
+
+	mutex_lock(&conf->cache_size_mutex);
+	heads = conf->max_nr_stripes;
+	mutex_unlock(&conf->cache_size_mutex);
+	err = rk_stripe_size_change(mddev, conf, new, heads);
+	if (err && new != old && rk_stripe_size_change(mddev, conf, old, heads))
+		pr_err("md/raid:%s: stripe_size %lu: the stripe cache is short of memory\n",
+		       mdname(mddev), old);
+	return err;
+}
+
+/* a v1 superblock md writes: where the unit is kept (RAIDKM_SB_UNIT_TAG).
+ * Not dm-raid (its rdev->sb_page is its own superblock), external metadata
+ * or none: those start at 4 KiB, as before */
+static bool rk_unit_sb_ok(struct mddev *mddev)
+{
+	return !mddev_is_dm(mddev) && mddev->persistent && !mddev->external &&
+	       mddev->major_version == 1;
+}
+
+/* the kept unit's code in @sb, or -1 if it keeps none */
+static int rk_unit_sb_code(struct mdp_superblock_1 *sb)
+{
+	u32 v = le32_to_cpu(sb->new_level);
+
+	if (sb->feature_map & cpu_to_le32(MD_FEATURE_RESHAPE_ACTIVE) ||
+	    (v & RAIDKM_SB_UNIT_TAGMASK) != RAIDKM_SB_UNIT_TAG)
+		return -1;
+	return v & ~RAIDKM_SB_UNIT_TAGMASK;
+}
+
+/* a member whose superblock says which unit the array keeps */
+static bool rk_unit_sb_voter(struct md_rdev *rdev, bool insync)
+{
+	return rdev->sb_page && !test_bit(Faulty, &rdev->flags) &&
+	       !test_bit(Journal, &rdev->flags) &&
+	       (!insync || test_bit(In_sync, &rdev->flags));
+}
+
+/*
+ * The unit kept, from the superblocks assembled (md has not written any
+ * yet): the code most of the members in sync at the freshest events carry.
+ * A spare, or a member re-added or let back in by the bitmap, may carry its
+ * own old superblock, which md can write with the current events before it
+ * is marked (rk_unit_sb_mark, at the hot add); in sync members outnumber
+ * them.  None in sync (not a start of a raidkm array): every member votes.
+ * A code this kernel does not take is kept as read: rk_unit_check says so
+ * and the array stays at 4 KiB.
+ */
+static void rk_unit_sb_read(struct mddev *mddev, struct r5conf *conf)
+{
+	struct md_rdev *rdev, *r2;
+	bool insync = false;
+	int code = -1, votes = 0;
+	u64 best = 0;
+
+	conf->rk_unit = DEFAULT_STRIPE_SIZE;
+	conf->rk_unit_kept = false;
+	if (!rk_unit_sb_ok(mddev))
+		return;
+	rdev_for_each(rdev, mddev) {
+		if (!rk_unit_sb_voter(rdev, false))
+			continue;
+		if (rk_unit_sb_code(page_address(rdev->sb_page)) >= 0)
+			conf->rk_unit_kept = true;
+		if (test_bit(In_sync, &rdev->flags))
+			insync = true;
+	}
+	rdev_for_each(rdev, mddev)
+		if (rk_unit_sb_voter(rdev, insync))
+			best = max_t(u64, best, le64_to_cpu(((struct mdp_superblock_1 *)
+				page_address(rdev->sb_page))->events));
+	rdev_for_each(rdev, mddev) {
+		struct mdp_superblock_1 *sb;
+		int c, n = 0;
+
+		if (!rk_unit_sb_voter(rdev, insync))
+			continue;
+		sb = page_address(rdev->sb_page);
+		if (le64_to_cpu(sb->events) != best)
+			continue;
+		c = rk_unit_sb_code(sb);
+		rdev_for_each(r2, mddev) {
+			struct mdp_superblock_1 *sb2;
+
+			if (!rk_unit_sb_voter(r2, insync))
+				continue;
+			sb2 = page_address(r2->sb_page);
+			if (le64_to_cpu(sb2->events) == best &&
+			    rk_unit_sb_code(sb2) == c)
+				n++;
+		}
+		if (n > votes) {
+			votes = n;
+			code = c;
+		}
+	}
+	if (code > 0)
+		conf->rk_unit = code < BITS_PER_LONG - 12 ?
+			(unsigned long)DEFAULT_STRIPE_SIZE << code : ULONG_MAX;
+}
+
+/*
+ * Put the kept unit in @rdev's superblock as md will next write it (md
+ * leaves new_level as it is outside a reshape).  Once any superblock keeps
+ * one, every member's does: one re-added or let back in by the bitmap
+ * carries the unit it had, and would write it with the current events.
+ * True if that changed the superblock.  Caller holds the reconfig mutex
+ * (md_update_sb's).
+ */
+static bool rk_unit_sb_mark(struct mddev *mddev, struct r5conf *conf,
+			    struct md_rdev *rdev)
+{
+	struct mdp_superblock_1 *sb;
+	__le32 v;
+
+	if (!rk_unit_sb_ok(mddev) || !rdev->sb_page ||
+	    !rk_stripe_size_ok(conf->rk_unit))
+		return false;
+	sb = page_address(rdev->sb_page);
+	if (!conf->rk_unit_kept && rk_unit_sb_code(sb) < 0)
+		return false;
+	if (sb->feature_map & cpu_to_le32(MD_FEATURE_RESHAPE_ACTIVE))
+		return false;
+	v = cpu_to_le32(RAIDKM_SB_UNIT_TAG |
+			ilog2(conf->rk_unit / DEFAULT_STRIPE_SIZE));
+	if (sb->new_level == v)
+		return false;
+	sb->new_level = v;
+	return true;
+}
+
+/*
+ * Keep @unit across assembly: in every member's superblock (new_level,
+ * RAIDKM_SB_UNIT_TAG), written now.  An array whose superblock md does not
+ * write (dm-raid, external metadata, none) starts at 4 KiB, as before.
+ * Caller holds the reconfig mutex.
+ */
+static void rk_unit_save(struct mddev *mddev, struct r5conf *conf,
+			 unsigned long unit)
+{
+	struct md_rdev *rdev;
+
+	if (conf->rk_unit == unit && (conf->rk_unit_kept ||
+				      unit == DEFAULT_STRIPE_SIZE))
+		return;
+	conf->rk_unit = unit;
+	conf->rk_unit_said = NULL;
+	/* a reshape needs 4 KiB, saved too (rk_unit_is_default): none runs */
+	if (!rk_unit_sb_ok(mddev) || mddev->reshape_position != MaxSector)
+		return;
+	conf->rk_unit_kept = true;
+	rdev_for_each(rdev, mddev)
+		rk_unit_sb_mark(mddev, conf, rdev);
+	set_bit(MD_SB_CHANGE_DEVS, &mddev->sb_flags);
+	/* read-only: md writes it when the array goes read-write (the
+	 * change stays flagged), not if it is stopped before */
+	if (!md_is_rdwr(mddev))
+		pr_info("md/raid:%s: stripe_size %lu: read-only array, kept once it goes read-write\n",
+			mdname(mddev), unit);
+	md_update_sb(mddev, 1);
+}
+
+static ssize_t
+raid5_store_stripe_size(struct mddev  *mddev, const char *page, size_t len)
+{
+	struct r5conf *conf;
+	struct rk_unit_why w;
+	unsigned long new;
+	int err;
+
+	if (len >= PAGE_SIZE)
+		return -EINVAL;
+	if (kstrtoul(page, 10, &new))
+		return -EINVAL;
+	if (!rk_stripe_size_ok(new))
+		return -EINVAL;
+	if (raid5_tunable_is(mddev, R5T_STRIPE_SIZE, new))
+		return len;
+
+	err = mddev_suspend_and_lock(mddev);
+	if (err)
+		return err;
+
+	conf = mddev->private;
+	if (!conf) {
+		err = -ENODEV;
+		goto out_unlock;
+	}
+
+	if (new != conf->stripe_size) {
+		err = rk_stripe_size_check(mddev, conf, new, &w);
+		if (err) {
+			rk_stripe_size_say(mddev, new, &w);
+			goto out_unlock;
+		}
+		err = rk_stripe_size_try(mddev, conf, new);
+	}
+	/* the unit written is the one kept, also when the array has it
+	 * already (a saved one still waiting, rk_unit_work, gives way) */
+	if (!err)
+		rk_unit_save(mddev, conf, new);
 
 out_unlock:
 	mddev_unlock_and_resume(mddev);
 	return err ?: len;
+}
+
+/*
+ * The saved unit after a start (conf->rk_unit), or why not yet.  What a
+ * write of md/stripe_size checks (rk_stripe_size_check), and also: a dirty
+ * start's resync and a rebuild stopped part way finish at 4 KiB first, as
+ * they did when the unit was written after them.
+ */
+static int rk_unit_check(struct mddev *mddev, struct r5conf *conf,
+			 struct rk_unit_why *w)
+{
+	struct md_rdev *rdev;
+
+	memset(w, 0, sizeof(*w));
+	if (!rk_stripe_size_ok(conf->rk_unit)) {
+		w->why = "this kernel takes no such stripe unit";
+		return -EINVAL;
+	}
+	w->transient = true;
+	if (mddev->recovery_cp != MaxSector) {
+		w->why = "the resync first";
+		return -EBUSY;
+	}
+	rdev_for_each(rdev, mddev)
+		if (rdev->raid_disk >= 0 &&
+		    !test_bit(In_sync, &rdev->flags) &&
+		    !test_bit(Faulty, &rdev->flags) &&
+		    !test_bit(Journal, &rdev->flags) &&
+		    rdev->recovery_offset != MaxSector) {
+			w->why = "the rebuild first";
+			return -EBUSY;
+		}
+	return rk_stripe_size_check(mddev, conf, conf->rk_unit, w);
+}
+
+/* why the saved unit waits, or stays untaken: once per reason */
+static void rk_unit_note(struct mddev *mddev, struct r5conf *conf,
+			 const struct rk_unit_why *w)
+{
+	const char *why = w->blocker ?: w->why ?: "a resync, rebuild or reshape";
+
+	if (why == conf->rk_unit_said)
+		return;
+	conf->rk_unit_said = why;
+	if (w->blocker)
+		pr_info("md/raid:%s: saved stripe_size %lu %s: not with %s (4 KiB stripes only)\n",
+			mdname(mddev), conf->rk_unit,
+			w->transient ? "waits" : "not taken", why);
+	else
+		pr_info("md/raid:%s: saved stripe_size %lu %s: %s\n",
+			mdname(mddev), conf->rk_unit,
+			w->transient ? "waits" : "not taken", why);
+}
+
+/* take the saved unit (no stripe head in use); out of memory for its
+ * cache, the array stays at the unit it has, and says so */
+static int rk_unit_take(struct mddev *mddev, struct r5conf *conf,
+			struct rk_unit_why *w)
+{
+	int err = rk_stripe_size_try(mddev, conf, conf->rk_unit);
+
+	if (!err) {
+		conf->rk_unit_said = NULL;
+		return 0;
+	}
+	memset(w, 0, sizeof(*w));
+	w->why = "no memory for its stripe cache (write it again to retry)";
+	rk_unit_note(mddev, conf, w);
+	return err;
+}
+
+/*
+ * The saved unit, when it can be taken after a start: each second while
+ * something keeps 4 KiB for a while (rk_unit_check), then as a write of
+ * md/stripe_size takes it -- suspended, the reconfig mutex held, checked
+ * again.  Never sleeps on the mutex: a stop holds it while it cancels this
+ * work (free_conf), so a lost trylock comes back later.
+ */
+static void rk_unit_work(struct work_struct *ws)
+{
+	struct r5conf *conf = container_of(to_delayed_work(ws), struct r5conf,
+					   rk_unit_dw);
+	struct mddev *mddev = conf->mddev;
+	struct rk_unit_why w = {};
+	bool todo;
+	int err = 0;
+
+	if (!mddev_trylock(mddev))
+		goto again;
+	todo = conf->rk_unit != conf->stripe_size;
+	if (todo) {
+		err = rk_unit_check(mddev, conf, &w);
+		if (err)
+			rk_unit_note(mddev, conf, &w);
+	}
+	mddev_unlock(mddev);
+	if (err)
+		goto out;
+	if (!todo)
+		return;
+
+	if (mddev_suspend(mddev, false))
+		goto again;
+	if (!mddev_trylock(mddev)) {
+		mddev_resume(mddev);
+		goto again;
+	}
+	if (conf->rk_unit != conf->stripe_size) {
+		err = rk_unit_check(mddev, conf, &w);
+		if (err)
+			rk_unit_note(mddev, conf, &w);
+		else
+			err = rk_unit_take(mddev, conf, &w);
+	}
+	mddev_unlock_and_resume(mddev);
+out:
+	if (!err || !w.transient)
+		return;
+again:
+	queue_delayed_work(system_unbound_wq, &conf->rk_unit_dw, HZ);
+}
+
+/*
+ * After a start, at md's ->start: what runs at the start ran at 4 KiB (the
+ * stash's recovery, the lost list's and the intent log's listing), and the
+ * array has no I/O yet (its capacity is 0 until the start ends; snapshot
+ * disks come after this, raid5_start) and no sync thread
+ * (MD_RECOVERY_WAIT), so a quiesce is enough to take the saved unit.  What
+ * keeps 4 KiB a while longer -- a read-only start's stash recovery, a dirty
+ * start's resync and lost list, a declustered population -- goes first:
+ * rk_unit_work.
+ */
+static void rk_unit_start(struct mddev *mddev, struct r5conf *conf)
+{
+	struct rk_unit_why w;
+	struct md_rdev *rdev;
+	bool marked = false;
+
+	rdev_for_each(rdev, mddev)
+		marked |= rk_unit_sb_mark(mddev, conf, rdev);
+	/* a member outvoted (rk_unit_sb_read): written now, not at the next
+	 * write the array happens to make (a read-only one: when it goes
+	 * read-write) */
+	if (marked) {
+		set_bit(MD_SB_CHANGE_DEVS, &mddev->sb_flags);
+		md_wakeup_thread(mddev->thread);
+	}
+	if (conf->rk_unit == conf->stripe_size)
+		return;
+	if (rk_unit_check(mddev, conf, &w)) {
+		rk_unit_note(mddev, conf, &w);
+		if (w.transient)
+			queue_delayed_work(system_unbound_wq, &conf->rk_unit_dw,
+					   HZ);
+		return;
+	}
+	raid5_quiesce(mddev, 1);
+	rk_unit_take(mddev, conf, &w);
+	raid5_quiesce(mddev, 0);
 }
 
 static struct md_sysfs_entry
@@ -28207,6 +28582,8 @@ static void free_conf(struct r5conf *conf)
 {
 	int i;
 
+	/* it never waits for the reconfig mutex a stop holds here */
+	cancel_delayed_work_sync(&conf->rk_unit_dw);
 	log_exit(conf);
 	raidkm_snap_free(conf);
 	raidkm_il_free(conf);
@@ -28485,6 +28862,10 @@ static struct r5conf *setup_conf(struct mddev *mddev)
 	conf->stripe_size = DEFAULT_STRIPE_SIZE;
 	conf->stripe_shift = ilog2(DEFAULT_STRIPE_SIZE) - 9;
 	conf->stripe_sectors = DEFAULT_STRIPE_SIZE >> 9;
+	/* the unit kept across assembly, taken after the start
+	 * (rk_unit_start) */
+	rk_unit_sb_read(mddev, conf);
+	INIT_DELAYED_WORK(&conf->rk_unit_dw, rk_unit_work);
 	INIT_LIST_HEAD(&conf->free_list);
 	INIT_LIST_HEAD(&conf->pending_list);
 	conf->pending_data = kcalloc(PENDING_IO_MAX,
@@ -30189,6 +30570,9 @@ static void raid5_free(struct mddev *mddev, void *priv)
 {
 	struct r5conf *conf = priv;
 
+	/* the saved stripe unit's work first (free_conf again, for the
+	 * other ways out) */
+	cancel_delayed_work_sync(&conf->rk_unit_dw);
 	/* Native checksum: drain the workqueue + flush dirty region pages on a
 	 * clean stop, before the conf and its rdevs go away. */
 	raidkm_csum_writeback(conf, false);
@@ -30419,8 +30803,9 @@ static int raid5_add_disk(struct mddev *mddev, struct md_rdev *rdev)
 		if (conf->lost)
 			return -EINVAL;
 
-		/* the journal keeps 4 KiB stripes (rk_big_stripe_blocker) */
-		if (!rk_stripe_is_default(conf))
+		/* the journal keeps 4 KiB stripes (rk_big_stripe_blocker),
+		 * also after the next start */
+		if (!rk_unit_is_default(conf))
 			return -EINVAL;
 		rdev->raid_disk = 0;
 		/*
@@ -30685,6 +31070,17 @@ out:
 	return err;
 }
 
+/* md's hot add (a spare, a re-add): its superblock gets the kept unit
+ * before md next writes it (rk_unit_sb_mark) */
+static int raidkm_hot_add_disk(struct mddev *mddev, struct md_rdev *rdev)
+{
+	int err = raid5_add_disk(mddev, rdev);
+
+	if (!err)
+		rk_unit_sb_mark(mddev, mddev->private, rdev);
+	return err;
+}
+
 static int raid5_resize(struct mddev *mddev, sector_t sectors)
 {
 	/* no resync is happening, and there is enough space
@@ -30819,16 +31215,27 @@ static int check_stripe_cache(struct mddev *mddev)
 	return 1;
 }
 
+static void rk_reshape_needs_4k(struct mddev *mddev, struct r5conf *conf)
+{
+	if (rk_stripe_is_default(conf))
+		pr_err("md/raid:%s: reshape needs stripe_size %d (%lu is kept for the next start: write %d first)\n",
+		       mdname(mddev), DEFAULT_STRIPE_SIZE, conf->rk_unit,
+		       DEFAULT_STRIPE_SIZE);
+	else
+		pr_err("md/raid:%s: reshape needs stripe_size %d\n",
+		       mdname(mddev), DEFAULT_STRIPE_SIZE);
+}
+
 static int check_reshape(struct mddev *mddev)
 {
 	struct r5conf *conf = mddev->private;
 
 	if (raid5_has_log(conf) || raid5_has_ppl(conf))
 		return -EINVAL;
-	/* reshape bands and their checksums are in 4 KiB units */
-	if (!rk_stripe_is_default(conf)) {
-		pr_err("md/raid:%s: reshape needs stripe_size %d\n",
-		       mdname(mddev), DEFAULT_STRIPE_SIZE);
+	/* reshape bands and their checksums are in 4 KiB units; a saved
+	 * unit would come back mid-reshape, after a restart */
+	if (!rk_unit_is_default(conf)) {
+		rk_reshape_needs_4k(mddev, conf);
 		return -EINVAL;
 	}
 	/* lost list v1: its entries are member positions of this geometry */
@@ -31156,9 +31563,8 @@ static int raid5_start_reshape(struct mddev *mddev)
 	/* every reshape starts here (sync_action "reshape" too, and a staged
 	 * layout change that check_reshape let through): its bands and their
 	 * checksums are in 4 KiB units */
-	if (!rk_stripe_is_default(conf)) {
-		pr_err("md/raid:%s: reshape needs stripe_size %d\n",
-		       mdname(mddev), DEFAULT_STRIPE_SIZE);
+	if (!rk_unit_is_default(conf)) {
+		rk_reshape_needs_4k(mddev, conf);
 		return -EINVAL;
 	}
 	if (conf->dcl)
@@ -32090,8 +32496,9 @@ static int raid5_change_consistency_policy(struct mddev *mddev, const char *buf)
 		mddev_unlock_and_resume(mddev);
 		return -ENODEV;
 	}
-	/* PPL and the journal keep 4 KiB stripes (rk_big_stripe_blocker) */
-	if (!rk_stripe_is_default(conf)) {
+	/* PPL and the journal keep 4 KiB stripes (rk_big_stripe_blocker),
+	 * also after the next start */
+	if (!rk_unit_is_default(conf)) {
 		mddev_unlock_and_resume(mddev);
 		return -EINVAL;
 	}
@@ -32143,9 +32550,17 @@ static int raid5_change_consistency_policy(struct mddev *mddev, const char *buf)
 static int raid5_start(struct mddev *mddev)
 {
 	struct r5conf *conf = mddev->private;
+	int ret;
 
+	ret = r5l_start(conf->log);
+	if (!ret)
+		rk_unit_start(mddev, conf);
+	/* after the unit: a snapshot disk's reads reach raid5_make_request
+	 * through md_handle_request, not stopped by the array's capacity of
+	 * 0 during the start, and rk_unit_start changes the unit under a
+	 * quiesce alone */
 	raidkm_snap_start(conf);
-	return r5l_start(conf->log);
+	return ret;
 }
 
 /*
@@ -32193,7 +32608,7 @@ static struct md_personality raid_km_personality =
 	.free		= raid5_free,
 	.status		= raid5_status,
 	.error_handler	= raid5_error,
-	.hot_add_disk	= raid5_add_disk,
+	.hot_add_disk	= raidkm_hot_add_disk,
 	.hot_remove_disk= raid5_remove_disk,
 	.spare_active	= raid5_spare_active,
 	.sync_request	= raid5_sync_request,

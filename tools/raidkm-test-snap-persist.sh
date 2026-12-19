@@ -14,6 +14,10 @@
 # members, groups of g = k + 2, s spare columns (14:6:2 = two 4+2 groups,
 # rows of 1 MiB again; 20:6:2 = three, rows of 1.5 MiB), and adds T13: a
 # member populated into the spare columns, then copied back to a new disk.
+# RK_TEST_STRIPE_SIZE=16384 (or 8192): the array keeps that stripe unit
+# (md/stripe_size, written once after the create), and every assembly must
+# come back at it by itself, with its snapshot disks: the start takes the
+# kept unit before it adds them.
 # Ubuntu 26.04's dd is uutils coreutils, whose O_DIRECT I/O of 128 KiB and
 # more fails with EINVAL (and may not issue a block as one write); GNU dd is
 # installed beside it as gnudd.
@@ -169,11 +173,19 @@ members() {
 	SPARE=${M[$NMEM]}; unset "M[$NMEM]"
 }
 
+UNIT_OK=0
 assemble() {	# assemble [members...]: default all
-	local mem=("$@")
+	local mem=("$@") ss t=0
 	[ ${#mem[@]} -gt 0 ] || mem=("${M[@]}")
 	$MDADM --assemble --run $MD "${mem[@]}" >$RK_DIR/sn-asm.log 2>&1 || { cat $RK_DIR/sn-asm.log; return 1; }
 	idle
+	[ -n "${RK_TEST_STRIPE_SIZE:-}" ] || return 0
+	# the kept unit, taken by the start (a rebuild first: once a second)
+	while ss=$(cat /sys/block/$MDN/md/stripe_size); [ "$ss" != "$RK_TEST_STRIPE_SIZE" ] && [ $t -lt 50 ]; do
+		sleep 0.2; t=$((t + 1))
+	done
+	[ "$ss" = "$RK_TEST_STRIPE_SIZE" ] && UNIT_OK=$((UNIT_OK + 1)) || \
+		fail "assembly at stripe_size $ss, $RK_TEST_STRIPE_SIZE kept ($(dmesg | grep stripe_size | tail -1))"
 }
 
 restart() {	# stop, assemble [members]
@@ -212,6 +224,12 @@ $MDADM --create $MD --level=raidkm --parity-count=2 "${LAYOUT[@]}" \
 	--raid-devices=$NMEM --chunk=$(( CHUNK / 1024 )) --bitmap=none --snapshots=20 \
 	"${CSUM_OPT[@]}" --run --force "${M[@]}" >$RK_DIR/sn-create.log 2>&1 || { cat $RK_DIR/sn-create.log; exit 1; }
 idle
+if [ -n "${RK_TEST_STRIPE_SIZE:-}" ]; then
+	echo "$RK_TEST_STRIPE_SIZE" > /sys/block/$MDN/md/stripe_size &&
+		[ "$(cat /sys/block/$MDN/md/stripe_size)" = "$RK_TEST_STRIPE_SIZE" ] ||
+		{ fail "stripe_size $RK_TEST_STRIPE_SIZE refused: $(dmesg | grep stripe_size | tail -1)"; exit 1; }
+	echo "  stripe unit $RK_TEST_STRIPE_SIZE, kept across assembly"
+fi
 
 # T1 the array exports the origin only
 O=$(sn_get origin_rows); RES=$(sn_get reserve_rows)
@@ -478,6 +496,10 @@ if [ -n "${SNAP_DCL:-}" ]; then
 	M=("${NEW[@]:0:3}" "$SPARE" "${M[4]}" "${M[5]}" "${M[@]:6}")
 fi
 
+if [ -n "${RK_TEST_STRIPE_SIZE:-}" ]; then
+	[ $UNIT_OK -gt 0 ] && pass "every assembly came back at the kept $RK_TEST_STRIPE_SIZE ($UNIT_OK)" || \
+		fail "no assembly at the kept $RK_TEST_STRIPE_SIZE"
+fi
 dmesg | grep -qE "WARNING|BUG|Oops|inconsistent" && fail "kernel warnings (dmesg)" || pass "no kernel warnings"
 teardown	# before the verdict: a tmpfs that will not unmount is a FAIL
 # with --checksum no test here corrupts data: any mismatch is a stale or

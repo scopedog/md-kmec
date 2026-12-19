@@ -5,6 +5,7 @@
 #include <linux/raid/xor.h>
 #include <linux/dmaengine.h>
 #include <linux/local_lock.h>
+#include <linux/log2.h>
 
 #include "raid_km_reshape.h"
 
@@ -156,6 +157,20 @@ static inline bool raidkm_layout_is_dcl(int layout)
 {
 	return !!(layout & RAIDKM_LAYOUT_DCL);
 }
+
+/*
+ * The stripe unit md/stripe_size last took is kept across assembly in each
+ * member's v1 superblock, in new_level: md writes that field only while a
+ * reshape runs (super_1_sync) and reads it only with
+ * MD_FEATURE_RESHAPE_ACTIVE, and a reshape needs 4 KiB, so nothing kept is
+ * overwritten; md's compare of members at assembly leaves it out (the unit
+ * is no part of the array's identity), so a member that missed a change
+ * still assembles.  Tagged: the level a past reshape left there reads as
+ * 4 KiB, and so does every superblock an older module or mdadm wrote.  An
+ * older module ignores it and starts at 4 KiB.  Low byte: log2(unit / 4 KiB).
+ */
+#define RAIDKM_SB_UNIT_TAG	0x524b5500	/* "RKU" */
+#define RAIDKM_SB_UNIT_TAGMASK	0xffffff00
 
 /*
  * Upper bound on disks per stripe (k data + m parity) for raidkm.  Set to the
@@ -1004,6 +1019,16 @@ struct r5conf {
 	unsigned long	stripe_size;
 	unsigned int	stripe_shift;
 	unsigned long	stripe_sectors;
+	/*
+	 * The array's own stripe unit, kept across assembly in the
+	 * superblocks (RAIDKM_SB_UNIT_TAG), set by a write of md/stripe_size.
+	 * stripe_size is below it after a start until what keeps 4 KiB is
+	 * done (rk_unit_start, rk_unit_work).
+	 */
+	unsigned long		rk_unit;
+	bool			rk_unit_kept;	/* a superblock carries it */
+	struct delayed_work	rk_unit_dw;
+	const char		*rk_unit_said;	/* the last wait reported */
 
 	/* reshape_progress is the leading edge of a 'reshape'
 	 * It has value MaxSector when no reshape is happening
@@ -1665,6 +1690,22 @@ static inline bool rk_stripe_is_default(struct r5conf *conf)
 {
 	return RAID5_STRIPE_SIZE(conf) == DEFAULT_STRIPE_SIZE;
 }
+/* 4 KiB now and after the next start (conf->rk_unit): what keeps 4 KiB
+ * per member on disk -- a reshape, a journal, PPL -- needs both */
+static inline bool rk_unit_is_default(struct r5conf *conf)
+{
+	return rk_stripe_is_default(conf) &&
+	       conf->rk_unit == DEFAULT_STRIPE_SIZE;
+}
+/* a stripe unit this kernel takes: a power of two from 4 KiB, at most
+ * PAGE_SIZE on larger pages (they share pages between members), at most
+ * RK_STRIPE_SIZE_MAX on 4 KiB pages (a compound page per member) */
+static inline bool rk_stripe_size_ok(unsigned long size)
+{
+	return size >= DEFAULT_STRIPE_SIZE && is_power_of_2(size) &&
+	       size <= (PAGE_SIZE == DEFAULT_STRIPE_SIZE ?
+			RK_STRIPE_SIZE_MAX : PAGE_SIZE);
+}
 static inline unsigned int rk_stripe_order(struct r5conf *conf)
 {
 	return RAID5_STRIPE_SIZE(conf) > PAGE_SIZE ?
@@ -1684,8 +1725,8 @@ static inline struct page *rk_page_at(struct page *pg, unsigned int off)
 
 /*
  * Native checksums keep one CRC per 4 KiB block on disk at every stripe unit
- * (the unit is not kept on disk): a unit above 4 KiB holds RK_CSUM_PIECES of
- * them per member, stored and verified one by one.
+ * (the region reads the same at any unit): a unit above 4 KiB holds
+ * RK_CSUM_PIECES of them per member, stored and verified one by one.
  */
 #define RK_CSUM_BLK		4096
 #define RK_CSUM_SHIFT		3	/* sectors -> 4 KiB block index */
@@ -1696,8 +1737,8 @@ static inline struct page *rk_page_at(struct page *pg, unsigned int off)
  * pieces of the unit.  The sub-unit range (STRIPE_SUBIO), else the whole
  * unit.  The stash records and hashes per piece: a unit above 4 KiB is
  * recorded as the 4 KiB stripes it covers (one record each), so the rings
- * and the recovery, which always runs at 4 KiB (the unit is not kept on
- * disk), keep their 4 KiB format.
+ * and the recovery, which always runs at 4 KiB (before a start takes the
+ * unit kept), keep their 4 KiB format.
  */
 static inline void raidkm_sh_pieces(struct r5conf *conf, struct stripe_head *sh,
 				    int *first, int *n)

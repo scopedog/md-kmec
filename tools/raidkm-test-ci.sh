@@ -101,7 +101,8 @@ SMOKE=(functional degraded row-dread-wide row-csum declustered-populate-window
        declustered-populate-window@default_dcl_row_rebuild=0 declustered-degraded replace
        scrub-badblocks degraded-trust-disk row-rebuild-load wide-row row-write
        row-sync tunables cache-grow lanes rowmap snap snap-persist fast-decode journal
-       ppl-refused lost stash intent-log csum-unit declustered-csum%16384)
+       ppl-refused lost stash intent-log csum-unit declustered-csum%16384
+       stripe-persist snap-persist%16384)
 # <suite>%<bytes>: run the suite at that stripe unit (RK_TEST_STRIPE_SIZE; the
 # suites that read it set md/stripe_size after each create and assembly).  It
 # goes before an @<param>: declustered-csum%16384@default_dcl_row_rebuild=0.

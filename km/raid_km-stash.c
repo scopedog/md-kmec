@@ -1702,9 +1702,11 @@ bool raidkm_stash_sh_live(struct r5conf *conf, struct stripe_head *sh)
  * record of a write goes to a ring in one unit, so one write's records must
  * fit a ring block.  Write records (intents, late and row records) and
  * stash devices keep 4 KiB stripes.  Recovery has run (pending): it reads at
- * 4 KiB, through the stripe cache.
+ * 4 KiB, through the stripe cache -- the one reason that passes by itself
+ * (*transient: the first write runs it).
  */
-const char *raidkm_stash_big_blocker(struct r5conf *conf, unsigned long size)
+const char *raidkm_stash_big_blocker(struct r5conf *conf, unsigned long size,
+				     bool *transient)
 {
 	struct raidkm_stash *st = conf->stash;
 	size_t rec = sizeof(struct rk_stash_rec) +
@@ -1714,8 +1716,10 @@ const char *raidkm_stash_big_blocker(struct r5conf *conf, unsigned long size)
 		return "write records (stash+rec)";
 	if (st->next)
 		return "stash devices";
-	if (READ_ONCE(st->pending))
+	if (READ_ONCE(st->pending)) {
+		*transient = true;
 		return "the stash before its start recovery";
+	}
 	/* per-piece old hashes (r5dev.stash_old): a 64 KiB-page kernel takes
 	 * units up to PAGE_SIZE */
 	BUILD_BUG_ON(RK_STRIPE_SIZE_MAX / RK_STASH_BLK > RK_SH_PIECES_MAX);
@@ -2144,7 +2148,7 @@ static int rk_stash_write_stripe(struct r5conf *conf, struct stripe_head *sh)
 	 * A unit above 4 KiB is recorded as the 4 KiB stripes it covers: one
 	 * record per piece the cycle writes, each as a 4 KiB stripe write of
 	 * the same columns would make, all with this write's rseq (recovery
-	 * always runs at 4 KiB: the unit is not kept on disk).  A piece the
+	 * always runs at 4 KiB, before a start takes the unit kept).  A piece the
 	 * cycle rewrites unchanged gets a record too (old == new): harmless.
 	 *
 	 * "Full" (no record) means every data column overwritten whole by

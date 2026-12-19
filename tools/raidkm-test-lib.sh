@@ -320,8 +320,8 @@ rk_create() {
 		--raid-devices="$n" --chunk="$CHUNK_KB" ${RK_CREATE_EXTRA:-} "$@" --run --force \
 		>/dev/null 2>&1 || return 1
 	rk_wait_idle
-	# RK_TEST_STRIPE_SIZE: the suite runs at that unit (an assembly starts
-	# at 4 KiB: set again after each one)
+	# RK_TEST_STRIPE_SIZE: the suite runs at that unit (kept across
+	# assembly; set again after each one all the same)
 	rk_set_test_stripe_size
 }
 
@@ -367,9 +367,10 @@ rk_wait_idle() {
 }
 
 # RK_TEST_STRIPE_SIZE=16384 (or 8192): the suite's writes run at that stripe
-# unit -- md/stripe_size, set once the new array is idle.  A start is always
-# at 4 KiB (the unit is not kept on disk), so the recovery reads what writes
-# at that unit left behind.  A refusal fails the caller: never a quiet run
+# unit -- md/stripe_size, set once the new array is idle.  The array keeps
+# it across assembly, but a start still runs its recovery at 4 KiB and takes
+# the kept unit after (a dirty start's resync first), so this writes it after
+# each assembly all the same.  A refusal fails the caller: never a quiet run
 # at 4 KiB.  [md device, default $MD]
 rk_set_test_stripe_size() {
 	local ss=${RK_TEST_STRIPE_SIZE:-} md name
