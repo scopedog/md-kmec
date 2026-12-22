@@ -225,9 +225,9 @@ permutation from that seed alone.
 
 | | |
 |---|---|
-| **≥ 1.00×** | the better layout vs stock md tuned to raidkm's knobs, on every item, both rebuild items included — 12 × NVMe at equal usable capacity (2026-11-28) |
-| **1.89×** | declustered idle rebuild rate vs tuned stock, 12-disk pool; 1.37× under a foreground read while serving 1.7× the read |
-| **≤ 2%** | throughput and idle rebuild-rate cost of native CRC-32C against the same layout without checksums (2026-11-28) |
+| **≥ 1.00×** | the better layout vs stock md tuned to raidkm's knobs, on every item, both rebuild items included — 12 × NVMe at equal usable capacity (2026-12-21) |
+| **2.08×** | declustered idle rebuild rate vs tuned stock, 12-disk pool, 16 KiB stripe unit; 1.63× under a foreground read while serving 1.2× the read (at the 4 KiB default: 2.05×, and 1.22× at 1.7× the read) |
+| **≤ 2%** | throughput and idle rebuild-rate cost of native CRC-32C against the same layout without checksums (2026-12-21) |
 | **m = 8** | simultaneous *silent* corruptions healed in one stripe, deterministically |
 
 Method, every workload and the per-round runs: the README's *Benchmark —
@@ -661,8 +661,9 @@ mdadm --assemble --run /dev/md70 --intent-log=<the same list> <members>
 > Declustering spreads those writes over every survivor: the busiest disk's
 > rebuild write shrinks by a factor that tracks N (85× at N=80, per-disk
 > counters under [Measured results](#measured-results)), and a 12-disk pool
-> already rebuilt 1.89× faster than tuned stock (2026-11-28); no wider pool has
-> been timed against the current release. If your pool is wide, that is the argument for
+> already rebuilt 2.08× faster than tuned stock (16 KiB stripe unit; 2.05× at
+> 4 KiB, 2026-12-21); no wider pool has been timed against the current
+> release. If your pool is wide, that is the argument for
 > `--layout=declustered`, and it must be made at create time.
 
 ---
@@ -1145,7 +1146,7 @@ size that reaches the members, not just throughput. Full-row writes at m=2
 reach the members at ~123–128 KiB, and degraded reads at 128 KiB (the row
 layer, `rk_row_dread`, on by default; a read spanning several chunks of a row
 reads that row once, counted as `dread_wide` — a degraded sequential read
-measured 1.11× tuned stock rotating and 1.27× declustered on 2026-11-28).
+measured 1.16× tuned stock rotating and 1.27× declustered on 2026-12-21).
 Full-row writes at m ≥ 3 and declustered population are large by default too
 (`rk_batch_mparity` and `rk_dcl_row_rebuild`, both below; ~5 KiB and
 ~5.5/8 KiB with them off), and so is rebuild onto a spare:
