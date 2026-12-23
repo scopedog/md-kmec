@@ -181,7 +181,8 @@ struct raidkm_snap {
 	u64			redirected;	/* L with origin[L] != L */
 	unsigned int		piece;		/* pages per physical bio */
 	spinlock_t		lock;		/* origin, used, busy, snaps,
-						 * pending, hold, overflow */
+						 * pending, hold, overflow,
+						 * settling */
 	struct mutex		mutex;		/* create / destroy / rename / set */
 	struct list_head	snaps;
 	int			nsnaps, next_id;
@@ -196,6 +197,8 @@ struct raidkm_snap {
 	struct bio_list		overflow;	/* writes that found no free COW,
 						 * or came while hold was set */
 	bool			hold;		/* create/destroy: start no COW */
+	struct bio_list		settling;	/* writes waiting for: */
+	struct work_struct	settle_work;	/* raidkm_snap_settle() */
 	atomic_t		cows;		/* COWs started, not yet finished */
 	wait_queue_head_t	drain_wq;
 	mempool_t		*buf_pool;	/* struct rk_rowbuf: one row */
@@ -215,6 +218,8 @@ struct raidkm_snap {
 	u64			ckpt;		/* last complete checkpoint */
 	u64			jtail, jhead;	/* journal: covered / next seq */
 	bool			broken;		/* metadata reached no member */
+	bool			unsettled;	/* replayed records not yet in a
+						 * checkpoint: raidkm_snap_settle() */
 	bool			jscrub;		/* after a load: clear the ring past
 						 * the head before the next record */
 	struct list_head	pending;	/* rk_snap_op for the next commit */
@@ -261,6 +266,7 @@ u32 *rk_sn_leaf(struct raidkm_snap *sn, u64 L, gfp_t gfp);
 /* raid_km-snap.c */
 int raidkm_snap_init(struct r5conf *conf);
 void raidkm_snap_start(struct r5conf *conf);
+int raidkm_snap_settle(struct r5conf *conf);
 int raidkm_snap_map_bio(struct r5conf *conf, struct bio **bip);
 void raidkm_snap_stop(struct r5conf *conf);
 void raidkm_snap_free(struct r5conf *conf);
@@ -273,6 +279,7 @@ ssize_t raidkm_snap_store(struct mddev *mddev, const char *page, size_t len);
 u64 rk_sn_region_pages(u64 R);
 int rk_sn_load(struct raidkm_snap *sn);
 void rk_sn_commit_fn(struct work_struct *work);
+int rk_sn_writable(struct mddev *mddev);
 int rk_sn_submit_sync(struct raidkm_snap *sn, struct rk_snap_op *op);
 int rk_sn_checkpoint_sync(struct raidkm_snap *sn, bool full);
 int rk_sn_alloc(struct raidkm_snap *sn);

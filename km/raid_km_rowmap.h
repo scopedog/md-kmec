@@ -88,6 +88,7 @@ struct raidkm_rowmap {
 	u32			id;		/* crc32c of the array uuid */
 	bool			member_discard;	/* members take the discards too */
 	bool			pass_marked;	/* N rows were marked S */
+	bool			hold;		/* raidkm_rowmap_hold() */
 	struct delayed_work	lazy;		/* writes back U and W changes */
 	struct page		*bounce;	/* flush_mutex */
 	atomic64_t		to_n, to_w, to_u, flushes, page_writes;
@@ -110,6 +111,7 @@ void raidkm_rowmap_member_added(struct r5conf *conf);
 void raidkm_rowmap_stripe_start(struct r5conf *conf, struct stripe_head *sh);
 void raidkm_rowmap_raid5d_round(struct r5conf *conf);
 bool raidkm_rowmap_flush(struct r5conf *conf);
+void raidkm_rowmap_hold(struct r5conf *conf, bool hold);
 /* where a member's tail regions begin, in sectors from its data_offset:
  * after the data, and after the rkdcl chunk on a declustered array.  The
  * CRC region starts here; the row map after it (or here without csum). */

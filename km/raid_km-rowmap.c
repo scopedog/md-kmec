@@ -234,12 +234,31 @@ done:
 	return !failed;
 }
 
+/* the changes nothing waits for (U and W: hints, the older state on disk is
+ * the safe one): not to the members of a read-only array */
+static bool rk_rm_may_flush(struct raidkm_rowmap *rm)
+{
+	return !READ_ONCE(rm->hold) && !READ_ONCE(rm->conf->mddev->ro);
+}
+
 static void rk_rm_lazy_fn(struct work_struct *work)
 {
 	struct raidkm_rowmap *rm = container_of(to_delayed_work(work),
 						struct raidkm_rowmap, lazy);
 
-	raidkm_rowmap_flush(rm->conf);
+	if (rk_rm_may_flush(rm))
+		raidkm_rowmap_flush(rm->conf);
+}
+
+/* raid_km-snapmeta.c: states set from here on follow from replayed snapshot
+ * records, and wait in memory until those are on every member */
+void raidkm_rowmap_hold(struct r5conf *conf, bool hold)
+{
+	struct raidkm_rowmap *rm = conf->rowmap;
+
+	WRITE_ONCE(rm->hold, hold);
+	if (!hold)
+		queue_delayed_work(system_wq, &rm->lazy, RK_RM_LAZY_DELAY);
 }
 
 /* ---- state changes --------------------------------------------------- */
@@ -857,7 +876,7 @@ void raidkm_rowmap_stop(struct r5conf *conf)
 	if (!rm)
 		return;
 	cancel_delayed_work_sync(&rm->lazy);
-	if (!bitmap_empty(rm->dirty, rm->npages))
+	if (!bitmap_empty(rm->dirty, rm->npages) && rk_rm_may_flush(rm))
 		raidkm_rowmap_flush(conf);
 }
 
@@ -942,6 +961,8 @@ ssize_t raidkm_rowmap_store(struct mddev *mddev, const char *page, size_t len)
 	if (!conf || !conf->rowmap)
 		err = -ENODEV;
 	else
+		err = mddev->ro ? -EROFS : raidkm_snap_settle(conf);
+	if (!err)
 		raidkm_rowmap_flush(conf);
 	mddev_unlock(mddev);
 	return err ?: len;

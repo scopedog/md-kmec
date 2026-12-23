@@ -482,6 +482,44 @@ split:
 	return RK_SNAP_GO;
 }
 
+/* writes that came before what the start replayed was on every member */
+static void rk_snap_settle_fn(struct work_struct *work)
+{
+	struct raidkm_snap *sn = container_of(work, struct raidkm_snap,
+					      settle_work);
+	int err = raidkm_snap_settle(sn->conf);
+	struct bio_list l;
+	struct bio *w;
+
+	spin_lock_irq(&sn->lock);
+	l = sn->settling;
+	bio_list_init(&sn->settling);
+	spin_unlock_irq(&sn->lock);
+	while ((w = bio_list_pop(&l))) {
+		if (err)
+			bio_io_error(w);
+		else
+			submit_bio_noacct(w);
+	}
+}
+
+/* true: @bi waits for that (raidkm_snap_settle) */
+static bool rk_snap_unsettled(struct raidkm_snap *sn, struct bio *bi)
+{
+	unsigned long flags;
+
+	if (likely(!smp_load_acquire(&sn->unsettled)))
+		return false;
+	/* as md_write_start() would next, and here: it flushes a work of md's
+	 * that a reclaim worker must not wait for */
+	rk_sn_writable(sn->conf->mddev);
+	spin_lock_irqsave(&sn->lock, flags);
+	bio_list_add(&sn->settling, bi);
+	spin_unlock_irqrestore(&sn->lock, flags);
+	queue_work(sn->wq, &sn->settle_work);
+	return true;
+}
+
 /*
  * raid5_make_request(), before anything else: remap an origin bio to its
  * physical row, or take a write to a shared row for a COW.  RK_SNAP_DONE:
@@ -505,6 +543,8 @@ int raidkm_snap_map_bio(struct r5conf *conf, struct bio **bip)
 
 	if (bio_flagged(bi, BIO_REMAPPED) || !bio_sectors(bi))
 		return RK_SNAP_GO;
+	if (op_is_write(bio_op(bi)) && rk_snap_unsettled(sn, bi))
+		return RK_SNAP_DONE;
 	if (bio_op(bi) == REQ_OP_DISCARD)
 		return rk_snap_discard(conf, sn, bip);
 	L = div64_u64(s, sn->rs);
@@ -684,7 +724,11 @@ void rk_snap_apply(struct raidkm_snap *sn, struct rk_snap_op *op, bool replay)
 				spin_lock_irqsave(&sn->lock, flags);
 				__clear_bit(P, sn->used);
 				spin_unlock_irqrestore(&sn->lock, flags);
-				raidkm_rowmap_note_discard(conf, P, P + 1);
+				/* replay: at its end, a later record may
+				 * use P again (rk_sn_replay) */
+				if (!replay)
+					raidkm_rowmap_note_discard(conf, P,
+								   P + 1);
 				atomic64_inc(&sn->freed);
 				freed++;
 			}
@@ -1017,6 +1061,8 @@ int raidkm_snap_init(struct r5conf *conf)
 	INIT_LIST_HEAD(&sn->pending);
 	hash_init(sn->busy);
 	bio_list_init(&sn->overflow);
+	bio_list_init(&sn->settling);
+	INIT_WORK(&sn->settle_work, rk_snap_settle_fn);
 	init_waitqueue_head(&sn->drain_wq);
 	xa_init(&sn->rmap);
 	INIT_WORK(&sn->commit_work, rk_sn_commit_fn);

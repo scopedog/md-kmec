@@ -24510,6 +24510,14 @@ static sector_t raid5_sync_request(struct mddev *mddev, sector_t sector_nr,
 	if (test_bit(MD_RECOVERY_RESHAPE, &mddev->recovery))
 		return reshape_request(mddev, sector_nr, skipped);
 
+	/* snapshots: the row map a pass writes follows from what was replayed */
+	if (unlikely(conf->snap) && raidkm_snap_settle(conf)) {
+		pr_err("md/raid:%s: snap: replayed records reached no member; the pass is frozen\n",
+		       mdname(mddev));
+		set_bit(MD_RECOVERY_FROZEN, &mddev->recovery);
+		return 0;
+	}
+
 	if (unlikely(conf->lost) && conf->lost->pass_start == MaxSector)
 		conf->lost->pass_start = sector_nr;	/* raidkm_lost_sync_end */
 

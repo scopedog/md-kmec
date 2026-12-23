@@ -590,6 +590,11 @@ static int rk_sn_checkpoint(struct raidkm_snap *sn, bool full)
 	sn->jtail = sn->jhead;
 	bitmap_zero(sn->rdirty, sn->N);
 	atomic64_inc(&sn->ckpts);
+	if (sn->unsettled) {
+		/* pairs with raidkm_snap_settle(), rk_snap_unsettled() */
+		smp_store_release(&sn->unsettled, false);
+		raidkm_rowmap_hold(sn->conf, false);
+	}
 	return 0;
 fail:
 	pr_err("md/raid:%s: snap: checkpoint %llu reached no member; snapshot metadata is read-only from now\n",
@@ -776,7 +781,7 @@ void rk_sn_commit_fn(struct work_struct *work)
  * writes the members too, and a snapshot is often taken right after an
  * assemble, before anything else wrote.
  */
-static int rk_sn_writable(struct mddev *mddev)
+int rk_sn_writable(struct mddev *mddev)
 {
 	if (mddev->ro == MD_RDONLY)
 		return -EROFS;
@@ -840,6 +845,26 @@ int rk_sn_checkpoint_sync(struct raidkm_snap *sn, bool full)
 	flush_work(&w.work);
 	destroy_work_on_stack(&w.work);
 	return w.err;
+}
+
+/*
+ * Replay may have taken the last record from one member only (a crash while
+ * it was being written).  A write to a row it moved needs no record of its
+ * own, nor does the lost list or the row map when they follow what it says:
+ * without that member the next start would not know of the move, and read the
+ * old row.  So what was replayed goes into a checkpoint, on every member,
+ * before the first write, list save or sync pass of the session.  0, or
+ * -EIO: not on any member, nothing may rely on it.  Not on the commit
+ * worker (it settles before its first record).
+ */
+int raidkm_snap_settle(struct r5conf *conf)
+{
+	struct raidkm_snap *sn = conf->snap;
+
+	if (!sn || !smp_load_acquire(&sn->unsettled))
+		return 0;
+	rk_sn_checkpoint_sync(sn, false);
+	return smp_load_acquire(&sn->unsettled) ? -EIO : 0;
 }
 
 /* ---- load at assemble ---------------------------------------------------------- */
@@ -1132,8 +1157,12 @@ static int rk_sn_replay(struct raidkm_snap *sn, struct page *page)
 	struct mddev *mddev = sn->conf->mddev;
 	u8 *buf = page_address(page);
 	u64 seq = sn->jtail, gen, n = 0;
+	unsigned long P, to;
 	int r;
 
+	/* from the first record on (raidkm_snap_settle) */
+	sn->unsettled = true;
+	raidkm_rowmap_hold(sn->conf, true);
 	for (;;) {
 		const u8 *p, *end;
 		u16 len;
@@ -1171,6 +1200,27 @@ static int rk_sn_replay(struct raidkm_snap *sn, struct page *page)
 	sn->jhead = seq;
 	sn->jscrub = true;	/* rk_sn_scrub_ring() before the next record */
 	atomic64_set(&sn->replayed, n);
+	if (!n) {
+		sn->unsettled = false;
+		raidkm_rowmap_hold(sn->conf, false);
+		return 0;
+	}
+	/*
+	 * Only now the rows nothing holds go U, not as their snapshot's
+	 * destroy is replayed: a later record may have used the row again.
+	 * That made it N on every member before its data was written, and
+	 * nothing in the record says so: marked U here it would stay U, with
+	 * live data that a rebuild skips.  In runs, but not too long ones:
+	 * each is marked with interrupts off.
+	 */
+	for (P = find_first_zero_bit(sn->used, sn->R); P < sn->R;
+	     P = find_next_zero_bit(sn->used, sn->R, to)) {
+		to = find_next_bit(sn->used,
+				   min_t(u64, sn->R, (u64)P + (1 << 14)),
+				   P + 1);
+		raidkm_rowmap_note_discard(sn->conf, P, to);
+		cond_resched();
+	}
 	return 0;
 }
 

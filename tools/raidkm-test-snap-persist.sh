@@ -1,8 +1,9 @@
 #!/bin/bash
 # raidkm native snapshots: they survive stop/assemble, a stop without a
 # checkpoint (the journal replays), journal wraps with checkpoints, a
-# degraded assemble, a rebuild followed by losing other members, and a
-# damaged header copy.  Everything through `mdadm --snapshot`.
+# degraded assemble, a rebuild followed by losing other members, a
+# damaged header copy, rows used again after a destroy (T14) and a last
+# record on one member only (T15).  Everything through `mdadm --snapshot`.
 #
 #   sudo RAIDKM_KO=.../raidkm.ko ISAL_KO=.../isal_lib.ko MDADM=.../mdadm \
 #        bash tools/raidkm-test-snap-persist.sh
@@ -441,6 +442,83 @@ $MDADM $MD --add "$SMALL" >$RK_DIR/sn-small.log 2>&1 && fail "T12 a too small sp
 	pass "T12 too small spare refused: $(tail -1 $RK_DIR/sn-small.log)"
 grep -q "$(basename $SMALL)" /proc/mdstat && fail "T12 $SMALL in the array" || pass "T12 array unchanged"
 losetup -d "$SMALL"; rm -f $SNMEM/small
+
+# T14 a destroyed snapshot's rows are used again, then a stop without a
+# checkpoint: the replay must leave them written in the row map (N or W),
+# or a rebuild skips them and the new disk reads as zeroes there
+new_disk() {	# new_disk <member>: it fails, is zeroed and added as a new one
+	local t=0
+	$MDADM $MD --fail "$1" >/dev/null 2>&1 && $MDADM $MD --remove "$1" >/dev/null 2>&1 || { fail "fail/remove $1"; return 1; }
+	dd if=/dev/zero of="$1" bs=1M count=$MEMSZ status=none
+	$MDADM $MD --add "$1" >/dev/null 2>&1 || { fail "add $1"; return 1; }
+	until [ "$(cat /sys/block/$MDN/md/degraded)" = 0 ]; do
+		[ $t -ge 600 ] && { fail "$1 not rebuilt after 300 s"; return 1; }
+		sleep 0.5; t=$((t + 1))
+	done
+	idle
+}
+snap --checkpoint || fail "T14 checkpoint"
+c0=$(sn_get checkpoints); FR=$(sn_get free_rows)
+n=$(( FR * 2 / 3 ))	# twice that is more than was free: rows are used again
+for s in x1 x2; do
+	snap --create $s || fail "T14 create $s"
+	for r in $(seq 0 $(( n - 1 ))); do wr $(( r * ROW )) $ROW $s-$r || fail "T14 write $s row $r"; done
+	[ $s = x2 ] || snap --destroy $s || fail "T14 destroy $s"
+done
+[ "$n" -gt 4 ] && [ "$(sn_get checkpoints)" = "$c0" ] || \
+	fail "T14 nothing to test: $n rows, checkpoints $c0 -> $(sn_get checkpoints)"
+h14=$(md5 $MD); hx=$(md5 "$(sdev x2)")
+echo Y > /sys/module/raidkm/parameters/snap_test_no_stop_ckpt
+restart || exit 1
+echo N > /sys/module/raidkm/parameters/snap_test_no_stop_ckpt
+rp=$(sn_get replayed)
+[ "$rp" -ge $(( 2 * n )) ] && same "T14 origin" "$h14" $MD && same "T14 x2" "$hx" "$(sdev x2)" && \
+	pass "T14 rows freed and used again: intact after the replay ($rp records)" || fail "T14 after the replay ($rp records)"
+new_disk "${M[3]}" && same "T14 rebuilt origin" "$h14" $MD && same "T14 rebuilt x2" "$hx" "$(sdev x2)" && \
+	same "T14 rebuilt s1" "$h0" "$(sdev s1)" && \
+	pass "T14 and after a rebuild on a new disk" || fail "T14 the rebuild skipped rows in use"
+snap --destroy x2 || fail "T14 destroy x2"
+
+# T15 the last record is on one member only (a crash while it was written)
+# and moved a row; the next write to that row needs no record.  Without that
+# member the write must still be there: what was replayed is in a checkpoint
+# on every member before the first write goes on
+only_on() {	# only_on <member> <seq>: wipe that journal page on the others
+	python3 - "$1" "$2" "${M[@]}" <<'EOP'
+import sys
+B = 4096
+keep, seq = sys.argv[1], int(sys.argv[2]).to_bytes(8, "little")
+d = open(keep, "rb").read()
+at = [o for o in range(0, len(d) - B + 1, B) if d[o:o + 8] == seq and d[o + B - 12:o + B - 4] == seq]
+if len(at) != 1:
+    sys.exit("record found %d times" % len(at))
+for m in sys.argv[3:]:
+    if m != keep:
+        with open(m, "r+b") as f:
+            f.seek(at[0]); f.write(bytes(B))
+EOP
+}
+snap --create y1 || fail "T15 create y1"
+snap --checkpoint || fail "T15 checkpoint"
+echo Y > /sys/module/raidkm/parameters/snap_test_no_stop_ckpt
+wr $(( 2 * ROW + 8192 )) 4096 t15a		# the record: row 2 moves
+seq15=$(( $(sn_get journal_head) - 1 ))
+$MDADM --stop $MD >/dev/null || fail "T15 stop"
+only_on "${M[4]}" "$seq15" || fail "T15 record $seq15 on ${M[4]} only"
+assemble || exit 1
+[ "$(sn_get replayed)" = 1 ] || fail "T15 replayed $(sn_get replayed), not the one record"
+wr $(( 2 * ROW + 65536 )) 4096 t15b		# in the moved row: no record
+h15=$(md5 $MD)
+restart "${M[@]:0:4}" "${M[@]:5}" || exit 1
+echo N > /sys/module/raidkm/parameters/snap_test_no_stop_ckpt
+same "T15 origin" "$h15" $MD && pass "T15 a move replayed from one member, a write after it, that member gone: intact" || \
+	fail "T15 the write after the replay is gone with the member"
+dd if=/dev/zero of="${M[4]}" bs=1M count=$MEMSZ status=none
+$MDADM $MD --add "${M[4]}" >/dev/null 2>&1 || fail "T15 add ${M[4]}"
+idle
+[ "$(cat /sys/block/$MDN/md/degraded)" = 0 ] && same "T15 rebuilt" "$h15" $MD && pass "T15 rebuilt: intact" || \
+	fail "T15 degraded $(cat /sys/block/$MDN/md/degraded)"
+snap --destroy y1 || fail "T15 destroy y1"
 
 # T13 (declustered) a member fails and is populated into the spare
 # columns: the snapshots and the origin read the same from there; then a
