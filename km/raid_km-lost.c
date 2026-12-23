@@ -15,6 +15,7 @@
 #include "raid_km.h"
 #include "raid_km-log.h"
 #include "raid_km_rowmap.h"
+#include "raid_km_snap.h"
 #include "raid_km_lost.h"
 
 #define RK_LOST_LAZY_DELAY	(5 * HZ)
@@ -277,6 +278,9 @@ int raidkm_lost_save(struct r5conf *conf)
 		WRITE_ONCE(lo->ro_pending, true);
 		return 0;
 	}
+	/* what the list says may follow from replayed snapshot records */
+	if (raidkm_snap_settle(conf))
+		return -EIO;
 	ents = vzalloc((size_t)(RK_LOST_COPY_PAGES - 1) * RK_LOST_PAGE);
 	if (!ents)
 		return -ENOMEM;
@@ -636,6 +640,12 @@ int raidkm_lost_add(struct r5conf *conf, sector_t msect, int member,
 	unsigned long key = rk_lost_key(msect, member);
 	void *old;
 
+	/* the intent log may name a stripe of a row nothing was written to, or
+	 * of a row no snapshot or origin holds: nothing is lost there
+	 * (raidkm_lost_init) */
+	if (when == RK_LOST_AT_START &&
+	    test_bit(div_u64(msect, conf->chunk_sectors), lo->whole))
+		return 0;
 	/* reserve the slot first: row checks run side by side */
 	if (!atomic_long_add_unless(&lo->count, 1, RK_LOST_MAX))
 		return xa_load(&lo->map, key) ? 0 : -ENOSPC;
@@ -649,9 +659,13 @@ int raidkm_lost_add(struct r5conf *conf, sector_t msect, int member,
 		return xa_err(old);
 	if (old)
 		return 0;
-	/* not from the list on disk: lost by the crash this start is after */
-	xa_set_mark(&lo->map, key, RK_LOST_NEW);
-	atomic64_inc(&lo->torn_blocks);
+	/* not from the list on disk: lost by the crash this start is after.
+	 * A carried one is not: its stripe is right as it is, the block in it
+	 * is not the data (raidkm_lost_unlist_new must leave it) */
+	if (when != RK_LOST_CARRIED) {
+		xa_set_mark(&lo->map, key, RK_LOST_NEW);
+		atomic64_inc(&lo->torn_blocks);
+	}
 	return 1;
 }
 
@@ -768,6 +782,113 @@ bool raidkm_lost_row_has(struct r5conf *conf, u64 row)
 	first = rk_lost_key((sector_t)row * conf->chunk_sectors, 0);
 	last = rk_lost_key((sector_t)(row + 1) * conf->chunk_sectors, 0) - 1;
 	return xa_find(&lo->map, &first, last, XA_PRESENT) != NULL;
+}
+
+/* ---- native snapshots (raid_km-snap.c) ---- */
+
+/*
+ * The 4 KiB blocks of array sectors [s, s + nblk * 8) that are listed, as bits
+ * of @map.  Physical sectors, as every entry: a snapshot shares a row with
+ * the origin, or has its own, and each is listed once.
+ */
+unsigned int raidkm_lost_blocks(struct r5conf *conf, sector_t s,
+				unsigned int nblk, unsigned long *map)
+{
+	unsigned int i, n = 0;
+	sector_t ms;
+	int dd;
+
+	bitmap_zero(map, nblk);
+	for (i = 0; i < nblk; i++) {
+		ms = raid5_compute_sector(conf, s + (sector_t)i * 8, 0, &dd, NULL);
+		if (raidkm_lost_has(conf, ms & ~7ULL, dd)) {
+			__set_bit(i, map);
+			n++;
+		}
+	}
+	return n;
+}
+
+/*
+ * A copy-on-write copied a row with listed blocks (@map): the copy, at array
+ * sector @s, holds zeroes there.  List them, on disk before this returns 0:
+ * the caller makes the copy the origin's only after that.  Never restorable:
+ * the member that may come back has the old row's block, not this one.
+ */
+int raidkm_lost_carry(struct r5conf *conf, sector_t s, unsigned int nblk,
+		      const unsigned long *map)
+{
+	unsigned int i;
+	sector_t ms;
+	int dd, ret;
+
+	for_each_set_bit(i, map, nblk) {
+		ms = raid5_compute_sector(conf, s + (sector_t)i * 8, 0, &dd, NULL);
+		ret = raidkm_lost_add(conf, ms & ~7ULL, dd, RK_LOST_CARRIED);
+		if (ret < 0)
+			return ret;
+	}
+	return raidkm_lost_save(conf);
+}
+
+/*
+ * Row @row belongs to neither the origin nor a snapshot (on disk: the record
+ * that says so is durable) and is unwritten in the row map: nothing in it can
+ * be lost, and its next use writes it whole, by reconstruct-writes.  Its
+ * entries go, and it need not be checked -- unless a check of it runs right
+ * now: that one may still list a block, so the row stays unchecked and the
+ * next write waits for it as any does, then takes the entries off.
+ *
+ * True when it had entries.  They are still on disk then, and one of them
+ * could bring an old block back over what is written to the row next: the
+ * caller saves the list before the row can be used again.
+ */
+bool raidkm_lost_row_freed(struct r5conf *conf, u64 row)
+{
+	struct raidkm_lost *lo = conf->lost;
+	unsigned long key, last;
+	bool any = false;
+	struct mutex *l;
+	void *v;
+
+	if (!lo || row >= lo->nrows)
+		return false;
+	if (raidkm_lost_row_has(conf, row)) {
+		key = rk_lost_key((sector_t)row * conf->chunk_sectors, 0);
+		last = rk_lost_key((sector_t)(row + 1) * conf->chunk_sectors, 0) - 1;
+		xa_for_each_range(&lo->map, key, v, key, last)
+			if (xa_erase(&lo->map, key)) {
+				atomic_long_dec(&lo->count);
+				atomic64_inc(&lo->cleared);
+				any = true;
+			}
+	}
+	l = &lo->vlock[row & (RK_LOST_VLOCKS - 1)];
+	if (!mutex_trylock(l))
+		return any;
+	down_read(&lo->vsem);
+	set_bit(row, lo->whole);
+	set_bit(row, lo->verified);
+	up_read(&lo->vsem);
+	mutex_unlock(l);
+	return any;
+}
+
+/*
+ * raidkm_snap_free(), conf->snap still there: no lazy save may look at it any
+ * more.  @unsettled: what the start replayed is not on every member, and the
+ * list in memory follows from it (raidkm_snap_lost_init): what is on disk
+ * stays, the next start works the rest out again.
+ */
+void raidkm_lost_snap_gone(struct r5conf *conf, bool unsettled)
+{
+	struct raidkm_lost *lo = conf->lost;
+
+	if (!lo)
+		return;
+	cancel_delayed_work_sync(&lo->lazy);
+	if (unsettled)
+		WRITE_ONCE(lo->dirty, false);
 }
 
 /* 0 = not listed, else RK_LOST_RESTORABLE / RK_LOST_FINAL */
@@ -905,6 +1026,37 @@ void raidkm_lost_note_member_added(struct r5conf *conf)
 
 /* ---- life cycle ------------------------------------------------------ */
 
+/*
+ * A row the row map has as unwritten at the start holds no half-written
+ * stripe: U -> N/W is on every member before the first write of the row goes
+ * out (raid_km_rowmap.h).  Its parity was never computed, so a check would
+ * take whatever the members held before the create for torn stripes and list
+ * it: reads of blocks nobody wrote fail, and the list fills.  Found whole,
+ * for the life of the conf: what is written to the row from now on is a
+ * reconstruct-write of this start, and only a crash tears a stripe.  So this
+ * is the state at the start, not at the check -- by then a write may have
+ * made the row N, on a dirty array that had every member (nothing is checked
+ * there) until one failed.  A row with blocks on the list stays as it is.
+ */
+static void rk_lost_mark_unwritten(struct raidkm_lost *lo)
+{
+	struct r5conf *conf = lo->conf;
+	u64 r;
+
+	if (!conf->rowmap)
+		return;
+	for (r = 0; r < lo->nrows; r++) {
+		if (!(r & 0xffff))
+			cond_resched();
+		if (!raidkm_rowmap_unwritten(conf, r) ||
+		    raidkm_lost_row_has(conf, r) || test_bit(r, lo->whole))
+			continue;
+		__set_bit(r, lo->whole);
+		__set_bit(r, lo->verified);
+		lo->rows_unwritten++;
+	}
+}
+
 int raidkm_lost_init(struct r5conf *conf)
 {
 	struct mddev *mddev = conf->mddev;
@@ -912,10 +1064,9 @@ int raidkm_lost_init(struct r5conf *conf)
 	struct md_rdev *rdev;
 	int i, ret;
 
-	if (conf->dcl || (mddev->new_layout & RAIDKM_LAYOUT_SNAP) ||
-	    raid5_has_log(conf) || raid5_has_ppl(conf) ||
+	if (conf->dcl || raid5_has_log(conf) || raid5_has_ppl(conf) ||
 	    mddev->reshape_position != MaxSector) {
-		pr_err("md/raid:%s: lost list: not supported with a declustered layout, snapshots, a journal/PPL or a reshape\n",
+		pr_err("md/raid:%s: lost list: not supported with a declustered layout, a journal/PPL or a reshape\n",
 		       mdname(mddev));
 		return -EINVAL;
 	}
@@ -964,6 +1115,8 @@ int raidkm_lost_init(struct r5conf *conf)
 		conf->lost = NULL;
 		goto fail;
 	}
+	raidkm_snap_lost_init(conf);	/* rows no snapshot or origin holds */
+	rk_lost_mark_unwritten(lo);
 	return 0;
 fail:
 	if (lo->dwq)
@@ -1026,7 +1179,8 @@ ssize_t raidkm_lost_show(struct r5conf *conf, char *page)
 		       "checking %d\nrows_verified %lld\nrows_unverifiable %lld\n"
 		       "torn_blocks %lld\neio_reads %lld\ncleared %lld\n"
 		       "saves %lld\nsave_errors %lld\nrestored %lld\n"
-		       "restore_skipped %lld\ndirty_cp %lld\nparked %lld\n",
+		       "restore_skipped %lld\ndirty_cp %lld\nparked %lld\n"
+		       "rows_unwritten %llu\n",
 		       atomic_long_read(&lo->count), RK_LOST_MAX, lo->gen,
 		       (unsigned long long)lo->region,
 		       mddev->degraded &&
@@ -1041,7 +1195,7 @@ ssize_t raidkm_lost_show(struct r5conf *conf, char *page)
 		       atomic64_read(&lo->restored),
 		       atomic64_read(&lo->restore_skipped),
 		       lo->dirty_cp == MaxSector ? -1LL : (long long)lo->dirty_cp,
-		       atomic64_read(&lo->parked));
+		       atomic64_read(&lo->parked), lo->rows_unwritten);
 	/* members whose copy is current as of an event count, and those back
 	 * to restore from */
 	for (i = 0; i < RK_LOST_MAXDISKS && n < PAGE_SIZE - 64; i++)

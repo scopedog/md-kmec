@@ -106,6 +106,7 @@ bool raidkm_rowmap_note_write(struct r5conf *conf, sector_t sector,
 void raidkm_rowmap_note_discard(struct r5conf *conf, u64 first_row,
 				u64 last_row);
 bool raidkm_rowmap_force_rcw(struct r5conf *conf, sector_t msect);
+bool raidkm_rowmap_unwritten(struct r5conf *conf, u64 row);
 bool raidkm_rowmap_rec_skipped(struct r5conf *conf, sector_t msect);
 void raidkm_rowmap_member_added(struct r5conf *conf);
 void raidkm_rowmap_stripe_start(struct r5conf *conf, struct stripe_head *sh);

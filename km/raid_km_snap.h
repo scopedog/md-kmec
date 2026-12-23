@@ -33,7 +33,7 @@ struct mddev;
 struct md_rdev;
 
 #define RK_SNAP_NAME	64
-#define RK_SNAP_ATTRS	1024	/* "key=value key=value", what a snapshot tool keeps */
+#define RK_SNAP_ATTRS	1024	/* "key=value key=value", what lsnapshot keeps */
 #define RK_SNAP_SLOTS	64	/* snapshots an array can hold */
 
 /* ---- on disk (every member, after the row map; mdadm mirrors these) ---- */
@@ -128,6 +128,7 @@ struct rk_snap_op {
 	struct raidkm_snap_one	*g;		/* CREATE: the new one */
 	char			*text;		/* RENAME: name; SET: attrs */
 	blk_status_t		status;		/* REDIRECT: the data write's */
+	bool			keep;		/* REDIRECT undone: newP stays taken */
 	struct completion	*done;		/* sync ops */
 	int			err;
 };
@@ -233,6 +234,7 @@ struct raidkm_snap {
 	atomic64_t		commits, records, ckpts, replayed;
 
 	atomic64_t		cow_whole, cow_partial, cow_fail, cow_nospc, freed;
+	atomic64_t		cow_lost;	/* unreadable blocks copied as such */
 	/* discards: origin rows passed down to the array's discard path
 	 * (make_discard_request may still skip them: reshape, a failed CRC
 	 * drop), rows dropped as shared with the newest snapshot */
@@ -266,8 +268,13 @@ u32 *rk_sn_leaf(struct raidkm_snap *sn, u64 L, gfp_t gfp);
 /* raid_km-snap.c */
 int raidkm_snap_init(struct r5conf *conf);
 void raidkm_snap_start(struct r5conf *conf);
+int raidkm_snap_map_bio(struct r5conf *conf, struct bio **bip, sector_t *osec);
+void raidkm_snap_unmap(struct bio *bi, sector_t osec);
+void raidkm_snap_unmap_write(struct r5conf *conf, struct bio *bi);
+sector_t raidkm_snap_origin_sector(struct r5conf *conf, sector_t s,
+				   unsigned long long *len, sector_t *to);
 int raidkm_snap_settle(struct r5conf *conf);
-int raidkm_snap_map_bio(struct r5conf *conf, struct bio **bip);
+void raidkm_snap_lost_init(struct r5conf *conf);
 void raidkm_snap_stop(struct r5conf *conf);
 void raidkm_snap_free(struct r5conf *conf);
 void raidkm_snap_seed(struct r5conf *conf);

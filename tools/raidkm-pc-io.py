@@ -437,6 +437,8 @@ def cmd_verify(a):
                         else:
                             ucls["in-flight"] += 1
                     continue
+                if a.old_data and lo[b] == 0:
+                    continue
                 h = None if hi is None else hi[b]
                 if lo[b] and buf[j * BLK:(j + 1) * BLK] == ZERO * SPB:
                     zdisc += 1
@@ -721,6 +723,9 @@ def main():
     v.add_argument("--journal-bytes", type=int)
     v.add_argument("--dlog-bytes", type=int)
     v.add_argument("--show", type=int, default=20)
+    v.add_argument("--old-data", action="store_true",
+                   help="the members held data before the create: a block "
+                   "without a durable generation may read as anything")
     v.add_argument("--allow-unreadable", action="store_true",
                    help="read errors are not a failure (a --lost-list array "
                         "fails the reads it cannot rebuild); still counted")

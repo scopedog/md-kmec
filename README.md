@@ -104,7 +104,7 @@ These are load-bearing for the design and not up for negotiation:
 | Reliability soak: long fio randwrite+verify, disk-fail mid-I/O, scrub/repair | ✅ done (2026-05-25) — ~230 GiB crc32c-verified across healthy/2-fail/3-fail; a member failed mid-fio survives with correct data; scrub mismatch_cnt=0; surfaced + fixed an nsrc<k WARN on mid-I/O failure |
 | Reliability: hot-replace / rebuild onto a spare | ✅ done (2026-05-25) — fail a member, `mdadm --add` a spare, recovery reconstructs (data via decode, parity via re-encode) and writes the rebuilt member; validated for data-disk, parity-disk, and rebuild-while-still-degraded — spare holds correct bytes, scrub mismatch_cnt=0 |
 | Write-intent bitmap (unclean-shutdown resync only the dirty bits) | ✅ done (2026-05-25) — internal bitmap created/assembled on level 71; writes set dirty bits and `endwrite` clears them after settle; a write-while-degraded marks only the affected region dirty (3/128 chunks for an 8M write); `--re-add` does a bitmap-scoped recovery (17s vs 171s full rebuild, throttled) with correct data; a fresh-spare `--add` still does a full rebuild (not wrongly scoped). Inherited from raid5.c — no kernel changes needed |
-| Lost list — a dirty + degraded start without wrong data (`--lost-list[=stash\|stash-meta]`) | ✅ new (2026-11-19..23) — `--lost-list`: rows checked against every surviving parity before first use, blocks a half-written stripe cannot rebuild read as `EIO` (`md/rk_lost`), restored when the member returns. Starts with at most half of m members missing (any number up to m with a current intent log); releases up to 0ede678 also start m ≥ 3 with more missing and can return wrong data there. They can also return wrong data at any m when, after a dirty degraded start, another member's block in a half-written stripe fails to read. And, at any m: after a crash inside an intent-log recovery followed by a start without the log, and when a member is re-added after a second crash (see the field manual). With `=stash`/`=stash-meta`, releases up to ed508b6 can also return wrong data after a second crash (a solved record unlisted a block the first crash had listed) and on members with a volatile write cache (an unflushed unrecorded write under a stashed one). `=stash`: partial-stripe writes stash new data + an xxh64 version record first, so those stripes are put right at the start (`md/rk_stash`). `=stash-meta`: only metadata (`REQ_META`) writes and partial writes into rows that hold metadata (a persistent metadata-row map; seed mkfs's metadata with `tools/raidkm-stash-seed.sh`, ext4 or XFS). Gates `raidkm-test-lost.sh`, `raidkm-test-stash.sh`, `raidkm-test-stash-fs.sh`, power-cut harness with `PC_CREATE_EXTRA=--lost-list[=…]`. |
+| Lost list — a dirty + degraded start without wrong data (`--lost-list[=stash\|stash-meta]`) | ✅ new (2026-11-19..23) — `--lost-list`: rows checked against every surviving parity before first use, blocks a half-written stripe cannot rebuild read as `EIO` (`md/rk_lost`), restored when the member returns. Starts with at most half of m members missing (any number up to m with a current intent log); releases up to 0ede678 also start m ≥ 3 with more missing and can return wrong data there. They can also return wrong data at any m when, after a dirty degraded start, another member's block in a half-written stripe fails to read. And, at any m: after a crash inside an intent-log recovery followed by a start without the log, and when a member is re-added after a second crash (see the field manual). With `=stash`/`=stash-meta`, releases up to ed508b6 can also return wrong data after a second crash (a solved record unlisted a block the first crash had listed) and on members with a volatile write cache (an unflushed unrecorded write under a stashed one). `=stash`: partial-stripe writes stash new data + an xxh64 version record first, so those stripes are put right at the start (`md/rk_stash`). `=stash-meta`: only metadata (`REQ_META`) writes and partial writes into rows that hold metadata (a persistent metadata-row map; seed mkfs's metadata with `tools/raidkm-stash-seed.sh`, ext4/ldiskfs or XFS). Gates `raidkm-test-lost.sh`, `raidkm-test-stash.sh`, `raidkm-test-stash-fs.sh`, power-cut harness with `PC_CREATE_EXTRA=--lost-list[=…]`. |
 | Intent log — a dirty start with every parity member missing (`--intent-log=<devs>`, needs `--lost-list`) | 🧪 experimental (2026-11-30) — every write and discard is logged (array range) on 1-17 small devices (m+1) before it goes to the members; a dirty start lists and settles only the logged stripes, so two dark racks on 8+2 may start. Devices given at every start (mdadm `--intent-log` or `intent-log=` in mdadm.conf), any one current device suffices; current devices are kept on the members. rand-4K 0.97-1.03x of stock with the log on member-drive partitions. Gate `raidkm-test-intent-log.sh`. See the field manual. |
 | PPL (partial parity log) — closes the raid5/6 write hole | ⛔ **withdrawn (2026-11-16): refused on raidkm** at create and assemble. Built 2026-05-25 as raid5 PPL extended to all m partial parities, but the power-cut harness (`tools/raidkm-test-powercut.sh` with `PC_CREATE_EXTRA=--consistency-policy=ppl`) found acknowledged writes lost with every member present and garbage after recovery without a member; it also cost 43–72% of write throughput on brd and excluded the write-intent bitmap. The bitmap is the supported policy; the md write journal (m=2, rotating or parity-last) closes the write hole for those who need it. An array created with PPL by an earlier module assembles with `mdadm --assemble --update=no-ppl` (`tools/raidkm-test-ppl-refused.sh`). The code stays in `raid_km-ppl.c`, unreachable on level 71. |
 | k+m via ISA-L (replace `raid6_call` for m ≥ 3) | ✅ done (2026-05-24) |
@@ -250,7 +250,7 @@ write the stripe-cache page is aliased directly to the incoming bio page instead
 of being `memcpy`'d in through the biodrain step — and that copy, *not* the
 erasure-coding (EC is ~0.6 % of write-path CPU), is the dominant cost of a
 full-stripe write.  The only requirement is stable pages, which is free for the
-O_DIRECT workloads this fork targets; override per-array via the
+O_DIRECT 1 MiB-RPC Lustre OST workload md-kmec targets; override per-array via the
 `skip_copy` sysfs attribute.
 
 With native checksums on, a chunk-aligned read is re-driven through the stripe
@@ -614,7 +614,7 @@ window's own counters are shared with the rebuild: `rebuild_retries`,
 `rebuild_band_nomem` move for whichever row pass is running.
 
 **`rk_row_rebuild_workers` — how many rows rebuild at once (default 16).**  The
-default was 8 until a Nimbus X4000 over NVMe-oF rebuilt a third faster at 16
+default was 8 until an NVMe-oF flash array rebuilt a third faster at 16
 under a sequential read (899 / 912 against 655–709 MB/s) at no cost to the read.
 A row in flight holds every stripe head of its chunk — 32 at a 128 KiB chunk —
 so the rebuild never asks for more rows than the stripe cache holds: at
@@ -770,7 +770,7 @@ write is issued, so a second write that lands on the stripe in between is left
 with prereads to do and no token, and is parked.  Under a saturating O_DIRECT
 load the list then never drains — there is always a preread active — and the
 parked write waits until the load stops; anything that later overlaps it blocks
-its submitter for just as long (HRT, X4000: fio threads blocked for one to
+its submitter for just as long (a field report: fio threads blocked for one to
 three minutes under 4 KiB random writes, released within seconds of the load
 ending).  On 8+2 NVMe under 16 x QD64 4 KiB random writes, 11,500 stripes were
 parked in a minute on a *healthy* array and 63,000 in four minutes on a
@@ -1242,6 +1242,12 @@ md-kmec/
 │   ├── raidkm-test-rowmap.sh          # row state map (states, skips, persistence, discard)
 │   ├── raidkm-test-snap.sh            # native snapshots: content, freeze, copy-path cases
 │   ├── raidkm-test-snap-persist.sh    # native snapshots across stop, replay, degraded, rebuild
+│   ├── raidkm-test-lost-snap.sh       # native snapshots with a lost list
+│   ├── raidkm-lost-files.py           # the files the blocks on the lost list belong to
+│   ├── raidkm-test-lost-files.sh      # test of raidkm-lost-files.py
+│   ├── raidkm-snap-send.py            # copy a snapshot to another array, whole or as changes
+│   ├── raidkm-test-snap-send.sh       # test of raidkm-snap-send.py
+│   ├── raidkm_meta.py                 # what both read from the members
 │   ├── raidkm-test-fast-decode.sh     # XOR / gen_syndrome decode paths: data, parity, which path ran
 │   ├── raidkm-test-journal.sh         # md write journal: power-cut replay at m=2, m>2 refused
 │   ├── raidkm-test-ppl-refused.sh     # PPL refused at create/assemble; --update=no-ppl way back
@@ -1554,7 +1560,8 @@ raidkm keeps 2 bits per row in a small reserve at each member's tail:
 
 A new array starts all unwritten, so it needs **no initial resync**
 (`--assume-clean` is refused: the new map would mark data already on the
-members as unused, and a rebuild would skip it).  A write covering a whole row makes
+members as unused, and a rebuild would skip it; `--write-zeroes`, which leaves
+no data there, is taken).  A write covering a whole row makes
 it written at once.  A map change reaches the disk before the write that
 needed it does (the bitmap's own delay mechanism); the other changes are
 written lazily.  The map is on every member, and a replacement member gets
@@ -1636,6 +1643,25 @@ merged into a copy of the old row on a worker.  The old row then belongs to
 the snapshot; later writes to that row go straight through.  Destroying a
 snapshot hands its rows to the next older snapshot that still needs them,
 or frees them (and marks them unwritten in the row map).
+
+A snapshot can be copied to another array, whole or as what changed since an
+older one; the changed rows are known from the snapshots' own maps, so nothing
+is read to find them:
+
+```bash
+tools/raidkm-snap-send.py send /dev/md70 mon | ssh backup raidkm-snap-send.py receive /dev/md80
+tools/raidkm-snap-send.py send --from mon /dev/md70 tue | ssh backup raidkm-snap-send.py receive /dev/md80
+tools/raidkm-snap-send.py send --from mon --estimate /dev/md70 tue    # only how much it is
+```
+
+The receiving array may have another shape; it makes a snapshot of the same
+name once everything is in, and refuses changes that do not fit what it has.
+It must not be mounted while it receives: mount its snapshots.
+
+`--lost-list` (also `=stash`, `=stash-meta`) goes with `--snapshots` when both
+are given at create: a block that cannot be rebuilt after a crash reads as an
+error in the origin and in every snapshot that shares its row, and a copy of
+that row lists it again instead of failing the write.
 
 Snapshots form a **linear chain** (each one shares with the origin as it
 was at its create), up to **64** per array.  Each is a read-only block
@@ -2032,7 +2058,7 @@ An LVM raidkm LV is an ordinary cache origin, so it can be fronted by **lvmcache
 (`lvconvert --type cache`) — e.g. a fast tier over the EC capacity tier under a
 filesystem. See `notes/rhel9-lvmcache-ost.md` (still only on the legacy
 `rhel9-port` branch) for an end-to-end
-`dm-cache → dm-raid(raidkm)` validation on RHEL 9.
+`Lustre OST → ldiskfs → dm-cache → dm-raid(raidkm)` validation on RHEL 9.
 
 ## License
 

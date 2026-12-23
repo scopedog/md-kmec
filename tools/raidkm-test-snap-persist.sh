@@ -45,6 +45,12 @@ MD=/dev/md70; MDN=md70
 NMEM=10; MEMSZ=64		# MiB
 # SNAP_CSUM=1: the arrays also get native checksums (--checksum)
 CSUM_OPT=(); [ "${SNAP_CSUM:-0}" = 1 ] && CSUM_OPT=(--checksum)
+# SNAP_LOST=1 (or stash, stash-meta): with a lost list too (not SNAP_DCL)
+case "${SNAP_LOST:-}" in
+"") ;;
+1) CSUM_OPT+=(--lost-list) ;;
+*) CSUM_OPT+=("--lost-list=$SNAP_LOST"); MEMSZ=$((MEMSZ + 48)) ;;	# the stash rings
+esac
 ROW=$((1024 * 1024))
 CHUNK=$((128 * 1024))
 LAYOUT=(--layout=rotating); DCL_NAME=
@@ -247,7 +253,7 @@ $MDADM --examine "${M[0]}" | grep -q "Snapshots : on" && pass "T1 --examine show
 # garbage parity and reads differently when a member is missing
 for r in $(seq 0 $(( O - 1 ))); do wr $(( r * ROW )) $ROW base$r; done
 h0=$(md5 $MD)
-snap --create s1 --tag fs --attr fsname=t1 || fail "T2 create s1"
+snap --create s1 --tag lustre --attr fsname=t1 || fail "T2 create s1"
 d1=$(sdev s1) || fail "T2 no device for s1"
 for r in $(seq 0 9); do wr $(( r * ROW )) $ROW new$r; done		# whole rows
 for r in $(seq 10 19); do wr $(( r * ROW + 8192 )) 4096 part$r; done	# partial
@@ -279,7 +285,7 @@ restart || exit 1
 d1=$(sdev s1) || fail "T3 no device for s1 after assemble"
 [ "$(md5 "$d1")" = "$h0" ] && pass "T3 s1 intact after stop/assemble" || fail "T3 s1 changed"
 [ "$(md5 $MD)" = "$h1" ] && pass "T3 origin intact" || fail "T3 origin changed"
-snap --list s1 | grep -q "magic=fs-ss fsname=t1" && pass "T3 attributes kept" || \
+snap --list s1 | grep -q "magic=lustre-ss fsname=t1" && pass "T3 attributes kept" || \
 	fail "T3 attributes: $(snap --list s1)"
 [ "$(sn_get replayed)" = 0 ] && pass "T3 nothing to replay after a clean stop" || \
 	fail "T3 replayed $(sn_get replayed)"

@@ -6,7 +6,7 @@
 # is writable) suspend the array to apply a new value.  Tuning tools rewrite
 # every value on every md change uevent (mdadm --readwrite, a writer closing
 # the device), so each of those writes used to drain the array's I/O for
-# nothing (reported by HRT, 2026-10-14).  The stores now answer a write of the
+# nothing (reported by a user, 2026-10-14).  The stores now answer a write of the
 # current value before the suspend.
 #
 # What this proves (k=4 m=2 rotating), counting mddev_suspend() calls with a

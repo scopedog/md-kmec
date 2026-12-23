@@ -37,6 +37,13 @@
 #   T20. a torn stripe whose stale parity cannot be read at the row check and
 #       can be later: not taken as whole, so a member failing then reads as an
 #       error, never rebuilt from that parity.
+#   T22. --row-map over members that held data (parity never computed): rows
+#       the map has as unwritten are not taken for torn, 0 read errors there.
+#   T23. the same dirty array with every member there: rows first written after
+#       the start stay readable when a member then fails.
+#   T24. mdadm refuses --lost-list --row-map over members that hold data, and
+#       takes it with --write-zeroes: then a crash with nothing in flight lists
+#       nothing, also in rows written in part.
 #   T15. a torn write that one left-over parity cannot see (m=3, two data
 #       columns missing): refused at the start, and with the second member
 #       failing after it, never wrong data.
@@ -113,6 +120,12 @@ lt_image() {
 	sudo chmod 1777 "$LT_DIR"	# the workload's log, as the caller
 	for i in $(seq 0 $((n - 1))); do sudo truncate -s "$LT_SZ" "$LT_DIR/live/m$i.img"; done
 	lt_attach "$LT_DIR/live" "$n" || return 1
+	if [ -n "${LT_FILL:-}" ]; then	# the members hold data already
+		for i in $(lt_all); do
+			sudo dd if=/dev/urandom of=/dev/mapper/rklost$i bs=1M \
+				oflag=direct status=none 2>/dev/null
+		done
+	fi
 	sudo "$MDADM" --create $MD --level=raidkm --parity-count="$m" \
 		--layout=rotating --raid-devices="$n" --chunk="$LT_CHUNK" \
 		--bitmap=internal "$@" --run --force $(lt_devs $(lt_all)) \
@@ -883,6 +896,156 @@ if lt_torn2; then
 		rk_fail "T21: a bad sector in a torn stripe: $v"
 else
 	rk_fail "T21: could not make the image"
+fi
+lt_teardown
+
+# ---- T22/T23: the row map's unwritten rows ----------------------------------------
+# The workload writes the first three quarters of the array; the rows of the
+# last one stay U, and what the members hold there is not a stripe.
+lt_uw() {	# read|write <first row>: every block of the rows from there on; write: one block per row
+	sudo python3 - "$MD" "$1" "$2" $((LT_CHUNK / 4 * 8)) "$LT_DIR/uw" <<'EOF2'
+import mmap, os, sys
+dev, mode, row, rb, log = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
+fd = os.open(dev, os.O_RDWR | os.O_DIRECT)
+nb = os.lseek(fd, 0, os.SEEK_END) // 4096
+buf = mmap.mmap(-1, 4096)
+pat = lambda b: (b"uw%014d" % b) * 256
+if mode == "write":
+    mine = [r * rb + (r * 7) % rb for r in range(row, nb // rb)]
+    for b in mine:
+        buf[:] = pat(b)
+        os.pwritev(fd, [buf], b * 4096)
+    os.fsync(fd)
+    open(log, "w").write("\n".join(map(str, mine)))
+else:
+    mine = set(map(int, open(log).read().split())) if os.path.exists(log) else set()
+    eio = wrong = n = 0
+    for b in range(row * rb, nb):
+        n += 1
+        try:
+            os.preadv(fd, [buf], b * 4096)
+            wrong += b in mine and buf[:] != pat(b)
+        except OSError:
+            eio += 1
+    print("blocks %d written %d wrong %d eio %d" % (n, len(mine), wrong, eio))
+EOF2
+}
+if [ ! -e /sys/module/raidkm/parameters/rowmap_test_no_rcw ]; then
+	rk_skip_check "T22: this raidkm has no row map"
+elif LT_FILL=1 lt_image 2 10 --lost-list --row-map; then
+	LT_UROW=$((LT_BLOCKS / (LT_CHUNK / 4 * 8) + 1))
+	sudo rm -f "$LT_DIR/uw"
+	if lt_start 3; then
+		uw=$(sed -n 's/^rows_unwritten //p' /sys/block/$MDNAME/md/rk_lost)
+		v=$(lt_uw read $LT_UROW)
+		o=$(lt_oracle --old-data --allow-unreadable); rc=$?
+		if [ "${uw:-0}" -gt 0 ] && [[ "$v" == *"wrong 0 eio 0" ]] && [ $rc = 0 ]; then
+			rk_pass "T22: rows never written are not listed ($uw rows; $v; $o)"
+		else
+			rk_fail "T22: rows never written: ${uw:-no} rows_unwritten, $v; oracle: $o"
+		fi
+	else
+		rk_fail "T22: member 3 missing did not start"
+	fi
+	lt_teardown
+	# every member there: nothing is checked, the rows go U -> N, then one fails
+	echo 1 | sudo tee /sys/module/md_mod/parameters/start_ro >/dev/null
+	lt_start; rc=$?
+	echo 0 | sudo tee /sys/module/md_mod/parameters/start_ro >/dev/null
+	if [ $rc = 0 ]; then
+		echo frozen | sudo tee /sys/block/$MDNAME/md/sync_action >/dev/null
+		lt_uw write $LT_UROW
+		sudo "$MDADM" $MD --fail /dev/mapper/rklost3 >/dev/null 2>&1
+		c=$(sed -n 's/^checking //p' /sys/block/$MDNAME/md/rk_lost)
+		v=$(lt_uw read $LT_UROW)
+		if [ "$c" = 1 ] && [[ "$v" == *"wrong 0 eio 0" ]] && [[ "$v" != *"written 0 "* ]]; then
+			rk_pass "T23: rows first written after the start stay readable when a member fails ($v)"
+		else
+			rk_fail "T23: rows first written after the start, then a member failed: checking $c, $v"
+		fi
+	else
+		rk_fail "T23: the dirty array did not start"
+	fi
+else
+	rk_fail "T22: could not make the image"
+fi
+lt_teardown
+
+# ---- T24: old data on the members, at create ---------------------------------------
+lt_t24() {	# <create args>: 4+2 over members with old data -> mdadm's status
+	sudo "$MDADM" --create $MD --level=raidkm --parity-count=2 --layout=rotating \
+		--raid-devices=6 --chunk="$LT_CHUNK" --bitmap=internal --run "$@" \
+		$(lt_devs $(lt_all)) >"$LT_DIR/create.log" 2>&1
+}
+lt_teardown
+sudo rm -rf "$LT_DIR"
+sudo mkdir -p "$LT_DIR/live" "$LT_DIR/img"
+sudo chmod 1777 "$LT_DIR"
+for i in $(seq 0 5); do sudo truncate -s 80M "$LT_DIR/live/m$i.img"; done	# mdadm looks at 64 MiB and up
+if [ ! -e /sys/module/raidkm/parameters/rowmap_test_no_rcw ]; then
+	rk_skip_check "T24: this raidkm has no row map"
+elif lt_attach "$LT_DIR/live" 6; then
+	for i in $(lt_all); do
+		sudo dd if=/dev/urandom of=/dev/mapper/rklost$i bs=1M oflag=direct status=none 2>/dev/null
+	done
+	if lt_t24 --lost-list --row-map; then
+		rk_fail "T24: --lost-list --row-map over members that hold data was not refused"
+		sudo "$MDADM" --stop $MD >/dev/null 2>&1
+	elif grep -q "members that hold no data" "$LT_DIR/create.log"; then
+		rk_pass "T24: --lost-list --row-map over members that hold data is refused"
+	else
+		rk_fail "T24: --lost-list --row-map failed otherwise: $(tail -1 "$LT_DIR/create.log")"
+	fi
+	for i in $(seq 0 4); do
+		sudo dd if=/dev/zero of=/dev/mapper/rklost$i bs=1M oflag=direct status=none 2>/dev/null
+	done
+	if sudo "$MDADM" --create $MD --level=raidkm --parity-count=2 --layout=rotating \
+		--raid-devices=5 --spare-devices=1 --chunk="$LT_CHUNK" --bitmap=internal --run \
+		--lost-list --row-map $(lt_devs $(lt_all)) >"$LT_DIR/create.log" 2>&1; then
+		rk_fail "T24: --lost-list --row-map with a spare that holds data was not refused"
+		sudo "$MDADM" --stop $MD >/dev/null 2>&1
+	elif grep -q "members that hold no data (/dev/mapper/rklost5" "$LT_DIR/create.log"; then
+		rk_pass "T24: --lost-list --row-map with a spare that holds data is refused"
+	else
+		rk_fail "T24: a spare that holds data: $(tail -1 "$LT_DIR/create.log")"
+	fi
+	if lt_t24 --lost-list --row-map --write-zeroes; then
+		lt_mdname
+		rk_wait_idle
+		echo 600 | sudo tee /sys/block/$MDNAME/md/safe_mode_delay >/dev/null
+		sudo rm -f "$LT_DIR/uw"
+		lt_uw write 0
+		sudo cp --sparse=always "$LT_DIR"/live/m*.img "$LT_DIR/img/"
+		if sudo "$MDADM" --examine /dev/mapper/rklost0 | grep -q 'State : active' && lt_start 3; then
+			v=$(lt_uw read 0)
+			c=$(lt_count)
+			[ "$c" = 0 ] && [[ "$v" == *"wrong 0 eio 0" ]] && [[ "$v" != *"written 0 "* ]] &&
+				rk_pass "T24: with --write-zeroes nothing is listed that was not in flight ($v)" ||
+				rk_fail "T24: with --write-zeroes: count $c, $v"
+			# a used disk back in member 3's place: a warning, and it is taken
+			sudo "$MDADM" --zero-superblock /dev/mapper/rklost3 >/dev/null 2>&1
+			sudo dd if=/dev/urandom of=/dev/mapper/rklost3 bs=1M oflag=direct status=none 2>/dev/null
+			if sudo "$MDADM" $MD --add /dev/mapper/rklost3 >"$LT_DIR/add.log" 2>&1 &&
+				grep -q "rklost3 holds data" "$LT_DIR/add.log"; then
+				# the resync the start began may have to end first
+				for i in $(seq 1 300); do
+					[ "$(cat /sys/block/$MDNAME/md/degraded)" = 0 ] && break
+					sleep .2
+				done
+				[ "$(cat /sys/block/$MDNAME/md/degraded)" = 0 ] &&
+					rk_pass "T24: --add of a disk that holds data warns, and it is rebuilt" ||
+					rk_fail "T24: --add of a disk that holds data: not rebuilt after 60 s ($(cat /sys/block/$MDNAME/md/sync_action))"
+			else
+				rk_fail "T24: --add of a disk that holds data: $(tail -1 "$LT_DIR/add.log")"
+			fi
+		else
+			rk_fail "T24: with --write-zeroes: no dirty image, or it did not start"
+		fi
+	else
+		rk_fail "T24: --write-zeroes: $(tail -1 "$LT_DIR/create.log")"
+	fi
+else
+	rk_fail "T24: could not attach the members"
 fi
 lt_teardown
 

@@ -316,7 +316,7 @@ MODULE_PARM_DESC(default_row_dread,
  * On by default: a full, aligned row written through the 4 KiB stripe cache
  * costs a stripe_head, a hash-lock round trip and (where raidkm counts the
  * bitmap) a bitmap count per 4 KiB per member, and those serialise -- an
- * NVMe array tops out near 4-6 GiB/s with most CPUs idle (a field report).  The
+ * OST array tops out near 4-6 GiB/s with most CPUs idle (a field report).  The
  * row path takes the same write as one request per member.
  */
 static bool default_row_write = true;
@@ -15463,7 +15463,7 @@ static void raidkm_row_rb_pace(struct mddev *mddev, sector_t did,
 	 * little (it is in jiffies), so the next band starts past the deadline;
 	 * snapping the deadline forward each time threw that overshoot away
 	 * instead of letting the next band repay it, and the rebuild ran at 144
-	 * MB/s under a 200 MB/s ceiling (HRT, X4000) while a 50 MB/s one, with
+	 * MB/s under a 200 MB/s ceiling (a field report) while a 50 MB/s one, with
 	 * a fifth as many sleeps, reached 47.  The bound keeps an array that
 	 * was idle or slow from bursting far past the ceiling afterwards.
 	 */
@@ -15517,7 +15517,7 @@ static void raidkm_row_rb_pace(struct mddev *mddev, sector_t did,
  * is NEGATIVE.  status_resync() reads that as "more in flight than the cursor
  * has covered" and prints the start-of-sync position, and a pacer that sleeps
  * right there spends nearly all of its time in that state: /proc/mdstat read
- * position 1 in 14 of 16 and 16 of 16 samples on HRT's paced runs.  Here the
+ * position 1 in 14 of 16 and 16 of 16 samples on a user's paced runs.  Here the
  * previous step is fully accounted, so the position is the true cursor.
  */
 static void raidkm_row_rb_pace_wait(struct mddev *mddev)
@@ -15569,7 +15569,7 @@ static void raidkm_row_rb_pace_wait(struct mddev *mddev)
  * NVMe against 36-40 ms under a 4 KiB random write at 100k IOPS), so the share
  * of the device the rebuild wins follows the number of rows in flight.
  */
-/* rows in flight.  16, not 8: on HRT's X4000 it rebuilt a third faster under
+/* rows in flight.  16, not 8: on a user's array it rebuilt a third faster under
  * a sequential read (899 / 912 against 655-709 MB/s) at no cost to the read,
  * and the stripe-cache rule in raidkm_row_rb_set_get() bounds what it holds */
 #define RK_ROW_REBUILD_WORKERS	16
@@ -19643,7 +19643,14 @@ struct rk_lost_defer {
 	struct work_struct	work;
 	struct r5conf		*conf;
 	struct bio		*bio;
+	sector_t		osec;	/* raidkm_snap_unmap() */
 };
+
+/* testing only: hold each deferred bio this long after its checks */
+static unsigned int lost_test_defer_ms;
+module_param(lost_test_defer_ms, uint, 0644);
+MODULE_PARM_DESC(lost_test_defer_ms,
+		 "TESTING ONLY: milliseconds a bio the lost list put aside waits before it is sent again");
 
 /* the deferred bio: its checks here, then back into the array */
 static void rk_lost_defer_fn(struct work_struct *work)
@@ -19654,7 +19661,12 @@ static void rk_lost_defer_fn(struct work_struct *work)
 	unsigned int noio = memalloc_noio_save();
 	int err = raidkm_lost_bio(d->conf, bi, bio_data_dir(bi));
 
+	if (unlikely(READ_ONCE(lost_test_defer_ms)))
+		msleep(READ_ONCE(lost_test_defer_ms));
 	memalloc_noio_restore(noio);
+	/* nothing held the array meanwhile: a snapshot may have come to
+	 * share its row, or the row moved */
+	raidkm_snap_unmap(bi, d->osec);
 	kfree(d);
 	if (err)
 		bio_io_error(bi);
@@ -19663,7 +19675,8 @@ static void rk_lost_defer_fn(struct work_struct *work)
 }
 
 /* 1 = @bi was handed to the worker, 0 = go on inline */
-static int raidkm_lost_defer(struct r5conf *conf, struct bio *bi, int rw)
+static int raidkm_lost_defer(struct r5conf *conf, struct bio *bi, int rw,
+			     sector_t osec)
 {
 	struct rk_lost_defer *d;
 
@@ -19676,6 +19689,7 @@ static int raidkm_lost_defer(struct r5conf *conf, struct bio *bi, int rw)
 	INIT_WORK(&d->work, rk_lost_defer_fn);
 	d->conf = conf;
 	d->bio = bi;
+	d->osec = osec;
 	queue_work(conf->lost->dwq, &d->work);
 	return 1;
 }
@@ -21043,6 +21057,7 @@ static bool raid5_make_request(struct mddev *mddev, struct bio * bi)
 	struct stripe_request_ctx *ctx;
 	const int rw = bio_data_dir(bi);
 	enum stripe_result res = STRIPE_SUCCESS;
+	sector_t osec = MaxSector;	/* raidkm_snap_unmap() */
 	int s, stripe_cnt;
 	u64 ils = 0;
 
@@ -21069,7 +21084,7 @@ static bool raid5_make_request(struct mddev *mddev, struct bio * bi)
 	/* native snapshots: origin rows -> physical rows, and the first write
 	 * to a row a snapshot shares is redirected (raid_km-snap.c) */
 	if (smp_load_acquire(&conf->snap) &&
-	    raidkm_snap_map_bio(conf, &bi) == RK_SNAP_DONE)
+	    raidkm_snap_map_bio(conf, &bi, &osec) == RK_SNAP_DONE)
 		return true;
 
 	md_write_start(mddev, bi);
@@ -21081,7 +21096,7 @@ static bool raid5_make_request(struct mddev *mddev, struct bio * bi)
 		int lerr;
 
 		/* a check is due: a worker does it and resubmits the bio */
-		if (raidkm_lost_defer(conf, bi, rw)) {
+		if (raidkm_lost_defer(conf, bi, rw, osec)) {
 			if (rw == WRITE)
 				md_write_end(mddev);
 			return true;

@@ -1,5 +1,5 @@
 #!/bin/bash
-# raidkm-stash-seed.sh — mark an ext4 or XFS filesystem's static
+# raidkm-stash-seed.sh — mark an ext4 / ldiskfs or XFS filesystem's static
 # metadata in a stash-meta array's metadata-row map.
 #
 # Usage: raidkm-stash-seed.sh [-n] <md device> [<fs device>] [<offset>]
@@ -18,7 +18,7 @@
 # bitmaps, inode tables, the internal journal, the blocks of the root and
 # lost+found directories and of the quota inodes, the MMP block -- is marked
 # by hand: run this
-# once after mkfs (after the format, before the first mount).
+# once after mkfs (mkfs.lustre: after the format, before the first mount).
 # Marking is idempotent and only ever adds rows.
 #
 # XFS marks every metadata read and write REQ_META in the kernel (buffers and
@@ -148,7 +148,7 @@ for line in sys.stdin:
             a = int(m.group(1)); b = int(m.group(2) or a)
             ranges.append((a, b - a + 1))
 if not bs or not ranges:
-    sys.exit("no ext4 metadata found (not an ext4 filesystem?)")
+    sys.exit("no ext4 metadata found (not an ext4 / ldiskfs filesystem?)")
 spb = bs // 512
 ranges.sort()
 merged = []

@@ -444,6 +444,7 @@ void raidkm_stash_row_record_done(struct r5conf *conf,
 				  struct rk_stash_sst *sst);
 ssize_t raidkm_stash_show(struct r5conf *conf, char *page);
 int raidkm_stash_map_defer(struct r5conf *conf, struct bio *bi);
+void raidkm_stash_map_copy(struct r5conf *conf, u64 from, u64 to, bool meta);
 int raidkm_stash_map_seed(struct r5conf *conf, const char *page, size_t len);
 void raidkm_stash_note_member_added(struct r5conf *conf, int slot);
 void raidkm_stash_slot_changed(struct r5conf *conf, int slot);

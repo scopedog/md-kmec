@@ -107,6 +107,7 @@ struct raidkm_lost {
 	struct rw_semaphore	vsem;		/* marks set (read) vs cleared */
 	struct work_struct	vclear;
 	u64			nrows;
+	u64			rows_unwritten;	/* at the start, by the row map: not checked */
 	struct mutex		vlock[RK_LOST_VLOCKS];
 	unsigned char		*gen_matrix;	/* (k + m) x k generator */
 	/* members back with their own data (re-added), whose restorable
@@ -185,6 +186,7 @@ enum rk_lost_when {
 	RK_LOST_AT_START,	/* listed by the start itself, before any I/O */
 	RK_LOST_FIRST,		/* by the first check of the stripe */
 	RK_LOST_LATER,		/* a write may have got to it */
+	RK_LOST_CARRIED,	/* a snapshot COW's copy of a listed block */
 };
 int raidkm_lost_add(struct r5conf *conf, sector_t msect, int member,
 		    enum rk_lost_when when);
@@ -195,6 +197,12 @@ void raidkm_lost_clear(struct r5conf *conf, sector_t msect,
 void raidkm_lost_unlist_new(struct r5conf *conf, sector_t msect,
 			    unsigned int sectors, int member);
 bool raidkm_lost_row_has(struct r5conf *conf, u64 row);
+unsigned int raidkm_lost_blocks(struct r5conf *conf, sector_t s,
+				unsigned int nblk, unsigned long *map);
+int raidkm_lost_carry(struct r5conf *conf, sector_t s, unsigned int nblk,
+		      const unsigned long *map);
+bool raidkm_lost_row_freed(struct r5conf *conf, u64 row);
+void raidkm_lost_snap_gone(struct r5conf *conf, bool unsettled);
 bool raidkm_lost_restoring(struct r5conf *conf);
 bool raidkm_lost_row_restorable(struct r5conf *conf, u64 row);
 int raidkm_lost_get(struct r5conf *conf, sector_t msect, int member);

@@ -25,6 +25,7 @@
 #   sudo RAIDKM_KO=.../raidkm.ko ISAL_KO=.../isal_lib.ko MDADM=.../mdadm \
 #        [SKIP="f3 ..."] [SNAP_PERF=1] bash tools/raidkm-test-snap.sh
 # Arrays are created with --snapshots=25 (origin 3/4 of the rows).
+# SNAP_LOST=1 (or stash, stash-meta): with a lost list too.
 # Ubuntu 26.04's dd is uutils coreutils, whose O_DIRECT I/O of 128 KiB and
 # more fails with EINVAL (and may not issue a block as one write); GNU dd is
 # installed beside it as gnudd.
@@ -132,7 +133,7 @@ mk_nullb() {
 # mkarray <chunk KiB>: snapshots on a quarter of the rows
 mkarray() {
 	$MDADM --create $MD --level=raidkm --parity-count=2 --layout=rotating --raid-devices=${#M[@]} \
-		--chunk=$1 --bitmap=none --snapshots=25 $([ "${SNAP_CSUM:-0}" = 1 ] && echo --checksum) --run --force "${M[@]}" >$RK_DIR/mkarray.out 2>&1 || { fail "mdadm --create: $(tail -1 $RK_DIR/mkarray.out)"; return 1; }
+		--chunk=$1 --bitmap=none --snapshots=25 $([ "${SNAP_CSUM:-0}" = 1 ] && echo --checksum) ${SNAP_LOST:+--lost-list$([ "$SNAP_LOST" = 1 ] || echo "=$SNAP_LOST")} --run --force "${M[@]}" >$RK_DIR/mkarray.out 2>&1 || { fail "mdadm --create: $(tail -1 $RK_DIR/mkarray.out)"; return 1; }
 	idle
 	ROWK=$(( $1 * (${#M[@]} - 2) ))			# row in KiB
 }

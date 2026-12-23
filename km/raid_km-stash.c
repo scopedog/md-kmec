@@ -18,6 +18,7 @@
 #include "raid_km-log.h"
 #include "raid_km_rowmap.h"
 #include "raid_km_lost.h"
+#include "raid_km_snap.h"
 #include "raid_km_stash.h"
 
 #define RK_STASH_LAZY		(1 * HZ)
@@ -4270,6 +4271,10 @@ static void rk_smap_work_fn(struct work_struct *work)
 	rk_smap_flush_dirty(st);
 	mutex_unlock(&st->map_mutex);
 	memalloc_noio_restore(noio);
+	/* native snapshots: once the pins go, a snapshot may come to share
+	 * the row; the bio looks its row up again */
+	for (bi = bl.head; bi; bi = bi->bi_next)
+		raidkm_snap_unmap_write(st->conf, bi);
 	/*
 	 * Their rows are on disk: they go on, through md again, from another
 	 * worker.  Every active_io pin is dropped first, and this worker does
@@ -4327,6 +4332,30 @@ int raidkm_stash_map_defer(struct r5conf *conf, struct bio *bi)
 	spin_unlock_irqrestore(&st->map_lock, flags);
 	queue_work(st->map_wq, &st->map_work);
 	return 1;
+}
+
+/*
+ * A snapshot COW copied row @from to @to (not the origin's yet): the copy
+ * holds the same metadata, or @meta: the write merged into it is some.  Its
+ * bit is on every member before this returns.  (A whole-row COW copies
+ * nothing: its own REQ_META, if any, marks the new row in
+ * raidkm_stash_map_defer.)
+ */
+void raidkm_stash_map_copy(struct r5conf *conf, u64 from, u64 to, bool meta)
+{
+	struct raidkm_stash *st = conf->stash;
+	u64 rowlen = (u64)conf->chunk_sectors *
+		     (conf->raid_disks - conf->max_degraded), b;
+
+	if (!st || !st->map_on)
+		return;
+	mutex_lock(&st->map_mutex);
+	b = div_u64(from, st->map_rpb);
+	if (meta || (b < st->map_nbits && test_bit(b, st->map))) {
+		rk_smap_mark(st, to * rowlen, (to + 1) * rowlen);
+		rk_smap_flush_dirty(st);
+	}
+	mutex_unlock(&st->map_mutex);
 }
 
 /* raid5_add_disk: a new, replacement or re-added member gets every marked
@@ -4404,7 +4433,28 @@ int raidkm_stash_map_seed(struct r5conf *conf, const char *page, size_t len)
 			ret = -EINVAL;
 			break;
 		}
-		rk_smap_mark(st, a, a + n);
+		if (!conf->snap) {
+			rk_smap_mark(st, a, a + n);
+			continue;
+		}
+		/*
+		 * Origin rows: mark where they are now, and where a COW in
+		 * flight is copying one to -- it may have copied the mark
+		 * (raidkm_stash_map_copy) already.  A COW that has not yet, or
+		 * starts later, needs map_mutex for that and finds this mark.
+		 */
+		while (n) {
+			unsigned long long len;
+			sector_t to, s = raidkm_snap_origin_sector(conf, a,
+								   &len, &to);
+
+			len = min(len, n);
+			rk_smap_mark(st, s, s + len);
+			if (to != MaxSector)
+				rk_smap_mark(st, to, to + len);
+			a += len;
+			n -= len;
+		}
 	}
 	rk_smap_flush_dirty(st);	/* what was marked before an error too */
 	mutex_unlock(&st->map_mutex);

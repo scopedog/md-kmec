@@ -46,11 +46,15 @@
 #include <linux/highmem.h>
 #include <linux/timekeeping.h>
 #include <linux/sched.h>
+#include <linux/sched/mm.h>
+#include <linux/bitmap.h>
 #include <linux/delay.h>
 
 #include "md.h"
 #include "raid_km.h"
 #include "raid_km_rowmap.h"
+#include "raid_km_lost.h"
+#include "raid_km_stash.h"
 #include "raid_km_snap.h"
 
 /* test only: a stop writes no checkpoint, so the next assemble has to get
@@ -58,6 +62,10 @@
 static bool snap_test_no_stop_ckpt;
 module_param(snap_test_no_stop_ckpt, bool, 0644);
 MODULE_PARM_DESC(snap_test_no_stop_ckpt, "test only: no checkpoint at stop (the next assemble replays the journal)");
+/* test only: what raidkm_snap_unmap() is for */
+static bool snap_test_no_unmap;
+module_param(snap_test_no_unmap, bool, 0644);
+MODULE_PARM_DESC(snap_test_no_unmap, "test only: a write put aside keeps the row it was remapped to (a snapshot made meanwhile changes)");
 
 /* one row of pages for a read-merge-write */
 struct rk_rowbuf {
@@ -292,7 +300,7 @@ void rk_snap_cow_finish(struct raidkm_snap *sn, struct rk_snap_cow *c,
 
 	bio_list_init(&again);
 	spin_lock_irqsave(&sn->lock, flags);
-	if (undo)
+	if (undo && !c->op.keep)
 		__clear_bit(c->op.newP, sn->used);
 	hash_del(&c->node);
 	bio_list_merge(&again, &c->waiters);
@@ -323,6 +331,79 @@ static void rk_cow_whole_endio(struct bio *bi)
 	rk_snap_pend(c->sn, &c->op);
 }
 
+/* read 4 KiB blocks [blk, blk + n) of physical row P into b */
+static blk_status_t rk_row_read_blocks(struct raidkm_snap *sn,
+				       struct rk_rowbuf *b, u64 P,
+				       unsigned int blk, unsigned int n)
+{
+	blk_status_t st = BLK_STS_OK;
+
+	while (n && !st) {
+		size_t pos = (size_t)blk << 12, len = 0;
+		struct bio *bio = bio_alloc_bioset(rk_md_bdev(sn), sn->piece,
+						   REQ_OP_READ, GFP_NOIO, &sn->bs);
+
+		bio->bi_iter.bi_sector = P * sn->rs + ((sector_t)blk << 3);
+		while (n && bio->bi_vcnt < bio->bi_max_vecs &&
+		       len < (size_t)sn->piece << PAGE_SHIFT) {
+			unsigned int po = (pos + len) & ~PAGE_MASK;
+			unsigned int l = min_t(size_t, (size_t)n << 12,
+					       PAGE_SIZE - po);
+
+			__bio_add_page(bio, b->pages[(pos + len) >> PAGE_SHIFT],
+				       l, po);
+			len += l;
+			blk += l >> 12;
+			n -= l >> 12;
+		}
+		st = rk_phys_wait(sn, bio);
+		bio_put(bio);
+	}
+	return st;
+}
+
+/*
+ * The old row may have blocks on the lost list: read the others, zeroes for
+ * those (their bits in @lost).  Reading may be what gets a row checked and
+ * its blocks listed, or restored from a member that came back, so again until
+ * the list stays the same.  An error that is not a listed block's fails the
+ * write, as ever.
+ */
+static blk_status_t rk_cow_read_lost(struct raidkm_snap *sn,
+				     struct rk_rowbuf *b, u64 P,
+				     unsigned long *lost, unsigned int nblk)
+{
+	unsigned long *now = bitmap_zalloc(nblk, GFP_NOIO);
+	unsigned int s, e;
+	blk_status_t st;
+
+	if (!now)
+		return BLK_STS_RESOURCE;
+	raidkm_lost_blocks(sn->conf, P * sn->rs, nblk, lost);
+	for (;;) {
+		st = BLK_STS_OK;
+		for (s = find_first_zero_bit(lost, nblk); s < nblk && !st;
+		     s = find_next_zero_bit(lost, nblk, e)) {
+			e = find_next_bit(lost, nblk, s);
+			st = rk_row_read_blocks(sn, b, P, s, e - s);
+		}
+		raidkm_lost_blocks(sn->conf, P * sn->rs, nblk, now);
+		if (bitmap_equal(now, lost, nblk))
+			break;
+		bitmap_copy(lost, now, nblk);
+	}
+	bitmap_free(now);
+	if (st)
+		return st;
+	for_each_set_bit(s, lost, nblk) {
+		size_t pos = (size_t)s << 12;
+
+		memset(page_address(b->pages[pos >> PAGE_SHIFT]) +
+		       (pos & ~PAGE_MASK), 0, 4096);
+	}
+	return BLK_STS_OK;
+}
+
 /* a partial write to a shared row: read the old row, merge, write it whole */
 static void rk_cow_fn(struct work_struct *work)
 {
@@ -331,12 +412,16 @@ static void rk_cow_fn(struct work_struct *work)
 	struct bio *bi = c->bio;
 	u64 L = c->L, oldP, newP;
 	sector_t off = bi->bi_iter.bi_sector - L * sn->rs;
+	unsigned int nblk = sn->rs >> 3, noio;
+	unsigned long *lost = NULL;
 	struct rk_rowbuf *b;
 	blk_status_t st;
 
 	spin_lock_irq(&sn->lock);
 	oldP = rk_sn_origin(sn, L);
 	newP = rk_alloc_row(sn);
+	if (newP != U64_MAX)
+		c->op.newP = newP;	/* raidkm_snap_origin_sector() */
 	spin_unlock_irq(&sn->lock);
 	if (newP == U64_MAX) {
 		rk_snap_cow_finish(sn, c, BLK_STS_NOSPC, false);
@@ -344,15 +429,48 @@ static void rk_cow_fn(struct work_struct *work)
 	}
 	/* from the pool: waits for a buffer rather than fail the write */
 	b = mempool_alloc(sn->buf_pool, GFP_NOIO);
+	noio = memalloc_noio_save();
 	st = rk_row_io(sn, REQ_OP_READ, b, oldP);
+	if (unlikely(st) && sn->conf->lost) {
+		/* the snapshot keeps the old row, unreadable blocks and all;
+		 * the copy has the same ones, but for those written now */
+		lost = bitmap_zalloc(nblk, GFP_NOIO);
+		if (lost)
+			st = rk_cow_read_lost(sn, b, oldP, lost, nblk);
+	}
 	if (!st) {
 		rk_merge(b, bi, (size_t)off << 9);
+		if (lost) {
+			unsigned int s = DIV_ROUND_UP((unsigned int)off, 8);
+			unsigned int e = (off + bio_sectors(bi)) >> 3;
+
+			if (e > s)
+				bitmap_clear(lost, s, e - s);
+		}
 		st = rk_row_io(sn, REQ_OP_WRITE, b, newP);
 		/* in more than one bio when the row is over one: each made
 		 * the row N, together they wrote all of it */
 		if (!st)
 			raidkm_rowmap_note_row_written(sn->conf, newP);
 	}
+	/* on disk before the record that makes newP the origin's */
+	if (!st && lost && !bitmap_empty(lost, nblk)) {
+		if (raidkm_lost_carry(sn->conf, newP * sn->rs, nblk, lost)) {
+			raidkm_rowmap_note_discard(sn->conf, newP, newP + 1);
+			/* another save may have taken some of them along */
+			if (raidkm_lost_row_freed(sn->conf, newP) &&
+			    raidkm_lost_save(sn->conf))
+				c->op.keep = true;	/* not to be used again */
+			st = BLK_STS_IOERR;
+		} else {
+			atomic64_add(bitmap_weight(lost, nblk), &sn->cow_lost);
+		}
+	}
+	bitmap_free(lost);
+	if (!st)
+		raidkm_stash_map_copy(sn->conf, oldP, newP,
+				      bi->bi_opf & REQ_META);
+	memalloc_noio_restore(noio);
 	mempool_free(b, sn->buf_pool);
 	atomic64_inc(&sn->cow_partial);
 	c->op.type = RK_OP_REDIRECT;
@@ -384,7 +502,7 @@ static void rk_cow_fn(struct work_struct *work)
  * A row with a COW in flight waits for it, as a write does.
  */
 static int rk_snap_discard(struct r5conf *conf, struct raidkm_snap *sn,
-			   struct bio **bip)
+			   struct bio **bip, sector_t *osec)
 {
 	struct bio *bi = *bip;
 	sector_t s = bi->bi_iter.bi_sector, e = bio_end_sector(bi);
@@ -477,6 +595,7 @@ split:
 		return RK_SNAP_DONE;
 	}
 	atomic64_add(n, &sn->disc_rows);
+	*osec = L * sn->rs;
 	bi->bi_iter.bi_sector = P * sn->rs;
 	bio_set_flag(bi, BIO_REMAPPED);
 	return RK_SNAP_GO;
@@ -529,8 +648,16 @@ static bool rk_snap_unsettled(struct raidkm_snap *sn, struct bio *bi)
  * Runs inside md_handle_request(), i.e. with active_io held: nsnaps only
  * changes with the array suspended, so it is stable here, and nothing here
  * may wait (a create/destroy's suspend waits for us).
+ *
+ * The row found holds only as long as active_io does.  A caller that puts the
+ * bio aside and sends it again later (the lost list's checks, the
+ * metadata-row map) must undo the remap first (raidkm_snap_unmap): by then a
+ * new snapshot may share the row, and the write would change it.  *osec: the
+ * origin sector to go back to, or MaxSector: the bio stays as it is (not
+ * remapped here, or a COW's whole-row write: a create or destroy waits for
+ * the COW, and its new row is nobody else's).
  */
-int raidkm_snap_map_bio(struct r5conf *conf, struct bio **bip)
+int raidkm_snap_map_bio(struct r5conf *conf, struct bio **bip, sector_t *osec)
 {
 	struct raidkm_snap *sn = conf->snap;
 	struct bio *bi = *bip;
@@ -541,12 +668,13 @@ int raidkm_snap_map_bio(struct r5conf *conf, struct bio **bip)
 	unsigned int i;
 	bool whole;
 
+	*osec = MaxSector;
 	if (bio_flagged(bi, BIO_REMAPPED) || !bio_sectors(bi))
 		return RK_SNAP_GO;
 	if (op_is_write(bio_op(bi)) && rk_snap_unsettled(sn, bi))
 		return RK_SNAP_DONE;
 	if (bio_op(bi) == REQ_OP_DISCARD)
-		return rk_snap_discard(conf, sn, bip);
+		return rk_snap_discard(conf, sn, bip, osec);
 	L = div64_u64(s, sn->rs);
 	if (L >= sn->O) {
 		pr_err_ratelimited("md/raid:%s: snap: bio %llu+%u past the origin\n",
@@ -624,6 +752,8 @@ int raidkm_snap_map_bio(struct r5conf *conf, struct bio **bip)
 	c = &sn->cow[i];
 	c->bio = bi;
 	c->L = L;
+	c->op.newP = U32_MAX;		/* none yet */
+	c->op.keep = false;
 	bio_list_init(&c->waiters);
 	hash_add(sn->busy, &c->node, L);
 	atomic_inc(&sn->cows);
@@ -644,11 +774,93 @@ int raidkm_snap_map_bio(struct r5conf *conf, struct bio **bip)
 	bi->bi_end_io = rk_cow_whole_endio;
 	bi->bi_private = c;
 	atomic64_inc(&sn->cow_whole);
-	P = newP;
+	bi->bi_iter.bi_sector = newP * sn->rs;
+	bio_set_flag(bi, BIO_REMAPPED);
+	return RK_SNAP_GO;
 remap:
+	*osec = s;
 	bi->bi_iter.bi_sector = P * sn->rs + off;
 	bio_set_flag(bi, BIO_REMAPPED);
 	return RK_SNAP_GO;
+}
+
+/* back to the origin sector raidkm_snap_map_bio() gave, before the bio is
+ * sent again: it looks its row up anew */
+void raidkm_snap_unmap(struct bio *bi, sector_t osec)
+{
+	if (osec == MaxSector || snap_test_no_unmap)
+		return;
+	bi->bi_iter.bi_sector = osec;
+	bio_clear_flag(bi, BIO_REMAPPED);
+}
+
+/*
+ * The same for a write whose origin sector was not kept: from the reverse
+ * map.  With active_io held since it was remapped, so the row still is the
+ * origin's alone.  A COW's writes stay as they are: a whole-row one, and
+ * rk_cow_fn's (to a row that is nobody's yet).
+ */
+void raidkm_snap_unmap_write(struct r5conf *conf, struct bio *bi)
+{
+	struct raidkm_snap *sn = conf->snap;
+	u16 owner;
+	u32 L;
+	u64 P;
+
+	if (!sn || !bio_flagged(bi, BIO_REMAPPED) ||
+	    bi->bi_end_io == rk_cow_whole_endio)
+		return;
+	P = div64_u64(bi->bi_iter.bi_sector, sn->rs);
+	rk_sn_rmap_get(sn, P, &owner, &L);
+	if (owner != RK_SN_OWN_ORIGIN)
+		return;
+	raidkm_snap_unmap(bi, L * sn->rs + bi->bi_iter.bi_sector - P * sn->rs);
+}
+
+/* where origin sector @s is now; *len: up to the end of its row; *to: where a
+ * COW in flight is moving it, or MaxSector (none, or no new row yet) */
+sector_t raidkm_snap_origin_sector(struct r5conf *conf, sector_t s,
+				   unsigned long long *len, sector_t *to)
+{
+	struct raidkm_snap *sn = conf->snap;
+	u64 L = div64_u64(s, sn->rs), P, off = s - L * sn->rs;
+	struct rk_snap_cow *c;
+	unsigned long flags;
+
+	*to = MaxSector;
+	*len = sn->rs - off;
+	spin_lock_irqsave(&sn->lock, flags);
+	P = rk_sn_origin(sn, L);
+	c = rk_busy_find(sn, L);
+	if (c && c->op.newP != U32_MAX)
+		*to = c->op.newP * sn->rs + off;
+	spin_unlock_irqrestore(&sn->lock, flags);
+	return P * sn->rs + off;
+}
+
+/*
+ * raidkm_lost_init(), the maps loaded and no I/O yet: a row neither the
+ * origin nor a snapshot holds may have been a COW's when the host crashed,
+ * half written.  It holds nothing: unwritten in the row map, so that its next
+ * use is a reconstruct-write whatever it holds, and nothing in it is lost.
+ */
+void raidkm_snap_lost_init(struct r5conf *conf)
+{
+	struct raidkm_snap *sn = conf->snap;
+	unsigned long P;
+
+	if (!sn)
+		return;
+	for (P = find_first_zero_bit(sn->used, sn->R); P < sn->R;
+	     P = find_next_zero_bit(sn->used, sn->R, P + 1)) {
+		raidkm_rowmap_note_discard(conf, P, P + 1);
+		/* on disk before the first write, not from a start that may
+		 * be refused yet */
+		if (raidkm_lost_row_freed(conf, P))
+			WRITE_ONCE(conf->lost->ro_pending, true);
+		if (!(P & 0xfff))
+			cond_resched();
+	}
 }
 
 /* ---- applying a journal op to the in-core state ---------------------------- */
@@ -665,6 +877,7 @@ void rk_snap_apply(struct raidkm_snap *sn, struct rk_snap_op *op, bool replay)
 	struct raidkm_snap_one *g, *older;
 	unsigned long flags, L;
 	u64 moved = 0, freed = 0;
+	bool listed = false;
 	u32 *leaf;
 	void *e;
 
@@ -721,18 +934,39 @@ void rk_snap_apply(struct raidkm_snap *sn, struct rk_snap_op *op, bool replay)
 				moved++;
 			} else {
 				rk_sn_rmap_set(sn, P, 0, RK_SN_OWN_FREE);
-				spin_lock_irqsave(&sn->lock, flags);
-				__clear_bit(P, sn->used);
-				spin_unlock_irqrestore(&sn->lock, flags);
 				/* replay: at its end, a later record may
 				 * use P again (rk_sn_replay) */
 				if (!replay)
 					raidkm_rowmap_note_discard(conf, P,
 								   P + 1);
+				if (raidkm_lost_row_freed(conf, P)) {
+					xa_set_mark(&g->exc, L, XA_MARK_0);
+					listed = true;
+				} else {
+					spin_lock_irqsave(&sn->lock, flags);
+					__clear_bit(P, sn->used);
+					spin_unlock_irqrestore(&sn->lock, flags);
+				}
 				atomic64_inc(&sn->freed);
 				freed++;
 			}
 			cond_resched();
+		}
+		/* rows with blocks on the lost list: free once the list on
+		 * disk is without them.  Not saved: they stay taken until
+		 * the next start (no replay comes here: the list is not
+		 * loaded yet) */
+		if (listed) {
+			unsigned int noio = memalloc_noio_save();
+			int err = raidkm_lost_save(conf);
+
+			memalloc_noio_restore(noio);
+			if (!err)
+				xa_for_each_marked(&g->exc, L, e, XA_MARK_0) {
+					spin_lock_irqsave(&sn->lock, flags);
+					__clear_bit(xa_to_value(e) - 1, sn->used);
+					spin_unlock_irqrestore(&sn->lock, flags);
+				}
 		}
 		/* g was the newest: the origin is now shared with the next
 		 * older one exactly where that one has no exception (after the
@@ -881,7 +1115,7 @@ static const struct block_device_operations rk_snap_fops = {
 /*
  * Each snapshot disk's own sysfs: /sys/block/mdXsN/rk_snap/{name,id,ctime,
  * attrs,exc}.  md/rk_snap's listing is one page, which a few snapshots
- * with a snapshot tool's attributes fill; these files are each small, so mdadm
+ * with lsnapshot's attributes fill; these files are each small, so mdadm
  * lists from them.  Copied under sn->lock, never sn->mutex: a destroy holds
  * that while del_gendisk() waits for these to return.
  */
@@ -1187,6 +1421,7 @@ void raidkm_snap_free(struct r5conf *conf)
 
 	if (!sn)
 		return;
+	raidkm_lost_snap_gone(conf, sn->unsettled);
 	conf->snap = NULL;
 	if (conf->mddev->gendisk)
 		conf->mddev->gendisk->flags &= ~GENHD_FL_NO_PART;
@@ -1233,7 +1468,7 @@ static bool rk_name_ok(const char *name)
 }
 
 /* key=value: key 1-32 of [a-z0-9_] and not one raidkm reports itself,
- * value of [A-Za-z0-9._:-] (a tool may hex-encode free text) */
+ * value of [A-Za-z0-9._:-] (lsnapshot hex-encodes its comment) */
 static int rk_kv_ok(const char *kv)
 {
 	static const char * const own[] = { "name", "id", "ctime", "dev", "exc" };
@@ -1405,7 +1640,7 @@ static int rk_snap_create(struct raidkm_snap *sn, const char *name, char *args)
 		kfree(g);
 		return err;
 	}
-	/* the filesystem's own consistent point: a journaling filesystem commits its journal,
+	/* the filesystem's own consistent point: ldiskfs commits its journal,
 	 * as dm suspend does it for LVM.  Not mounted: nothing to freeze. */
 	frozen = !bdev_freeze(rk_md_bdev(sn));
 	/* no COW in flight, none starts; then no origin bio in flight.  Not
@@ -1461,7 +1696,7 @@ static int rk_snap_destroy(struct raidkm_snap *sn, const char *name)
 		mutex_unlock(&sn->mutex);
 		return -ENOENT;
 	}
-	/* in use (mounted): a snapshot tool unmounts first, then destroys.  The
+	/* in use (mounted): lsnapshot unmounts first, then destroys.  The
 	 * check and 'dying' under the disk's open_mutex: no open slips in
 	 * between (rk_snap_open runs under it) */
 	if (g->disk) {
@@ -1597,7 +1832,7 @@ ssize_t raidkm_snap_show(struct mddev *mddev, char *page)
 			   "checkpoint %llu\njournal_tail %llu\njournal_head %llu\ncommits %lld\nrecords %lld\n"
 			   "checkpoints %lld\nreplayed %lld\nbroken %d\nsnapshots %d\ncow_slots %u\n"
 			   "origin_leaves %lld\norigin_map_bytes %llu\n"
-			   "discard_rows %lld\ndiscard_shared %lld\n",
+			   "discard_rows %lld\ndiscard_shared %lld\ncow_lost %lld\n",
 			   sn->O, sn->R - sn->O, sn->reserve_pct,
 			   sn->R - bitmap_weight(sn->used, sn->R),
 			   READ_ONCE(sn->redirected),
@@ -1617,7 +1852,8 @@ ssize_t raidkm_snap_show(struct mddev *mddev, char *page)
 			   (unsigned long long)(sn->ndir * sizeof(*sn->odir) +
 				atomic64_read(&sn->leaves) * RK_SN_LEAF * sizeof(u32)),
 			   atomic64_read(&sn->disc_rows),
-			   atomic64_read(&sn->disc_drop));
+			   atomic64_read(&sn->disc_drop),
+			   atomic64_read(&sn->cow_lost));
 	list_for_each_entry(g, &sn->snaps, list)
 		n += sysfs_emit_at(page, n,
 				   "snap name=%s id=%d ctime=%lld dev=/dev/%s exc=%llu%s%s\n",

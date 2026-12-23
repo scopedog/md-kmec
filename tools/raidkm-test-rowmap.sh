@@ -198,7 +198,7 @@ echo "    rows $ROWS, map pages $(rm_get pages)"
 [ "$(rm_get skipped_rows)" -ge "$ROWS" ] && pass "T1 initial resync skipped every row" || fail "T1 skipped_rows $(rm_get skipped_rows)"
 
 # T1b an array without --snapshots: every mdadm --snapshot op exits 22 (how
-# callers such as snapshot tools check support before they freeze anything)
+# callers such as lsnapshot check support before they freeze anything)
 if grep -qa -- "--checkpoint" "$MDADM"; then
 	bad=""
 	for op in "--list" "--list --export" "--exists x" "--create x" "--destroy x" "--checkpoint"; do

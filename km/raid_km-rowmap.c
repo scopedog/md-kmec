@@ -411,6 +411,14 @@ bool raidkm_rowmap_force_rcw(struct r5conf *conf, sector_t msect)
 	return row < rm->nrows && rk_rm_get(rm, row) != RK_RM_W;
 }
 
+/* device row @row is U: no live data, its parity means nothing */
+bool raidkm_rowmap_unwritten(struct r5conf *conf, u64 row)
+{
+	struct raidkm_rowmap *rm = conf->rowmap;
+
+	return rm && row < rm->nrows && rk_rm_get(rm, row) == RK_RM_U;
+}
+
 /*
  * A write was linked to @sh (sh->stripe_lock held).  If the stripe's map
  * page has a change not yet on disk, park the stripe on bitmap_list until
