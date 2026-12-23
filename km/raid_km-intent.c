@@ -54,12 +54,23 @@
  * writes "<uuid>=<dev>,<dev>,..." before it starts the array ("<uuid>=" drops
  * the entry).  The UUID is the superblock's set_uuid as 32 hex digits
  * (':' and '-' are ignored).  Reading lists the entries.
+ *
+ * An entry stays after the start, and after the array was stopped: a refused
+ * start may be tried again with mdadm --run, which sends the devices again
+ * only when mdadm.conf names them.  A new array in a full table takes the
+ * entry of the array that started the longest time ago (a running array does
+ * not need its entry), or, when none did, the one refused the longest time
+ * ago.  One whose start has not been tried yet is never taken: that array
+ * would start without its log.
  */
 #define RK_IL_CFGS	32
 static struct rk_il_cfg {
 	u8	uuid[16];
 	char	*devs;		/* kmalloc'ed; NULL = slot free */
+	u64	tried;		/* rk_il_cfg_clock at the last start; 0 = none since it was given */
+	bool	ran;		/* that start succeeded */
 } rk_il_cfg[RK_IL_CFGS];
+static u64 rk_il_cfg_clock;
 static DEFINE_MUTEX(rk_il_cfg_lock);
 
 static int rk_il_parse_uuid(const char *s, const char *end, u8 *uuid)
@@ -88,7 +99,7 @@ static int rk_il_cfg_set(const char *val, const struct kernel_param *kp)
 	const char *eq = strchr(val, '=');
 	u8 uuid[16];
 	char *devs;
-	int i, free = -1, ret;
+	int i, free = -1, old = -1, ret;
 
 	if (!eq || rk_il_parse_uuid(val, eq, uuid))
 		return -EINVAL;
@@ -105,18 +116,33 @@ static int rk_il_cfg_set(const char *val, const struct kernel_param *kp)
 			break;
 		if (free < 0 && !rk_il_cfg[i].devs)
 			free = i;
+		if (rk_il_cfg[i].devs && rk_il_cfg[i].tried &&
+		    (old < 0 || rk_il_cfg[i].ran > rk_il_cfg[old].ran ||
+		     (rk_il_cfg[i].ran == rk_il_cfg[old].ran &&
+		      rk_il_cfg[i].tried < rk_il_cfg[old].tried)))
+			old = i;
 	}
 	ret = 0;
 	if (i == RK_IL_CFGS) {
 		if (!devs[0])
 			goto out;		/* nothing to drop */
+		if (free < 0 && old >= 0) {
+			free = old;
+			if (!rk_il_cfg[old].ran)
+				pr_warn("raidkm: intent log: the devices given for array %16phN, whose start failed, are dropped for another array\n",
+					rk_il_cfg[old].uuid);
+		}
 		if (free < 0) {
+			pr_warn("raidkm: intent log: devices given for %d arrays still to start; \"<uuid>=\" to the intent_log parameter drops one\n",
+				RK_IL_CFGS);
 			ret = -ENOSPC;
 			goto out;
 		}
 		i = free;
 	}
 	memcpy(rk_il_cfg[i].uuid, uuid, 16);
+	rk_il_cfg[i].tried = 0;
+	rk_il_cfg[i].ran = false;
 	kfree(rk_il_cfg[i].devs);
 	rk_il_cfg[i].devs = NULL;
 	if (devs[0]) {
@@ -187,6 +213,23 @@ static char *rk_il_cfg_find(const u8 *uuid)
 		}
 	mutex_unlock(&rk_il_cfg_lock);
 	return devs;
+}
+
+/* a start of the array was tried (@ok: and succeeded): its entry may go to
+ * another array from now on */
+void raidkm_il_start_done(struct mddev *mddev, bool ok)
+{
+	int i;
+
+	mutex_lock(&rk_il_cfg_lock);
+	for (i = 0; i < RK_IL_CFGS; i++)
+		if (rk_il_cfg[i].devs &&
+		    !memcmp(rk_il_cfg[i].uuid, mddev->uuid, 16)) {
+			rk_il_cfg[i].tried = ++rk_il_cfg_clock;
+			rk_il_cfg[i].ran = ok;
+			break;
+		}
+	mutex_unlock(&rk_il_cfg_lock);
 }
 
 static unsigned int il_flush_ms = 50;

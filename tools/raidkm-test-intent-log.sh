@@ -23,6 +23,9 @@
 #       starts on the others.
 #   I8. m=3, crashed the same way: two members missing without the log is
 #       refused, with it two and three missing start, 0 wrong blocks.
+#   I13. the kernel's table of log devices (32 arrays) full: a new array takes
+#       the entry of one that started before, a refused one's last, one still
+#       to start never; a running array does not need its own.
 #   I9. every member and log device fails under writes (a host that lost every
 #       path): the writes fail and the array stops, nothing waits.
 #   I12. --lost-list=stash (every partial write recorded) with the log, a
@@ -501,6 +504,75 @@ if sudo "$MDADM" --assemble $MD --run --intent-log=$LOGS $MEMS >/dev/null 2>&1 &
 	rk_pass "I5: the foreign device left out, the log runs on the other 2"
 else
 	rk_fail "I5: $(sudo dmesg | grep -E 'intent' | tail -2 | tr '\n' ' ')"
+fi
+sudo "$MDADM" --stop $MD >/dev/null 2>&1
+
+echo "== I13: more arrays than the kernel keeps log devices for (32)"
+it_drop_cfg
+sudo "$MDADM" --zero-superblock $MEMS >/dev/null 2>&1
+cfg() { echo "$1" | sudo tee $P/intent_log >/dev/null 2>&1; }
+cfg_has() { sudo grep -q "^$1=" $P/intent_log; }
+cfg_n() { sudo cat $P/intent_log | wc -l; }
+fake() { printf '%032x' "$1"; }
+it_new() {	# a new array on the same members; UN = its UUID
+	sudo "$MDADM" --stop $MD >/dev/null 2>&1
+	sudo "$MDADM" --zero-superblock $MEMS >/dev/null 2>&1
+	rk_dmesg_clear
+	it_create --lost-list=stash-meta --intent-log=$LOGS || return 1
+	UN=$(sudo "$MDADM" --detail $MD | awk '/UUID/{print $3}' | tr -d :)
+	sudo dmesg | grep -q 'intent log 0x[0-9a-f]* on 3 of 3 devices'
+}
+if it_new; then
+	# A: started, stopped, then a start that is refused (3 of 10 missing)
+	ua=$UN
+	sudo "$MDADM" --stop $MD >/dev/null 2>&1
+	sudo "$MDADM" --assemble $MD --run --force --intent-log=$LOGS $(echo $MEMS | cut -d' ' -f1-7) >/dev/null 2>&1 &&
+		rk_fail "I13: setup: started with 3 of 10 members missing at m=2"
+	# A2: refused by md itself, after raidkm took it (no bitmap superblock)
+	it_new; ua2=$UN
+	sudo "$MDADM" --stop $MD >/dev/null 2>&1
+	bo=$(sudo "$MDADM" --examine ${MEMS%% *} | awk '/Internal Bitmap/{n += $4} /Super Offset/{n += $4} END{print n}')
+	for d in $MEMS; do sudo dd if=/dev/zero of=$d bs=512 seek=$bo count=8 oflag=direct status=none; done
+	rk_dmesg_clear
+	if sudo "$MDADM" --assemble $MD --run --force --intent-log=$LOGS $MEMS >/dev/null 2>&1 ||
+	   ! sudo dmesg | grep -q 'intent log 0x[0-9a-f]* on 3 of 3 devices'; then
+		rk_fail "I13: setup: not refused after the log was up: $(sudo dmesg | tail -1)"
+	fi
+	# 29 arrays still to start, and B, started: the table is full
+	for i in $(seq 29); do cfg "$(fake $i)=/dev/none$i"; done
+	it_new; ub=$UN
+	if [ "$(cfg_n)" = 32 ] && cfg_has $ua && cfg_has $ub && it_new &&
+	   [ "$(cfg_n)" = 32 ] && cfg_has $UN && ! cfg_has $ub && cfg_has $ua && cfg_has $ua2; then
+		rk_pass "I13: table full: a new array has its log, in the place of one that started, not of those refused before it"
+	else
+		rk_fail "I13: table full, $(cfg_n) entries: $(sudo dmesg | grep intent | tail -1)"
+	fi
+	# the running array's entry goes next, then the refused ones' (with a
+	# message), then none: only arrays still to start are left
+	if cfg "$(fake 30)=/dev/none30" && ! cfg_has $UN && cfg_has $ua && cfg_has $ua2 &&
+	   cfg "$(fake 31)=/dev/none31" && ! cfg_has $ua && cfg_has $ua2 &&
+	   cfg "$(fake 32)=/dev/none32" && ! cfg_has $ua2 &&
+	   sudo dmesg | grep -q "given for array $ua, whose start failed, are dropped" &&
+	   sudo dmesg | grep -q "given for array $ua2, whose start failed, are dropped"; then
+		rk_pass "I13: refused arrays' devices (by raidkm, by md) go last, and the kernel log says so"
+	else
+		rk_fail "I13: refused array: $(sudo cat $P/intent_log | tr '\n' ' ')"
+	fi
+	if ! cfg "$(fake 33)=/dev/none33" && cfg "$(fake 5)=/dev/other5" &&
+	   [ "$(sudo grep -c '=/dev/none' $P/intent_log)" = 31 ] &&
+	   sudo grep -q "^$(fake 5)=/dev/other5\$" $P/intent_log; then
+		rk_pass "I13: the devices of an array still to start are never dropped for another's"
+	else
+		rk_fail "I13: entries: $(sudo cat $P/intent_log | tr '\n' ' ')"
+	fi
+	if sudo dd if=/dev/urandom of=$MD bs=1M count=4 oflag=direct conv=nocreat status=none &&
+	   sudo "$MDADM" --stop $MD >/dev/null 2>&1; then
+		rk_pass "I13: a running array works on without its entry"
+	else
+		rk_fail "I13: writes or stop after the entry went"
+	fi
+else
+	rk_fail "I13: create"
 fi
 sudo "$MDADM" --stop $MD >/dev/null 2>&1
 it_drop_cfg

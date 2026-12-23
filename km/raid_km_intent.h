@@ -8,12 +8,14 @@
 #ifndef _RAID_KM_INTENT_H
 #define _RAID_KM_INTENT_H
 
+struct mddev;
 struct r5conf;
 struct stripe_head;
 struct rk_il;
 
 int raidkm_il_init(struct r5conf *conf);
 void raidkm_il_free(struct r5conf *conf);
+void raidkm_il_start_done(struct mddev *mddev, bool ok);
 u64 raidkm_il_note(struct r5conf *conf, sector_t sector, unsigned int sectors);
 void raidkm_il_wait(struct r5conf *conf, u64 seq);
 bool raidkm_il_dead(struct r5conf *conf);

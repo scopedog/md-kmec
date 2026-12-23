@@ -15517,7 +15517,7 @@ static void raidkm_row_rb_pace(struct mddev *mddev, sector_t did,
  * is NEGATIVE.  status_resync() reads that as "more in flight than the cursor
  * has covered" and prints the start-of-sync position, and a pacer that sleeps
  * right there spends nearly all of its time in that state: /proc/mdstat read
- * position 1 in 14 of 16 and 16 of 16 samples on a user's paced runs.  Here the
+ * position 1 in 14 of 16 and 16 of 16 samples of paced runs.  Here the
  * previous step is fully accounted, so the position is the true cursor.
  */
 static void raidkm_row_rb_pace_wait(struct mddev *mddev)
@@ -15569,7 +15569,7 @@ static void raidkm_row_rb_pace_wait(struct mddev *mddev)
  * NVMe against 36-40 ms under a 4 KiB random write at 100k IOPS), so the share
  * of the device the rebuild wins follows the number of rows in flight.
  */
-/* rows in flight.  16, not 8: on a user's array it rebuilt a third faster under
+/* rows in flight.  16, not 8: NVMe-oF flash rebuilt a third faster under
  * a sequential read (899 / 912 against 655-709 MB/s) at no cost to the read,
  * and the stripe-cache rule in raidkm_row_rb_set_get() bounds what it holds */
 #define RK_ROW_REBUILD_WORKERS	16
@@ -30589,6 +30589,16 @@ abort:
 	return ret ?: -EIO;
 }
 
+static int raidkm_run(struct mddev *mddev)
+{
+	int ret = raid5_run(mddev);
+
+	/* md may still refuse the array (its bitmap): raidkm_start says when
+	 * it has started */
+	raidkm_il_start_done(mddev, false);
+	return ret;
+}
+
 static void raid5_free(struct mddev *mddev, void *priv)
 {
 	struct r5conf *conf = priv;
@@ -32586,6 +32596,16 @@ static int raid5_start(struct mddev *mddev)
 	return ret;
 }
 
+/* md's last step of a start: nothing refuses the array any more */
+static int raidkm_start(struct mddev *mddev)
+{
+	int ret = raid5_start(mddev);
+
+	if (!ret)
+		raidkm_il_start_done(mddev, true);
+	return ret;
+}
+
 /*
  * This is only used for dm-raid456, caller already frozen sync_thread, hence
  * if rehsape is still in progress, io that is waiting for reshape can never be
@@ -32626,8 +32646,8 @@ static struct md_personality raid_km_personality =
 #ifdef RAIDKM_MD_COUNTS_BITMAP
 	.bitmap_sector	= raidkm_bitmap_sector,
 #endif
-	.run		= raid5_run,
-	.start		= raid5_start,
+	.run		= raidkm_run,
+	.start		= raidkm_start,
 	.free		= raid5_free,
 	.status		= raid5_status,
 	.error_handler	= raid5_error,

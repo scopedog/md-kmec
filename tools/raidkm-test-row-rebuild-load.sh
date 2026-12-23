@@ -1,7 +1,7 @@
 #!/bin/bash
 # raidkm-test-row-rebuild-load.sh — row rebuild under a degraded-read load.
 #
-# A user's runs rebuilt a spare while fio read the degraded array
+# Field runs rebuilt a spare while fio read the degraded array
 # sequentially, and ~80% of the rebuild reached the spare as 4 KiB stripe-path
 # writes with rebuild_declined almost unchanged.  The row rebuild allocated its
 # chunk-sized buffers per band; a band that could not get them returned no
