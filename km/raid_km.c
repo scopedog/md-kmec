@@ -26163,12 +26163,49 @@ static void rk_unit_save(struct mddev *mddev, struct r5conf *conf,
 	md_update_sb(mddev, 1);
 }
 
+/*
+ * md looks for sync work after each resume, and after much else: raid5d sets
+ * MD_RECOVERY_RUNNING, and md_start_sync clears it from a work item when
+ * there is none.  In between no sync runs (sync_action reads idle), yet the
+ * unit may not change (rk_stripe_size_check).  True while that is so, or
+ * about to be.  Not with a declustered population or copy-back armed: raid5d
+ * asks md for it again and again, and the unit stays until it is done.
+ */
+static bool rk_sync_looking(struct mddev *mddev)
+{
+	struct r5conf *conf;
+	bool armed;
+
+	if (rcu_access_pointer(mddev->sync_thread))
+		return false;		/* a sync, or one not reaped yet */
+	spin_lock(&mddev->lock);
+	conf = mddev->private;
+	armed = conf && conf->dcl && READ_ONCE(conf->reb_pop) >= 0;
+	spin_unlock(&mddev->lock);
+	return !armed && (test_bit(MD_RECOVERY_RUNNING, &mddev->recovery) ||
+			  test_bit(MD_RECOVERY_NEEDED, &mddev->recovery));
+}
+
+/*
+ * Let that end, no later than @end: md wakes nobody a personality can wait
+ * with.  Not with the array suspended or the reconfig mutex held: md needs
+ * both for it.
+ */
+static int rk_sync_look_wait(struct mddev *mddev, unsigned long end)
+{
+	while (rk_sync_looking(mddev) && time_before(jiffies, end))
+		if (msleep_interruptible(1))
+			return -EINTR;
+	return 0;
+}
+
 static ssize_t
 raid5_store_stripe_size(struct mddev  *mddev, const char *page, size_t len)
 {
 	struct r5conf *conf;
 	struct rk_unit_why w;
-	unsigned long new;
+	unsigned long new, end;
+	bool again;
 	int err;
 
 	if (len >= PAGE_SIZE)
@@ -26180,6 +26217,12 @@ raid5_store_stripe_size(struct mddev  *mddev, const char *page, size_t len)
 	if (raid5_tunable_is(mddev, R5T_STRIPE_SIZE, new))
 		return len;
 
+	end = jiffies + HZ;
+retry:
+	again = false;
+	err = rk_sync_look_wait(mddev, end);
+	if (err)
+		return err;
 	err = mddev_suspend_and_lock(mddev);
 	if (err)
 		return err;
@@ -26193,6 +26236,10 @@ raid5_store_stripe_size(struct mddev  *mddev, const char *page, size_t len)
 	if (new != conf->stripe_size) {
 		err = rk_stripe_size_check(mddev, conf, new, &w);
 		if (err) {
+			/* md began to look once the wait was over */
+			again = err == -EBUSY && !w.why &&
+				rk_sync_looking(mddev) &&
+				time_before(jiffies, end);
 			rk_stripe_size_say(mddev, new, &w);
 			goto out_unlock;
 		}
@@ -26205,6 +26252,8 @@ raid5_store_stripe_size(struct mddev  *mddev, const char *page, size_t len)
 
 out_unlock:
 	mddev_unlock_and_resume(mddev);
+	if (again)
+		goto retry;
 	return err ?: len;
 }
 

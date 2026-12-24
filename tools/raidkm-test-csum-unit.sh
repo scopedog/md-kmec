@@ -65,10 +65,20 @@ load() {
 }
 mark() { MK="csum-unit $$.$(date +%s%N)"; echo "$MK" > /dev/kmsg; }
 mm() { dmesg | sed -n "/$MK/,\$p" | grep -c "native csum mismatch"; }
-unit() {	# unit <bytes>: set the stripe unit, after any resync
+# unit <bytes>: set the stripe unit, after any resync.  A driver up to
+# 2026-12-23 refuses the write (EBUSY) while md looks for sync work, for some
+# ms after the last one, with sync_action idle: try again for 2-3 s (a newer
+# one waits up to 1 s in each write)
+unit() {
+	local end
 	idle
-	echo "$1" > $SYS/stripe_size 2>/dev/null
-	[ "$(cat $SYS/stripe_size)" = "$1" ]
+	end=$((SECONDS + 3))
+	while :; do
+		echo "$1" > $SYS/stripe_size 2>/dev/null
+		[ "$(cat $SYS/stripe_size)" = "$1" ] && return 0
+		[ $SECONDS -ge $end ] && return 1
+		sleep 0.05
+	done
 }
 asm() {
 	$MDADM --stop $MD >/dev/null 2>&1

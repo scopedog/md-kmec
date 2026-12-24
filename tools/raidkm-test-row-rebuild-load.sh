@@ -337,15 +337,18 @@ run_pace_cost() {
 	local pknob="/sys/block/$MDNAME/md/rk_row_rebuild_pace"
 	echo 16 > "/sys/block/$MDNAME/md/rk_row_rebuild_workers"
 	rk_write "$DATAMB" || { rk_fail "$tag: write"; return; }
-	echo 2000000 > "/sys/block/$MDNAME/md/sync_speed_min"
-	echo 2000000 > "/sys/block/$MDNAME/md/sync_speed_max"
+	# md's own limits out of reach too: they would slow both rounds alike
+	echo 20000000 > "/sys/block/$MDNAME/md/sync_speed_min"
+	echo 20000000 > "/sys/block/$MDNAME/md/sync_speed_max"
 	fio --name=fg --filename="$MD" --rw=read --bs=1M --direct=1 --ioengine=libaio \
 		--iodepth=8 --numjobs=2 --size="${DATAMB}M" --time_based --runtime=3600 \
 		>/dev/null 2>&1 &
 	FIOPID=$!
 	sleep 2
 	for i in 0 1 2 3; do		# round 0 warms the target up, uncounted
-		for pace in 0 2000000; do
+		# 20 GB/s: 2 GB/s was within reach of a fast host (128 MiB in
+		# 71 ms, start included; the cap alone asks for 65)
+		for pace in 0 20000000; do
 			echo "$pace" > "$pknob"
 			rk_fail_disks "$victim"; rk_remove_disks "$victim"
 			sudo dd if=/dev/zero of="$victim" bs=1M count=4 status=none 2>/dev/null
