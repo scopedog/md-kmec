@@ -12,6 +12,11 @@
 #   F2. the objects: parent FID, and the bytes of the *file*.
 #   F3. a free block, a preallocated one and a metadata one are told apart.
 #   F4. nothing listed: it says so and names nothing.
+#   The metadata block is one of an inode table.  mkfs may leave out the marks
+#   by which debugfs skips tables not in use (Lustre's e2fsprogs do so); it
+#   then gives up there.  So F1-F4 run with and without the marks.
+#   F6. a block of the inode table in use is lost: the files whose inode is in
+#       another one are still named, and a warning tells about the rest.
 #   F5. with --snapshots, two snapshots and files changed after each: F1 for
 #       the array and for each snapshot (--snapshot); again after a checkpoint
 #       and the newer snapshot's destroy.
@@ -109,6 +114,17 @@ elif cmd == "stale":		# <picks> <img dir> <data offset> <a metadata block, bytes
 elif cmd == "meta":		# <a..b blocks of an inode table> <bs>: one on the missing member
     a, b, bs = map(int, sys.argv[2:])
     print(next((x for x in range((a * bs + 4095) // 4096 * 4096, (b + 1) * bs - 4095, 4096) if where(x // 512)[0] == MISS), 0))
+elif cmd == "hide":		# <picks> <a..b blocks of the first inode table> <md>: 256-byte inodes, 4 KiB blocks
+    pick = json.load(open(sys.argv[2])); a, b = map(int, sys.argv[3:5])
+    for x in range(a + 2, b + 1):
+        if where(x * 8)[0] != MISS: continue
+        ino = (x - a) * 16 + 1
+        out = subprocess.run(["debugfs", "-R", "ncheck " + " ".join(map(str, range(ino, ino + 16))), sys.argv[5]], capture_output=True, text=True).stdout
+        hidden = {l.split("/")[-1] for l in out.splitlines() if "/many/" in l}; near = [n for n in pick if n in hidden]
+        if near or not hidden: break
+    far = [n for n in sorted(pick) if n not in hidden][::5][:150]
+    json.dump({n: pick[n] for n in near + far}, open(sys.argv[2], "w"))
+    print(x * 4096, ino, sum(len(pick[n]) for n in near), len(hidden), " ".join("/many/" + n for n in far))
 elif cmd == "change":		# <mount> <seed>: after a snapshot
     m = sys.argv[2]; r = random.Random(int(sys.argv[3]))
     for i in range(12):
@@ -178,8 +194,8 @@ elif cmd == "check":		# <mount> <tool> <md> <picks>, or <mount> <tool> <md> - [a
 EOP
 }
 
-lf_round() {	# <fs block size>
-	local t="[$1]" i off v
+lf_round() {	# <fs block size> <mkfs -O>
+	local t="[$1 $2]" i off v
 	lf_mktree 100M
 	lf_attach "$LF_DIR/live"
 	if ! sudo "$MDADM" --create $MD --level=raidkm --parity-count=2 --layout=rotating --raid-devices=$N \
@@ -188,7 +204,7 @@ lf_round() {	# <fs block size>
 	fi
 	rk_wait_idle
 	echo 600 | sudo tee /sys/block/$MDN/md/safe_mode_delay >/dev/null
-	sudo mkfs.ext4 -q -F -b "$1" -E lazy_itable_init=0 $MD && sudo mount $MD "$MNT" || { rk_fail "$t mkfs or mount"; return; }
+	sudo mkfs.ext4 -q -F -b "$1" -O "$2" -E lazy_itable_init=0 $MD && sudo mount $MD "$MNT" || { rk_fail "$t mkfs or mount"; return; }
 	v=$(sudo "$HERE/raidkm-lost-files.py" $MD 2>&1)
 	[ "$v" = "$MD: 0 block(s) of 4 KiB on the lost list" ] && rk_pass "F4 $t: nothing listed: $v" || rk_fail "F4 $t: nothing listed: $v"
 	lf_py make "$MNT"; sync
@@ -213,6 +229,44 @@ lf_round() {	# <fs block size>
 		[ "$r" = ok ] && rk_pass "$c $t: $i" || rk_fail "$c $t: $r $i"
 	done < <(lf_py check "$MNT" "$HERE/raidkm-lost-files.py" $MD "$LF_DIR/picks" 2>&1)
 	if [ -n "${LF_SHOW:-}" ]; then sudo "$HERE/raidkm-lost-files.py" $MD; fi
+}
+
+lf_itable() {	# F6: many small files, one 4 KiB block of their inodes lost
+	local off v ino blk want got near hidden
+	lf_mktree 100M
+	lf_attach "$LF_DIR/live"
+	if ! sudo "$MDADM" --create $MD --level=raidkm --parity-count=2 --layout=rotating --raid-devices=$N \
+		--chunk=64 --bitmap=internal --lost-list --run "${L[@]}" >"$LF_DIR/create.log" 2>&1; then
+		rk_fail "F6 create: $(tail -1 "$LF_DIR/create.log")"; return
+	fi
+	rk_wait_idle
+	echo 600 | sudo tee /sys/block/$MDN/md/safe_mode_delay >/dev/null
+	sudo mkfs.ext4 -q -F -b 4096 -I 256 -E lazy_itable_init=0 $MD && sudo mount $MD "$MNT" || { rk_fail "F6 mkfs or mount"; return; }
+	sudo mkdir "$MNT/many"
+	sudo python3 -c 'import os, sys
+for i in range(3000):
+    with open("%s/many/f%04d" % (sys.argv[1], i), "wb") as f: f.write(os.urandom(16384))' "$MNT"
+	lf_py pick "$MNT" "$LF_DIR/picks"
+	sudo umount "$MNT"
+	# lose a table block on the missing member, past the root's and /many's,
+	# whose files have data there too; blocks of 150 other files with it
+	v=$(sudo dumpe2fs $MD 2>/dev/null | sed -nE 's/.*Inode table at ([0-9]+)-([0-9]+).*/\1 \2/p' | head -1)
+	read -r blk ino near hidden want < <(lf_py hide "$LF_DIR/picks" $v $MD)
+	sudo cp --sparse=always "$LF_DIR"/live/m* "$LF_DIR/img/"
+	off=$(sudo "$MDADM" --examine "${L[0]}" | awk '/Data Offset/{print $4}')
+	lf_teardown
+	lf_py stale "$LF_DIR/picks" "$LF_DIR/img" "$off" "$blk"
+	lf_attach "$LF_DIR/img"
+	unset "L[$MISS]"
+	sudo "$MDADM" --assemble --run $MD "${L[@]}" >/dev/null 2>&1
+	sudo dd if=$MD of=/dev/null bs=1M iflag=direct conv=noerror status=none 2>/dev/null
+	rk_wait_idle
+	got=$(sudo "$HERE/raidkm-lost-files.py" --json $MD 2>&1 | python3 -c 'import json, sys
+r = json.load(sys.stdin); n = sorted(f["paths"][0] for f in r["files"] if f.get("paths") and f["bytes"])
+print(len(r["metadata"]) - 1, any("1 block(s) of the inode tables" in w for w in r["warnings"]), " ".join(n))' 2>&1)
+	[ "$near" -gt 0 ] && [ "$got" = "$near True $want" ] &&
+		rk_pass "F6: block of inodes $ino-$((ino + 15)) lost: $(wc -w <<<"$want") other files named, $near blocks of its $hidden files not, with a warning" ||
+		rk_fail "F6: block of inodes $ino-$((ino + 15)) lost: want $near True ${want:0:200} got ${got:0:300}"
 }
 
 lf_same() {	# <what>: the array and each snapshot that is there
@@ -271,8 +325,11 @@ rk_mask_md_udev
 command -v python3 >/dev/null 2>&1 || rk_skip "python3 not installed"
 command -v debugfs >/dev/null 2>&1 || rk_skip "debugfs (e2fsprogs) not installed"
 rk_dmesg_clear
-lf_round 4096
-lf_round 1024
+lf_round 4096 metadata_csum
+lf_round 4096 ^metadata_csum,^uninit_bg
+lf_round 1024 metadata_csum
+lf_round 1024 ^metadata_csum,^uninit_bg
+lf_itable
 lf_snaps
 lf_teardown
 rk_dmesg_window_close

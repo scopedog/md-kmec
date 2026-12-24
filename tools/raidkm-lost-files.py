@@ -19,6 +19,10 @@ ldiskfs filesystem on the array:
   - free space, or space allocated and never written: nothing is lost;
   - the filesystem's own metadata: run e2fsck.
 
+One unreadable block in an inode table stops debugfs' search for the owners.
+The tool then reads the inode tables itself, around such blocks; a file whose
+own inode is lost has no name then, and a warning says so.
+
 Read only: the list comes from the members' reserve (md/rk_lost_list shows
 one page of it), the filesystem is read with debugfs.  It may be mounted: a
 file being changed right now may then show as it was a moment ago.  Finding
@@ -29,8 +33,10 @@ says how many listed blocks only snapshots still hold; --snapshot NAME answers
 for what that snapshot reads.
 """
 import argparse
+import bisect
 import collections
 import json
+import mmap
 import os
 import re
 import struct
@@ -46,6 +52,7 @@ LMAC_STRIPE_INFO, LMAC_COMP_INFO = 0x10, 0x20
 # ---- the filesystem -----------------------------------------------------------
 class Fs:
     def __init__(self, dev, offset):
+        self.path, self.offset, self.scan, self.lost_inodes, self.unowned = dev, offset, None, 0, False
         self.dev = dev + ("?offset=%d" % offset if offset else "")
         out = self.run(["show_super_stats -h"])
         bs = re.search(r"^Block size:\s+(\d+)", out, re.M)
@@ -54,28 +61,44 @@ class Fs:
         self.bs = int(bs.group(1))
         self.nblocks = int(re.search(r"^Block count:\s+(\d+)", out, re.M).group(1))
 
-    def run(self, cmds):
+    def run(self, cmds, *opts):
         with tempfile.NamedTemporaryFile("w", suffix=".dbg") as f:
             f.write("\n".join(cmds) + "\n")
             f.flush()
-            p = subprocess.run(["debugfs", "-f", f.name, self.dev], capture_output=True,
-                               text=True, errors="replace", env=dict(os.environ, DEBUGFS_PAGER="cat", LC_ALL="C"))
+            return self.debugfs(*opts, "-f", f.name)
+
+    def debugfs(self, *args):
+        p = subprocess.run(["debugfs", *args, self.dev], capture_output=True,
+                           text=True, errors="replace", env=dict(os.environ, DEBUGFS_PAGER="cat", LC_ALL="C"))
         self.err = p.stderr
         return p.stdout
+
+    def check(self, cmd, nums):
+        """icheck or ncheck.  Not from a file: debugfs cuts its lines at 8 KiB;
+        one argument may be 128 KiB.  Each call reads every inode."""
+        out = err = ""
+        for i in range(0, len(nums), 8000):
+            out += self.debugfs("-R", " ".join([cmd] + [str(n) for n in nums[i:i + 8000]]))
+            err += self.err
+        self.err = err
+        return out
 
     def owners(self, blocks):
         """block -> inode, "free" or "metadata" """
         own = {}
-        for i in range(0, len(blocks), 2000):
-            part = blocks[i:i + 2000]
-            out = self.run(["icheck " + " ".join(map(str, part))] + ["testb %d" % b for b in part])
-            for l in out.splitlines():
-                m = re.match(r"^(\d+)\t(\d+)$", l)
-                if m:
-                    own[int(m.group(1))] = int(m.group(2))
-                m = re.match(r"^Block (\d+) (marked|not) in use", l)
-                if m and not isinstance(own.get(int(m.group(1))), int):
-                    own[int(m.group(1))] = "metadata" if m.group(2) == "marked" else "free"
+        for l in self.run(["testb %d" % b for b in blocks]).splitlines():
+            m = re.match(r"^Block (\d+) (marked|not) in use", l)
+            if m:
+                own[int(m.group(1))] = "metadata" if m.group(2) == "marked" else "free"
+        for l in self.check("icheck", blocks).splitlines():
+            m = re.match(r"^(\d+)\t(\d+)$", l)
+            if m:
+                own[int(m.group(1))] = int(m.group(2))
+        if "inode scan" in self.err:
+            self.scan = Scan(self)
+        if self.scan:
+            self.unowned = True		# maybe: a block of a file whose inode is lost
+            own.update(self.scan.owners(blocks))	# free ones too: after a crash the bitmap may be wrong
         return own
 
     def inode(self, ino):
@@ -83,11 +106,165 @@ class Fs:
 
     def paths(self, inos):
         res = {}
-        if inos:
-            for l in self.run(["ncheck " + " ".join(map(str, inos))]).splitlines():
+        if inos and not self.scan:
+            for l in self.check("ncheck", inos).splitlines():
                 m = re.match(r"^(\d+)\t/*(/.+)$", l)	# "//name" in the root
                 if m:
                     res.setdefault(int(m.group(1)), m.group(2))
+            if "inode scan" in self.err:	# icheck ends once it has all its answers
+                self.scan = Scan(self)
+                self.scan.owners(())
+        return self.scan.paths(set(inos)) if inos and self.scan else res
+
+
+class Scan:
+    """icheck and ncheck without debugfs, which stops at the first block of an
+    inode table it cannot read: this one goes on behind it"""
+    def __init__(self, fs):
+        self.fs, self.bs = fs, fs.bs
+        self.fd = os.open(fs.path, os.O_RDONLY)
+        self.direct, self.buf = os.open(fs.path, os.O_RDONLY | os.O_DIRECT), mmap.mmap(-1, 4096 + -(-self.bs // 4096) * 4096)
+        out = fs.run(["show_super_stats"])
+        num = lambda k, d=0: int((re.search(r"^%s:\s+(\d+)" % k, out, re.M) or [0, d])[1])
+        self.isize, self.per = num("Inode size", 128), num("Inodes per group")
+        self.groups = [(int(g), int(t), int(u or 0)) for g, t, u in re.findall(
+            r"^ Group +(\d+): .*?inode table at (\d+)(?:(?!^ Group ).)*?free inodes?,(?:(?!^ Group ).)*?used director(?:y|ies)"
+            r"(?:, (\d+) unused inodes?)?", out, re.M | re.S)]
+        first, per = num("First block"), num("Blocks per group")
+        if not self.per or not per or len(self.groups) != -(-(fs.nblocks - first) // per):
+            die("cannot read the group descriptors of %s" % fs.dev)
+        self.bad, self.dirs, self.inline = 0, [], []	# blocks of inode tables that cannot be read
+
+    def read(self, block, n=1):
+        try:
+            b = os.pread(self.fd, n * self.bs, self.fs.offset + block * self.bs)
+            return b if len(b) == n * self.bs else None
+        except OSError:
+            if n > 1:
+                return None
+        # the page cache fails the whole folio: ask for the 4 KiB it is in alone
+        at = self.fs.offset + block * self.bs
+        skip = at % 4096
+        try:
+            with memoryview(self.buf) as v:
+                if os.preadv(self.direct, [v[:-(-(skip + self.bs) // 4096) * 4096]], at - skip) >= skip + self.bs:
+                    return self.buf[skip:skip + self.bs]
+        except OSError:
+            pass
+        return None
+
+    def once(self, block, seen):
+        """a block of an inode's map; a damaged one may point back at itself"""
+        if block in seen:
+            return None
+        seen.add(block)
+        return self.read(block)
+
+    def inodes(self):
+        """(number, the inode) of each one in use that can be read"""
+        self.bad = 0
+        for g, table, unused in self.groups:
+            left = -(-(self.per - unused) * self.isize // self.bs)
+            for at in range(0, left, 64):
+                n = min(64, left - at)
+                b = self.read(table + at, n)
+                part = [(at, b)] if b else [(at + i, self.read(table + at + i)) for i in range(n)]
+                for a, b in part:
+                    if b is None:
+                        self.bad += 1
+                        continue
+                    first = g * self.per + a * self.bs // self.isize + 1
+                    for o in range(0, len(b), self.isize):
+                        if b[o:o + 2] != b"\0\0" and b[o + 26:o + 28] != b"\0\0":	# i_mode, i_links_count
+                            yield first + o // self.isize, b[o:o + 128]
+
+    def extents(self, i):
+        """[(first block, how many, data?)] an inode has; not data: its map, an xattr"""
+        mode, flags = struct.unpack_from("<H", i)[0], struct.unpack_from("<I", i, 32)[0]
+        out, seen = [], set()
+        acl = struct.unpack_from("<I", i, 104)[0] | struct.unpack_from("<H", i, 118)[0] << 32
+        if acl:
+            out.append((acl, 1, False))
+        if mode >> 12 not in (4, 8, 10) or flags & 0x10000000:	# directory, file, symlink; inline data
+            return out
+        if flags & 0x80000:
+            todo = [(i[40:100], 5)]		# a node, how deep it may still be
+            while todo:
+                b, most = todo.pop()
+                magic, n, _, depth = struct.unpack_from("<HHHH", b)
+                if magic != 0xf30a or 12 + 12 * n > len(b) or depth > most:
+                    continue
+                for e in range(12, 12 + 12 * n, 12):
+                    if depth:
+                        lo, hi = struct.unpack_from("<IH", b, e + 4)
+                        out.append((lo | hi << 32, 1, False))
+                        b2 = self.once(lo | hi << 32, seen)
+                        if b2:
+                            todo.append((b2, depth - 1))
+                    else:
+                        ln, hi, lo = struct.unpack_from("<HHI", b, e + 4)
+                        out.append((lo | hi << 32, ln - 32768 if ln > 32768 else ln, True))
+        elif mode >> 12 != 10 or struct.unpack_from("<I", i, 28)[0] > (self.bs // 512 if acl else 0):
+            ptr = struct.unpack_from("<15I", i, 40)
+            todo = [(p, 0) for p in ptr[:12]] + [(p, d + 1) for d, p in enumerate(ptr[12:])]
+            while todo:
+                p, d = todo.pop()
+                if p:
+                    out.append((p, 1, not d))
+                    b = self.once(p, seen) if d else None
+                    if b:
+                        todo += [(q, d - 1) for q in struct.unpack("<%dI" % (self.bs // 4), b)]
+        return out
+
+    def owners(self, blocks):
+        blocks, own = sorted(blocks), {}
+        self.dirs, self.inline = [], []
+        for ino, i in self.inodes():
+            ex = self.extents(i)
+            for p, n, _ in ex:
+                for k in range(bisect.bisect_left(blocks, p), bisect.bisect_left(blocks, p + n)):
+                    own[blocks[k]] = ino
+            if i[1] >> 4 == 4:
+                self.dirs.append((ino, [(p, n) for p, n, data in ex if data]))
+                if i[35] & 0x10:		# its entries are in the inode
+                    self.inline.append(ino)
+        self.fs.lost_inodes = self.bad
+        return own
+
+    def paths(self, want):
+        up = {}				# inode -> (its directory, name)
+        dirs, d = {d for d, _ in self.dirs}, None
+        for l in self.fs.run(["ls -p <%d>" % d for d in self.inline]).splitlines() if self.inline else ():
+            m = re.match(r"^debugfs: +ls -p <(\d+)>", l)
+            if m:
+                d = int(m.group(1))
+            m = re.match(r"^/(\d+)/\d+/\d*/\d*/([^/]+)/", l)
+            if m and m.group(2) not in (".", "..") and (int(m.group(1)) in want or int(m.group(1)) in dirs):
+                up.setdefault(int(m.group(1)), (d, m.group(2)))
+        for d, ex in self.dirs:
+            for p, n in ex:
+                for b in filter(None, (self.read(p + k) for k in range(n))):
+                    o = 0
+                    while o + 8 <= self.bs:
+                        ino, ln, nl = struct.unpack_from("<IHB", b, o)
+                        ln = ln if ln not in (0, 65535) else self.bs
+                        name = b[o + 8:o + 8 + nl]
+                        if (ino in want or ino in dirs) and name not in (b".", b"..", b""):
+                            up.setdefault(ino, (d, name.decode(errors="replace")))
+                        if ln < 8:
+                            break
+                        o += ln
+        res = {}
+        for ino in want:
+            path, x, seen = "", ino, set()
+            while x in up and x not in seen:
+                seen.add(x)
+                x, name = up[x]
+                path = "/" + name + path
+            if path and x == 2:
+                res[ino] = path
+            elif ino == 2:
+                res[ino] = "/"
         return res
 
 
@@ -95,8 +272,10 @@ class Inode:
     def __init__(self, fs, ino):
         self.ino, self.map, self.other = ino, [], []
         with tempfile.TemporaryDirectory() as d:
-            out = fs.run(["stat <%d>" % ino] + ["ea_get -f %s/%s <%d> trusted.%s" % (d, x, ino, x)
-                                               for x in ("fid", "lma")])
+            cmds = ["stat <%d>" % ino] + ["ea_get -f %s/%s <%d> trusted.%s" % (d, x, ino, x) for x in ("fid", "lma")]
+            out = fs.run(cmds)
+            if "Type: " not in out:		# next to a lost block: not through the page cache
+                out = fs.run(cmds, "-D")
             self.ea = {}
             for x in ("fid", "lma"):
                 try:
@@ -284,6 +463,9 @@ def main():
                         f["paths"] = fid2path(o.client_mount, lu["fid"])
             res["files"].append(f)
         p = fs.paths([f["inode"] for f in res["files"] if "fid" not in f.get("lustre", {})])
+        if fs.lost_inodes:
+            warn.append("%d block(s) of the inode tables cannot be read: files whose inode is there are not named%s"
+                        % (fs.lost_inodes, ", their blocks count as metadata" if fs.unowned else ""))
         for f in res["files"]:
             if f["inode"] in p:
                 f["paths"] = [p[f["inode"]]]
