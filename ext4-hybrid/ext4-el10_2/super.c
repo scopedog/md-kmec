@@ -1304,6 +1304,7 @@ static void ext4_put_super(struct super_block *sb)
 	ext4_es_unregister_shrinker(sbi);
 	timer_shutdown_sync(&sbi->s_err_report);
 	ext4_release_system_zone(sb);
+	ext4_hyb_umount(sb);
 	ext4_mb_release(sb);
 	ext4_ext_release(sb);
 
@@ -7426,9 +7427,14 @@ static int __init ext4_init_fs(void)
 	/* Build-time check for flags consistency */
 	ext4_check_flag_values();
 
-	err = ext4_init_es();
+	err = ext4_hyb_init();
 	if (err)
 		return err;
+	err = ext4_init_es();
+	if (err) {
+		ext4_hyb_exit();
+		return err;
+	}
 
 	err = ext4_init_pending();
 	if (err)
@@ -7488,6 +7494,7 @@ out6:
 	ext4_exit_pending();
 out7:
 	ext4_exit_es();
+	ext4_hyb_exit();
 
 	return err;
 }
@@ -7498,6 +7505,7 @@ static void __exit ext4_exit_fs(void)
 	unregister_as_ext2();
 	unregister_as_ext3();
 	unregister_filesystem(&ext4_fs_type);
+	ext4_hyb_exit();
 	ext4_fc_destroy_dentry_cache();
 	destroy_inodecache();
 	ext4_exit_mballoc();

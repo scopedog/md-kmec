@@ -1604,6 +1604,7 @@ struct ext4_sb_info {
 
 	/* tunables */
 	unsigned long s_stripe;
+	bool s_hyb_told;		/* hybrid prototype: has said why it is not used */
 	unsigned int s_mb_max_linear_groups;
 	unsigned int s_mb_stream_request;
 	unsigned int s_mb_max_to_scan;
@@ -2956,6 +2957,38 @@ extern void ext4_mb_release(struct super_block *);
 extern ext4_fsblk_t ext4_mb_new_blocks(handle_t *,
 				struct ext4_allocation_request *, int *);
 extern void ext4_discard_preallocations(struct inode *);
+extern u32 ext4_mb_take_stripes(struct super_block *sb, ext4_fsblk_t from, int nd,
+				int unit, int min, ext4_fsblk_t *row);
+extern unsigned int ext4_mb_take_blocks(struct super_block *sb, ext4_fsblk_t from,
+					unsigned int len, bool part, ext4_fsblk_t *block);
+extern atomic64_t ext4_mb_taken;	/* blocks taken and neither used nor given back */
+extern rwlock_t ext4_mb_use_lock;
+extern void ext4_mb_unreserve(struct super_block *sb, ext4_fsblk_t block, unsigned int len);
+extern int ext4_mb_use_reserved(handle_t *handle, struct inode *inode,
+				ext4_fsblk_t block, unsigned int len);
+extern void ext4_mb_unpin(struct super_block *sb);
+#define HYB_GROUP_PINNED_BIT	16	/* bb_state: the buddy pages stay */
+extern void ext4_mb_free_committed(struct super_block *sb, struct list_head *list);
+/* hybrid.c */
+struct iomap_ops;
+struct iomap_dio_ops;
+extern unsigned int hyb_meta_groups;
+extern int hyb_test_err;
+extern int ext4_hyb_init(void);
+extern void ext4_hyb_exit(void);
+extern void ext4_hyb_umount(struct super_block *sb);
+extern bool ext4_hyb_defer_free(struct super_block *sb, struct list_head *list);
+extern s64 ext4_hyb_taken(struct super_block *sb);
+extern void ext4_hyb_exact(struct super_block *sb, s64 *free, s64 *dirty);
+extern void ext4_hyb_give_back(struct super_block *sb);
+extern void ext4_hyb_wait_free(struct super_block *sb, long timeout);
+extern bool ext4_hyb_wants(struct kiocb *iocb, struct iov_iter *from);
+extern void ext4_hyb_size_wait(struct inode *inode);
+extern bool hyb_share;
+extern ssize_t ext4_hyb_write(struct kiocb *iocb, struct iov_iter *from);
+extern ssize_t ext4_hyb_dio_rw(struct kiocb *iocb, struct iov_iter *iter,
+			       const struct iomap_ops *ops, const struct iomap_dio_ops *dops,
+			       unsigned int flags);
 extern int __init ext4_init_mballoc(void);
 extern void ext4_exit_mballoc(void);
 extern ext4_group_t ext4_mb_prefetch(struct super_block *sb,
@@ -3868,6 +3901,7 @@ static inline void ext4_clear_io_unwritten_flag(ext4_io_end_t *io_end)
 
 extern const struct iomap_ops ext4_iomap_ops;
 extern const struct iomap_ops ext4_iomap_overwrite_ops;
+extern bool ext4_hyb_in_dio(struct iomap *iomap);
 extern const struct iomap_ops ext4_iomap_report_ops;
 
 static inline int ext4_buffer_uptodate(struct buffer_head *bh)

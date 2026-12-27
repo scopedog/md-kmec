@@ -91,7 +91,7 @@ static ssize_t ext4_dio_read_iter(struct kiocb *iocb, struct iov_iter *to)
 		return generic_file_read_iter(iocb, to);
 	}
 
-	ret = iomap_dio_rw(iocb, to, &ext4_iomap_ops, NULL, 0, NULL, 0);
+	ret = ext4_hyb_dio_rw(iocb, to, &ext4_iomap_ops, NULL, 0);
 	inode_unlock_shared(inode);
 
 	file_accessed(iocb->ki_filp);
@@ -220,23 +220,32 @@ static bool ext4_overwrite_io(struct inode *inode,
 	struct ext4_map_blocks map;
 	unsigned int blkbits = inode->i_blkbits;
 	int err, blklen;
+	bool first;
 
 	if (pos + len > i_size_read(inode))
 		return false;
 
-	map.m_lblk = pos >> blkbits;
-	map.m_len = EXT4_MAX_BLOCKS(len, pos, blkbits);
-	blklen = map.m_len;
-
-	err = ext4_map_blocks(NULL, inode, &map, 0);
-	if (err != blklen)
-		return false;
 	/*
-	 * 'err==len' means that all of the blocks have been preallocated,
-	 * regardless of whether they have been initialized or not. We need to
-	 * check m_flags to distinguish the unwritten extents.
+	 * hybrid prototype: a range moved in pieces is many extents; all of them written
+	 * (or all preallocated) is an overwrite too, and is done under the shared lock.
 	 */
-	*unwritten = !(map.m_flags & EXT4_MAP_MAPPED);
+	map.m_lblk = pos >> blkbits;
+	blklen = EXT4_MAX_BLOCKS(len, pos, blkbits);
+	for (first = true; blklen; first = false) {
+		bool uw;
+
+		map.m_len = blklen;
+		map.m_flags = 0;
+		err = ext4_map_blocks(NULL, inode, &map, 0);
+		if (err <= 0)
+			return false;
+		uw = !(map.m_flags & EXT4_MAP_MAPPED);
+		if (!first && uw != *unwritten)
+			return false;
+		*unwritten = uw;
+		map.m_lblk += err;
+		blklen -= err;
+	}
 	return true;
 }
 
@@ -292,6 +301,7 @@ static ssize_t ext4_buffered_write_iter(struct kiocb *iocb,
 		return -EOPNOTSUPP;
 
 	inode_lock(inode);
+	ext4_hyb_size_wait(inode);
 	ret = ext4_write_checks(iocb, from);
 	if (ret <= 0)
 		goto out;
@@ -423,10 +433,14 @@ static const struct iomap_dio_ops ext4_dio_write_ops = {
  *   also release exclusive i_rwsem lock.
  *
  * - Otherwise we will switch to exclusive i_rwsem lock.
+ *
+ * - hyb (hybrid prototype): new data and extending writes are fine under the shared
+ *   lock: ext4_hyb_write() maps whole blocks and updates the size in one transaction,
+ *   under i_data_sem, when the data is on disk.
  */
 static ssize_t ext4_dio_write_checks(struct kiocb *iocb, struct iov_iter *from,
 				     bool *ilock_shared, bool *extend,
-				     bool *unwritten, int *dio_flags)
+				     bool *unwritten, int *dio_flags, bool hyb)
 {
 	struct file *file = iocb->ki_filp;
 	struct inode *inode = file_inode(file);
@@ -436,6 +450,11 @@ static ssize_t ext4_dio_write_checks(struct kiocb *iocb, struct iov_iter *from,
 	bool overwrite, unaligned_io;
 
 restart:
+	/* before O_APPEND gets its position from the size, and before *extend */
+	if (!*ilock_shared && !(iocb->ki_flags & IOCB_NOWAIT) &&
+	    ((iocb->ki_flags & IOCB_APPEND) ||
+	     iocb->ki_pos + iov_iter_count(from) > i_size_read(inode)))
+		ext4_hyb_size_wait(inode);
 	ret = ext4_generic_write_checks(iocb, from);
 	if (ret <= 0)
 		goto out;
@@ -444,8 +463,14 @@ restart:
 	count = ret;
 
 	unaligned_io = ext4_unaligned_io(inode, from, offset);
-	*extend = ext4_extending_io(inode, offset, count);
-	overwrite = ext4_overwrite_io(inode, offset, count, unwritten);
+	*extend = !hyb && ext4_extending_io(inode, offset, count);
+	overwrite = hyb || ext4_overwrite_io(inode, offset, count, unwritten);
+	/* benchmarks: whole new blocks under the shared lock, as a Lustre server writes them */
+	if (!overwrite && READ_ONCE(hyb_share) && !*extend && !unaligned_io &&
+	    IS_ALIGNED(count, inode->i_sb->s_blocksize)) {
+		overwrite = true;
+		*unwritten = true;	/* so ext4_iomap_ops, which allocates */
+	}
 
 	/*
 	 * Determine whether we need to upgrade to an exclusive lock. This is
@@ -512,13 +537,14 @@ static ssize_t ext4_dio_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	bool extend = false, unwritten = false;
 	bool ilock_shared = true;
 	int dio_flags = 0;
+	bool hyb = ext4_hyb_wants(iocb, from);
 
 	/*
 	 * Quick check here without any i_rwsem lock to see if it is extending
 	 * IO. A more reliable check is done in ext4_dio_write_checks() with
 	 * proper locking in place.
 	 */
-	if (offset + count > i_size_read(inode))
+	if (offset + count > i_size_read(inode) && !hyb)
 		ilock_shared = false;
 
 	if (iocb->ki_flags & IOCB_NOWAIT) {
@@ -554,13 +580,22 @@ static ssize_t ext4_dio_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	 */
 	ext4_clear_inode_state(inode, EXT4_STATE_MAY_INLINE_DATA);
 
+again:
 	ret = ext4_dio_write_checks(iocb, from, &ilock_shared, &extend,
-				    &unwritten, &dio_flags);
+				    &unwritten, &dio_flags, hyb);
 	if (ret <= 0)
 		return ret;
 
 	offset = iocb->ki_pos;
 	count = ret;
+
+	if (hyb) {
+		ret = ext4_hyb_write(iocb, from);
+		if (ret)
+			goto out;
+		hyb = false;		/* not for us: the usual way, with the lock that needs */
+		goto again;
+	}
 
 	if (extend) {
 		handle = ext4_journal_start(inode, EXT4_HT_INODE, 2);
@@ -577,8 +612,7 @@ static ssize_t ext4_dio_write_iter(struct kiocb *iocb, struct iov_iter *from)
 
 	if (ilock_shared && !unwritten)
 		iomap_ops = &ext4_iomap_overwrite_ops;
-	ret = iomap_dio_rw(iocb, from, iomap_ops, &ext4_dio_write_ops,
-			   dio_flags, NULL, 0);
+	ret = ext4_hyb_dio_rw(iocb, from, iomap_ops, &ext4_dio_write_ops, dio_flags);
 	if (ret == -ENOTBLK)
 		ret = 0;
 	if (extend) {

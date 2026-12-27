@@ -615,6 +615,8 @@ int ext4_ind_migrate(struct inode *inode)
 	if (ext4_has_feature_bigalloc(inode->i_sb))
 		return -EOPNOTSUPP;
 
+	inode_dio_wait(inode);		/* hybrid prototype: a direct overwrite may change extents */
+
 	/*
 	 * In order to get correct extent info, force all delayed allocation
 	 * blocks to be allocated, otherwise delayed allocation blocks may not

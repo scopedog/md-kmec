@@ -3677,6 +3677,9 @@ out:
 	return ret;
 }
 
+/* hybrid prototype: no waiting for space here, see hyb_dio(); not a flag of iomap */
+#define EXT4_IOMAP_NO_RETRY	(1U << 31)
+
 static int ext4_iomap_alloc(struct inode *inode, struct ext4_map_blocks *map,
 			    unsigned int flags)
 {
@@ -3760,7 +3763,8 @@ retry:
 		ret = -ENOTBLK;
 
 	ext4_journal_stop(handle);
-	if (ret == -ENOSPC && ext4_should_retry_alloc(inode->i_sb, &retries))
+	if (ret == -ENOSPC && !(flags & EXT4_IOMAP_NO_RETRY) &&
+	    ext4_should_retry_alloc(inode->i_sb, &retries))
 		goto retry;
 
 	/*
@@ -3825,7 +3829,10 @@ static int ext4_iomap_begin(struct inode *inode, loff_t offset, loff_t length,
 			}
 			map.m_len = orig_mlen;
 		}
+		if ((flags & IOMAP_DIRECT) && ext4_hyb_in_dio(iomap))
+			flags |= EXT4_IOMAP_NO_RETRY;
 		ret = ext4_iomap_alloc(inode, &map, flags);
+		flags &= ~EXT4_IOMAP_NO_RETRY;
 	} else {
 		/*
 		 * This can be called for overwrites path from
@@ -3972,6 +3979,7 @@ static bool ext4_dirty_folio(struct address_space *mapping, struct folio *folio)
 static int ext4_iomap_swap_activate(struct swap_info_struct *sis,
 				    struct file *file, sector_t *span)
 {
+	inode_dio_wait(file_inode(file));	/* hybrid prototype: a direct overwrite may change extents */
 	return iomap_swapfile_activate(sis, file, span,
 				       &ext4_iomap_report_ops);
 }
@@ -5863,6 +5871,8 @@ int ext4_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 		}
 	}
 
+	if (attr->ia_valid & ATTR_SIZE)
+		ext4_hyb_size_wait(inode);
 	if (attr->ia_valid & ATTR_SIZE) {
 		handle_t *handle;
 		loff_t oldsize = inode->i_size;

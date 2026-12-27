@@ -620,12 +620,20 @@ ext4_read_block_bitmap(struct super_block *sb, ext4_group_t block_group)
 static int ext4_has_free_clusters(struct ext4_sb_info *sbi,
 				  s64 nclusters, unsigned int flags)
 {
-	s64 free_clusters, dirty_clusters, rsv, resv_clusters;
+	s64 free_clusters, dirty_clusters, rsv, resv_clusters, taken;
 	struct percpu_counter *fcc = &sbi->s_freeclusters_counter;
 	struct percpu_counter *dcc = &sbi->s_dirtyclusters_counter;
 
+	/*
+	 * What hybrid.c has taken is counted as free, but not to be had.  Read first: a block that
+	 * is used just now is then subtracted twice, not never, see ext4_mb_use_reserved(), and the
+	 * exact count below puts it right.  A claim and a take may miss each other: hyb_switch()
+	 * looks again, a disk write later, and steps back.
+	 */
+	taken = ext4_hyb_taken(sbi->s_sb);
+	smp_rmb();
 	free_clusters  = percpu_counter_read_positive(fcc);
-	dirty_clusters = percpu_counter_read_positive(dcc);
+	dirty_clusters = percpu_counter_read_positive(dcc) + taken;
 	resv_clusters = atomic64_read(&sbi->s_resv_clusters);
 
 	/*
@@ -637,8 +645,7 @@ static int ext4_has_free_clusters(struct ext4_sb_info *sbi,
 
 	if (free_clusters - (nclusters + rsv + dirty_clusters) <
 					EXT4_FREECLUSTERS_WATERMARK) {
-		free_clusters  = percpu_counter_sum_positive(fcc);
-		dirty_clusters = percpu_counter_sum_positive(dcc);
+		ext4_hyb_exact(sbi->s_sb, &free_clusters, &dirty_clusters);
 	}
 	/* Check whether we have space after accounting for current
 	 * dirty clusters & root reserved clusters.
@@ -697,6 +704,7 @@ int ext4_should_retry_alloc(struct super_block *sb, int *retries)
 		percpu_counter_inc(&sbi->s_sra_exceeded_retry_limit);
 		return 0;
 	}
+	ext4_hyb_give_back(sb);
 
 	/*
 	 * if there's no indication that blocks are about to be freed it's
@@ -718,6 +726,7 @@ int ext4_should_retry_alloc(struct super_block *sb, int *retries)
 	 */
 	ext4_debug("%s: retrying operation after ENOSPC\n", sb->s_id);
 	(void) jbd2_journal_force_commit_nested(sbi->s_journal);
+	ext4_hyb_wait_free(sb, HZ);
 	return 1;
 }
 
@@ -744,8 +753,13 @@ ext4_fsblk_t ext4_new_meta_blocks(handle_t *handle, struct inode *inode,
 	/* Fill with neighbour allocated blocks */
 	ar.inode = inode;
 	ar.goal = goal;
+	if (hyb_meta_groups)	/* extent blocks: on the first groups (a mirror) */
+		ar.goal = ext4_group_first_block_no(inode->i_sb,
+				get_random_u32_below(hyb_meta_groups));
 	ar.len = count ? *count : 1;
 	ar.flags = flags;
+	if (hyb_meta_groups)
+		ar.flags |= EXT4_MB_HINT_TRY_GOAL;
 
 	ret = ext4_mb_new_blocks(handle, &ar, errp);
 	if (count)

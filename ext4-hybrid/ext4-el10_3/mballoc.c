@@ -12,6 +12,7 @@
 #include "ext4_jbd2.h"
 #include "mballoc.h"
 #include <linux/log2.h>
+#include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/nospec.h>
@@ -2410,6 +2411,8 @@ int ext4_mb_find_by_goal(struct ext4_allocation_context *ac,
 		return -EFSCORRUPTED;
 	if (!(ac->ac_flags & (EXT4_MB_HINT_TRY_GOAL | EXT4_MB_HINT_GOAL_ONLY)))
 		return 0;
+	if (group < hyb_meta_groups && (ac->ac_flags & EXT4_MB_HINT_DATA))
+		return 0;
 	if (grp->bb_free == 0)
 		return 0;
 
@@ -2680,6 +2683,9 @@ static bool ext4_mb_good_group(struct ext4_allocation_context *ac,
 	BUG_ON(cr < CR_POWER2_ALIGNED || cr >= EXT4_MB_NUM_CRS);
 
 	if (unlikely(!grp || EXT4_MB_GRP_BBITMAP_CORRUPT(grp)))
+		return false;
+	if (group < hyb_meta_groups && (ac->ac_flags & EXT4_MB_HINT_DATA) &&
+	    ac->ac_criteria < CR_ANY_FREE)	/* data only when nothing else is left */
 		return false;
 
 	free = grp->bb_free;
@@ -3989,26 +3995,33 @@ static void ext4_free_data_in_buddy(struct super_block *sb,
  */
 void ext4_process_freed_data(struct super_block *sb, tid_t commit_tid)
 {
-	struct ext4_sb_info *sbi = EXT4_SB(sb);
-	struct ext4_free_data *entry, *tmp;
+	struct list_head *s_freed_head = &EXT4_SB(sb)->s_freed_data_list[commit_tid & 1];
 	LIST_HEAD(freed_data_list);
-	struct list_head *s_freed_head = &sbi->s_freed_data_list[commit_tid & 1];
-	bool wake;
 
 	list_replace_init(s_freed_head, &freed_data_list);
+	/* hybrid prototype: direct I/O that found these blocks before may be in flight */
+	if (!ext4_hyb_defer_free(sb, &freed_data_list))
+		ext4_mb_free_committed(sb, &freed_data_list);
+}
 
-	list_for_each_entry(entry, &freed_data_list, efd_list)
+void ext4_mb_free_committed(struct super_block *sb, struct list_head *list)
+{
+	struct ext4_sb_info *sbi = EXT4_SB(sb);
+	struct ext4_free_data *entry, *tmp;
+	bool wake;
+
+	list_for_each_entry(entry, list, efd_list)
 		ext4_free_data_in_buddy(sb, entry);
 
 	if (test_opt(sb, DISCARD)) {
 		spin_lock(&sbi->s_md_lock);
 		wake = list_empty(&sbi->s_discard_list);
-		list_splice_tail(&freed_data_list, &sbi->s_discard_list);
+		list_splice_tail(list, &sbi->s_discard_list);
 		spin_unlock(&sbi->s_md_lock);
 		if (wake)
 			queue_work(system_unbound_wq, &sbi->s_discard_work);
 	} else {
-		list_for_each_entry_safe(entry, tmp, &freed_data_list, efd_list)
+		list_for_each_entry_safe(entry, tmp, list, efd_list)
 			kmem_cache_free(ext4_free_data_cachep, entry);
 	}
 }
@@ -6246,7 +6259,12 @@ ext4_fsblk_t ext4_mb_new_blocks(handle_t *handle,
 			return 0;
 		}
 		reserv_clstrs = ar->len;
-		if (ar->flags & EXT4_MB_USE_ROOT_BLOCKS) {
+		/*
+		 * hybrid prototype: a tree block for extents that are being switched must not fail
+		 * half way, the old ones are gone: a few blocks over the quota at most.
+		 */
+		if ((ar->flags & EXT4_MB_USE_ROOT_BLOCKS) ||
+		    ((ar->flags & EXT4_MB_USE_RESERVED) && !(ar->flags & EXT4_MB_HINT_DATA))) {
 			dquot_alloc_block_nofail(ar->inode,
 						 EXT4_C2B(sbi, ar->len));
 		} else {
@@ -7163,3 +7181,218 @@ out_unload:
 #ifdef CONFIG_EXT4_KUNIT_TESTS
 #include "mballoc-test.c"
 #endif
+
+atomic64_t ext4_mb_taken;
+/* read: blocks go from taken to used, two counters; write: both are read, and none is half way */
+DEFINE_RWLOCK(ext4_mb_use_lock);
+
+/* the reservation is in these pages only: dropping the caches must not lose it */
+static void hyb_pin(struct ext4_group_info *grp, struct ext4_buddy *e4b)
+{
+	if (!test_and_set_bit(HYB_GROUP_PINNED_BIT, &grp->bb_state)) {
+		folio_get(e4b->bd_buddy_folio);
+		folio_get(e4b->bd_bitmap_folio);
+	}
+}
+
+/*
+ * hybrid prototype: the first row (<nd> chunks of 32 blocks, a multiple of that from
+ * block 0) at or after <from>, around the end, with at least <min> free stripes (the
+ * same block of every chunk free; whole units of <unit> only).  All its free stripes
+ * are taken, in core only: nobody else gets them, a crash or an unmount gives them
+ * back, and ext4_mb_use_reserved() makes a part real.  Returns them as a mask, 0 = none.
+ */
+u32 ext4_mb_take_stripes(struct super_block *sb, ext4_fsblk_t from, int nd, int unit,
+			 int min, ext4_fsblk_t *row)
+{
+	ext4_group_t ng = ext4_get_groups_count(sb), g, i;
+	int rowb = nd * 32, c, o, l;
+	ext4_grpblk_t off;
+
+	if (from >= ext4_blocks_count(EXT4_SB(sb)->s_es))
+		from = 0;
+	ext4_get_group_no_and_offset(sb, from, &g, &off);
+	for (i = 0; i <= ng; i++, g = g + 1 < ng ? g + 1 : 0, off = 0) {
+		struct ext4_group_info *grp = ext4_get_group_info(sb, g);
+		ext4_fsblk_t first = ext4_group_first_block_no(sb, g);
+		ext4_grpblk_t max = EXT4_CLUSTERS_PER_GROUP(sb), s;
+		struct ext4_buddy e4b;
+		u32 mask = 0;
+
+		cond_resched();
+		if (!grp || g < hyb_meta_groups || EXT4_MB_GRP_BBITMAP_CORRUPT(grp) ||
+		    (!EXT4_MB_GRP_NEED_INIT(grp) && grp->bb_free < nd * max(min, unit)))
+			continue;
+		if (g == ng - 1)	/* not more than a group: a resize may just have added some */
+			max = min_t(ext4_fsblk_t, max, ext4_blocks_count(EXT4_SB(sb)->s_es) - first);
+		if (ext4_mb_load_buddy(sb, g, &e4b))
+			continue;
+		ext4_lock_group(sb, g);
+		if (unlikely(EXT4_MB_GRP_BBITMAP_CORRUPT(grp)))
+			max = 0;	/* the load has just found that out */
+		for (s = roundup(off, rowb); s + rowb <= max; s += rowb) {
+			const __le32 *w = (__le32 *)e4b.bd_bitmap + s / 32;
+			u32 used = 0;
+
+			for (c = 0; c < nd && used != ~0U; c++)
+				used |= le32_to_cpu(w[c]);
+			mask = ~used;
+			if (unit > 1 && mask)
+				for (o = 0; o < 32; o += unit)
+					if ((mask >> o & GENMASK(unit - 1, 0)) != GENMASK(unit - 1, 0))
+						mask &= ~(u32)(GENMASK(unit - 1, 0) << o);
+			if (!first && !s)
+				mask = 0;	/* block 0 means none */
+			/* no row with metadata in it, whatever the bitmap says of the rest */
+			if (mask && hweight32(mask) >= min &&
+			    ext4_sb_block_valid(sb, NULL, first + s, rowb))
+				break;
+			mask = 0;
+		}
+		for (c = 0; mask && c < (mask == ~0U ? 1 : nd); c++)
+			for (o = 0; o < 32; o += l + 1) {
+				struct ext4_free_extent ex = { .fe_group = g };
+
+				for (l = 0; o + l < 32 && (mask >> (o + l) & 1); l++)
+					;
+				if (!l)
+					continue;
+				ex.fe_start = s + c * 32 + o;
+				ex.fe_len = mask == ~0U ? rowb : l;
+				mb_mark_used(&e4b, &ex);
+			}
+		ext4_unlock_group(sb, g);
+		if (mask) {
+			hyb_pin(grp, &e4b);
+			atomic64_add(hweight32(mask) * nd, &ext4_mb_taken);
+		}
+		ext4_mb_unload_buddy(&e4b);
+		if (mask) {
+			*row = first + s;
+			return mask;
+		}
+	}
+	return 0;
+}
+
+/*
+ * hybrid prototype: no free stripe, but new data needs a place: the first run of <len> free
+ * blocks at or after <from>, around the end; with <part> a shorter one will do.  Taken as by
+ * ext4_mb_take_stripes().  Returns the blocks taken, 0 = none.
+ */
+unsigned int ext4_mb_take_blocks(struct super_block *sb, ext4_fsblk_t from, unsigned int len,
+				 bool part, ext4_fsblk_t *block)
+{
+	ext4_group_t ng = ext4_get_groups_count(sb), g, i;
+	unsigned int min = part ? 1 : len;
+	ext4_grpblk_t off;
+
+	if (from >= ext4_blocks_count(EXT4_SB(sb)->s_es))
+		from = 0;
+	ext4_get_group_no_and_offset(sb, from, &g, &off);
+	for (i = 0; i <= ng; i++, g = g + 1 < ng ? g + 1 : 0, off = 0) {
+		struct ext4_group_info *grp = ext4_get_group_info(sb, g);
+		ext4_fsblk_t first = ext4_group_first_block_no(sb, g);
+		ext4_grpblk_t max = EXT4_CLUSTERS_PER_GROUP(sb), s, e;
+		struct ext4_free_extent ex = { .fe_group = g };
+		struct ext4_buddy e4b;
+
+		cond_resched();
+		if (!grp || g < hyb_meta_groups || EXT4_MB_GRP_BBITMAP_CORRUPT(grp) ||
+		    (!EXT4_MB_GRP_NEED_INIT(grp) && grp->bb_free < min))
+			continue;
+		if (g == ng - 1)
+			max = min_t(ext4_fsblk_t, max, ext4_blocks_count(EXT4_SB(sb)->s_es) - first);
+		if (ext4_mb_load_buddy(sb, g, &e4b))
+			continue;
+		ext4_lock_group(sb, g);
+		if (unlikely(EXT4_MB_GRP_BBITMAP_CORRUPT(grp)))
+			max = 0;
+		for (s = off; s < max; s = e + 1) {
+			s = mb_find_next_zero_bit(e4b.bd_bitmap, max, s);
+			if (s >= max)
+				break;
+			e = mb_find_next_bit(e4b.bd_bitmap, min_t(int, max, s + len), s + 1);
+			if (e - s >= min && first + s &&
+			    ext4_sb_block_valid(sb, NULL, first + s, e - s)) {
+				ex.fe_start = s;
+				ex.fe_len = e - s;
+				mb_mark_used(&e4b, &ex);
+				break;
+			}
+		}
+		ext4_unlock_group(sb, g);
+		if (ex.fe_len) {
+			hyb_pin(grp, &e4b);
+			atomic64_add(ex.fe_len, &ext4_mb_taken);
+		}
+		ext4_mb_unload_buddy(&e4b);
+		if (ex.fe_len) {
+			*block = first + ex.fe_start;
+			return ex.fe_len;
+		}
+	}
+	return 0;
+}
+
+/* the unmount: nothing is reserved any more */
+void ext4_mb_unpin(struct super_block *sb)
+{
+	ext4_group_t g, ng = ext4_get_groups_count(sb);
+
+	for (g = 0; g < ng; g++) {
+		struct ext4_group_info *grp = ext4_get_group_info(sb, g);
+		struct ext4_buddy e4b;
+
+		if (!grp || !test_bit(HYB_GROUP_PINNED_BIT, &grp->bb_state) ||
+		    WARN_ON_ONCE(ext4_mb_load_buddy(sb, g, &e4b)))
+			continue;
+		clear_bit(HYB_GROUP_PINNED_BIT, &grp->bb_state);
+		folio_put(e4b.bd_buddy_folio);
+		folio_put(e4b.bd_bitmap_folio);
+		ext4_mb_unload_buddy(&e4b);
+	}
+}
+
+/* blocks taken by ext4_mb_take_stripes() or _blocks() and not used are free again */
+void ext4_mb_unreserve(struct super_block *sb, ext4_fsblk_t block, unsigned int len)
+{
+	struct ext4_buddy e4b;
+	ext4_group_t group;
+	ext4_grpblk_t off;
+
+	ext4_get_group_no_and_offset(sb, block, &group, &off);
+	if (WARN_ON_ONCE(off + len > EXT4_CLUSTERS_PER_GROUP(sb)) ||
+	    WARN_ON_ONCE(ext4_mb_load_buddy(sb, group, &e4b)))
+		return;		/* they stay taken until the unmount */
+	ext4_lock_group(sb, group);
+	mb_free_blocks(NULL, &e4b, off, len);
+	ext4_unlock_group(sb, group);
+	ext4_mb_unload_buddy(&e4b);
+	atomic64_sub(len, &ext4_mb_taken);
+}
+
+/* the caller has charged the quota */
+int ext4_mb_use_reserved(handle_t *handle, struct inode *inode,
+			 ext4_fsblk_t block, unsigned int len)
+{
+	struct super_block *sb = inode->i_sb;
+	ext4_group_t group;
+	ext4_grpblk_t off;
+	int err;
+
+	ext4_get_group_no_and_offset(sb, block, &group, &off);
+	if (WARN_ON_ONCE(off + len > EXT4_CLUSTERS_PER_GROUP(sb)))
+		return -EFSCORRUPTED;	/* past the end of the bitmap: somebody else's memory */
+	err = ext4_mb_mark_context(handle, sb, true, group, off, len, 0, NULL);
+	if (err)
+		return err;
+	read_lock(&ext4_mb_use_lock);
+	percpu_counter_sub(&EXT4_SB(sb)->s_freeclusters_counter, len);
+	if (unlikely(hyb_test_err & 32))
+		mdelay(1000);
+	smp_mb__before_atomic();	/* in this order, for those who look without the lock */
+	atomic64_sub(len, &ext4_mb_taken);
+	read_unlock(&ext4_mb_use_lock);
+	return 0;
+}
