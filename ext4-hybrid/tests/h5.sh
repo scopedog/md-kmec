@@ -11,7 +11,7 @@ L=(); for i in $(seq 0 9); do truncate -s 260M $S/d$i; L+=($(losetup -f --show $
 $MDADM --create $MD --run --force --level=raidkm --parity-count=2 --raid-devices=10 --chunk=128 --layout=rotating --bitmap=internal --lost-list=stash --assume-clean "${L[@]}" >$S/c.log 2>&1 || { cat $S/c.log; exit 1; }
 s() { awk -v k=$1 '$1==k{print $2}' $P/hyb_stat; }
 for c in ${CASES:-8192:100000 32768:100000 8192:100}; do IFS=: read GS pct <<< "$c"; echo "== $GS blocks a group, padding limit $pct% $(date -u +%T)"
-  mkfs.ext4 -q -F -b 4096 -g $GS -E lazy_itable_init=0,lazy_journal_init=0 -J size=32 $MD; mount $MD $MNT || { ok 1 mount; break; }
+  mkfs.ext4 -q -F -b 4096 -g $GS -E stride=32,stripe_width=256,lazy_itable_init=0,lazy_journal_init=0 -J size=32 $MD; mount $MD $MNT || { ok 1 mount; break; }
   F="--name=f --filename=$MNT/f --size=600M --direct=1 --randrepeat=0 --verify=crc32c --verify_fatal=1"; echo 0 > $P/hyb_on; fio $F --rw=write --bs=1M --do_verify=0 >/dev/null; sync; fr=$(stat -fc %f $MNT); u0=$(stat -c %b $MNT/f)
   echo $pct > $P/hyb_pad_pct; echo 100000 > $P/hyb_pad_pct; echo 0 > $P/hyb_stat; echo 1 > $P/hyb_on; dd if=$MNT/f of=$MNT/f bs=4k count=1 iflag=direct oflag=direct conv=notrunc status=none; echo $pct > $P/hyb_pad_pct
   for r in 1 2 3 4 5 6 7 8; do fio $F --rw=randwrite --bssplit=64k/85:4k/15 --verify_interval=4k >$S/fio.log 2>&1 || break; g=$(s group_ends); [ $r -ge 2 ] && [ "${g:-1}" -gt 0 ] && break	# few group ends when they are far apart: until one was met

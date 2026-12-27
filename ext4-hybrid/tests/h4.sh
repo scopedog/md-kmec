@@ -27,7 +27,7 @@ int main(int c, char **v) { pthread_t t[48]; f = v[1]; mb = atol(v[2]); for (lon
 C
 gcc -O2 -pthread -w -o $S/r $S/r.c || exit 1; L=(); for i in $(seq 0 9); do truncate -s 260M $S/d$i; L+=($(losetup -f --show $S/d$i)); done
 $MDADM --create $MD --run --force --level=raidkm --parity-count=2 --raid-devices=10 --chunk=128 --layout=rotating --bitmap=internal --lost-list=stash --assume-clean "${L[@]}" >$S/c.log 2>&1 || { cat $S/c.log; exit 1; }
-for pct in 100 100000; do echo "== padding limit $pct% $(date -u +%T)"; mkfs.ext4 -q -F -b 4096 -J size=64 $MD; mount $MD $MNT; echo 0 > $P/hyb_on; tr '\0' '\1' < /dev/zero | dd of=$MNT/f bs=1M count=16 iflag=fullblock oflag=direct status=none
+for pct in 100 100000; do echo "== padding limit $pct% $(date -u +%T)"; mkfs.ext4 -q -F -b 4096 -E stride=32,stripe_width=256 -J size=64 $MD; mount $MD $MNT; echo 0 > $P/hyb_on; tr '\0' '\1' < /dev/zero | dd of=$MNT/f bs=1M count=16 iflag=fullblock oflag=direct status=none
   echo $pct > $P/hyb_pad_pct; echo 0 > $P/hyb_stat; echo 1 > $P/hyb_on; o=$($S/r $MNT/f 16 12); ok $? "$o"; s() { awk -v k=$1 '$1==k{print $2}' $P/hyb_stat; }
   [ $(s again) -gt 0 ]; ok $? "extents were split under a write: again $(s again), cow $(s cow), in place $(s inplace_padding)"; [ $(s restarts) = 0 ] && [ $(s errors) = 0 ]; ok $? "no transaction split over two, no error"
   h=$(filefrag -v $MNT/f | awk '$1 ~ /^[0-9]+:$/{gsub(/[.:]/," "); if ($2 != n) h++; n = $3 + 1}END{print h+0, n}'); [ "$h" = "0 4096" ]; ok $? "no hole: holes and blocks $h"; umount $MNT; e2fsck -fn $MD >$S/fsck 2>&1; ok $? "e2fsck: $(tail -1 $S/fsck)"; done

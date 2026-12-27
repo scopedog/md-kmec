@@ -14,7 +14,7 @@ st() { awk -v k=$1 '$1==k{print $2}' $P/hyb_stat; }
 incore() { awk '/^#[0-9]/{sub(/^#[0-9]+ *:/, ""); s+=$1}END{print s}' /proc/fs/ext4/md180/mb_groups; }
 [ -n "$CASES" ] || CASES="100:4k:psync 100:4k:libaio 100:16k:libaio 100000:4k:psync 100000:20k:libaio 100:64k:libaio 0:12k:libaio 100:mix:libaio 100000:mix:psync"
 for c in $CASES; do IFS=: read pct bs eng <<< "$c"; echo "== padding limit $pct%, $bs, $eng $(date -u +%T)"
-  mkfs.ext4 -q -F -b 4096 -E lazy_itable_init=0,lazy_journal_init=0 -J size=32 $MD && mount $MD $MNT || { ok 1 mount; break; }
+  mkfs.ext4 -q -F -b 4096 -E stride=32,stripe_width=256,lazy_itable_init=0,lazy_journal_init=0 -J size=32 $MD && mount $MD $MNT || { ok 1 mount; break; }
   F="--directory=$MNT --size=$SZ --direct=1 --ioengine=$eng --numjobs=8 --group_reporting --verify=crc32c --verify_fatal=1 --name=f --randrepeat=0"; [ $eng != psync ] && F="$F --iodepth=8"
   B="--bs=$bs"; [ $bs = mix ] && B="--bssplit=4k/40:16k/20:64k/20:1M/20 --verify_interval=4k"; [ $bs = 12k ] && F="${F/$SZ/96M}"
   echo 0 > $P/hyb_on; fio $F --rw=write --bs=1M --do_verify=0 >/dev/null || ok 1 fill; sync; fr=$(stat -fc %f $MNT); u0=$(stat -c %b $MNT/f.* | awk "{s+=\$1}END{print s/8}")

@@ -171,11 +171,20 @@ bash suite.sh                                      # all of them, about 15 minut
 | `h7.sh` | growing the filesystem, changing parameters, swapon meanwhile |
 | `h8.sh` | new data: empty files, holes, preallocation, appends, quota, a full disk |
 | `h9.sh` | writes that go the usual ext4 way in pieces, also with a medium that fails in the middle |
+| `h10.sh` | free blocks with old contents in the block device's cache; a block group that is found corrupt. Its ext4 error in the kernel log is made on purpose |
 
 `h2.sh` and the `ctl` case of `h3.sh` contain controls that fail on purpose without the protection; the summary line counts
 them as passed when they do. On a slow machine, or with a debug kernel, the race of `h2.sh` may not show ("without the
 grace period the race does show"), and `h8.sh` may not get its disk full in time (`SEC=30` gives it more): with 0 wrong blocks
 that says nothing about the prototype.
+
+## Changes
+
+- **2026-12-27, second version.** If you built the first one (srcversion `311F055C...` or `9E74B65C...`), please update.
+  - Before free blocks are used, old contents of them in the block device's cache are dropped. Metadata that had been freed
+    while it was being written back could otherwise land on new data. Not seen in practice; `h10.sh` shows it when made on purpose.
+  - When ext4 finds a block group corrupt, small writes no longer go there, and one that is on its way is written the usual
+    way instead of returning an error.
 
 ## Other kernels
 

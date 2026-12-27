@@ -16,7 +16,7 @@ $MDADM --create $MD --run --force --level=raidkm --parity-count=2 --raid-devices
 tr '\0' '\252' < /dev/zero | dd of=$MD bs=1M oflag=direct iflag=fullblock status=none 2>/dev/null	# old data everywhere: a block that is shown too early is not zeroes
 st() { awk -v k=$1 '$1==k{print $2}' $P/hyb_stat; }
 incore() { awk '/^#[0-9]/{sub(/^#[0-9]+ *:/, ""); s+=$1}END{print s}' /proc/fs/ext4/md187/mb_groups; }
-new() { echo "== $1 $(date -u +%T)"; mkfs.ext4 -q -F -b 4096 -E lazy_itable_init=0,lazy_journal_init=0 -J size=32 ${3:-} $MD && mount ${2:-} $MD $MNT || { ok 1 mount; exit 1; }; echo 1 > /sys/fs/ext4/md187/mb_group_prealloc; echo 100000 > $P/hyb_pad_pct; echo 0 > $P/hyb_stat; echo ${ON:-1} > $P/hyb_on; }
+new() { echo "== $1 $(date -u +%T)"; mkfs.ext4 -q -F -b 4096 -E stride=32,stripe_width=256,lazy_itable_init=0,lazy_journal_init=0 -J size=32 ${3:-} $MD && mount ${2:-} $MD $MNT || { ok 1 mount; exit 1; }; echo 1 > /sys/fs/ext4/md187/mb_group_prealloc; echo 100000 > $P/hyb_pad_pct; echo 0 > $P/hyb_stat; echo ${ON:-1} > $P/hyb_on; }
 # nostripe: the first chunk of every row free, the other seven taken: plenty of space, and no whole stripe
 nostripe() { echo 0 > $P/hyb_on; fallocate -l $(( ($(stat -fc %a $MNT) / 256 - 24) ))M $MNT/ballast; filefrag -v $MNT/ballast | awk '$1 ~ /^[0-9]+:$/{gsub(/[.:]/," "); print $2, $4, $6}' > $S/map
   python3 - $S/map $MNT/ballast <<'PY'

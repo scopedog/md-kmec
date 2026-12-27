@@ -8,7 +8,7 @@ trap clean EXIT; clean; mkdir -p $S $MNT; grep -q " ext4 " /proc/mounts && { ech
 rmmod ext4 2>/dev/null; insmod $KO || exit 1; dmesg -C; echo "module $(modinfo -F srcversion $KO)"
 L=(); for i in $(seq 0 9); do truncate -s 260M $S/d$i; L+=($(losetup -f --show $S/d$i)); done
 $MDADM --create $MD --run --force --level=raidkm --parity-count=2 --raid-devices=10 --chunk=128 --layout=rotating --bitmap=internal --lost-list=stash --assume-clean "${L[@]}" >$S/c.log 2>&1 || { cat $S/c.log; exit 1; }
-echo "== $(date -u +%T)"; mkfs.ext4 -q -F -b 4096 -g 8192 -E lazy_itable_init=0,lazy_journal_init=0,resize=2000000 -J size=16 $MD 98304; mount $MD $MNT || exit 1
+echo "== $(date -u +%T)"; mkfs.ext4 -q -F -b 4096 -g 8192 -E stride=32,stripe_width=256,lazy_itable_init=0,lazy_journal_init=0,resize=2000000 -J size=16 $MD 98304; mount $MD $MNT || exit 1
 F="--name=f --directory=$MNT --size=25M --numjobs=8 --direct=1 --randrepeat=0 --verify=crc32c --verify_fatal=1 --group_reporting"; echo 0 > $P/hyb_on; fio $F --rw=write --bs=1M --do_verify=0 >/dev/null; sync; echo 0 > $P/hyb_stat; echo 1 > $P/hyb_on; g0=$(stat -fc %b $MNT)
 (while :; do echo 100000 > $P/hyb_pad_pct; echo 100 > $P/hyb_pad_pct; echo 0 > $P/hyb_pad_pct; done) & K=$!
 (for n in $(seq 106496 8192 458752); do resize2fs $MD $n >>$S/rs.log 2>&1 || echo "resize to $n failed" >>$S/rs.err; sleep .25; done) & R=$!

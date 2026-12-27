@@ -96,6 +96,7 @@ module_param(hyb_test_hold_ms, int, 0644);
  * extents of new data half way
  * 16 = the blocks are taken and written, and used only 1.5 s later
  * 32 = one second between the two counters when taken blocks are used
+ * 128 = the group of the new blocks is refused, 1 of 4 (64 and 256: only in the version for a server)
  */
 int hyb_test_err;
 module_param(hyb_test_err, int, 0644);
@@ -691,6 +692,26 @@ static void hyb_space_lock(struct super_block *sb)
 	}
 }
 
+/*
+ * These blocks are ours now.  They may have held metadata: a buffer of the block device that is still
+ * being written back must not land on our data.  Once is enough, nobody else gets the blocks meanwhile.
+ */
+static void hyb_clean(struct super_block *sb, ext4_fsblk_t row, u32 mask)
+{
+	int c, o, l;
+
+	if (mask == ~0U) {
+		clean_bdev_aliases(sb->s_bdev, row, geo_nd * HYB_CHUNK);
+		return;
+	}
+	for (o = 0; o < HYB_CHUNK; o += l + 1) {
+		for (l = 0; o + l < HYB_CHUNK && (mask >> (o + l) & 1); l++)
+			;
+		for (c = 0; l && c < geo_nd; c++)	/* not what is in use between them */
+			clean_bdev_aliases(sb->s_bdev, row + c * HYB_CHUNK + o, l);
+	}
+}
+
 static u32 hyb_open(struct super_block *sb, ext4_fsblk_t *next, unsigned long *fail,
 		    int min, ext4_fsblk_t *row)
 {
@@ -701,6 +722,7 @@ static u32 hyb_open(struct super_block *sb, ext4_fsblk_t *next, unsigned long *f
 	mask = ext4_mb_take_stripes(sb, *next, geo_nd, geo_unit, min, row);
 	*fail = mask ? 0 : (jiffies + HZ / 10) | 1;
 	if (mask) {
+		hyb_clean(sb, *row, mask);
 		*next = *row + geo_nd * HYB_CHUNK;
 		STAT(S_OPEN, 1);
 		if (mask != ~0U)
@@ -748,6 +770,8 @@ static bool hyb_low_space(struct super_block *sb)
 	       max_t(s64, hyb_kept(sb), div_u64(ext4_blocks_count(sbi->s_es) * hyb_reserve_pct, 100));
 }
 
+static void hyb_unspace(struct super_block *sb, ext4_fsblk_t base, int s);
+
 /* up to <want> stripes, one after another, that nobody else gets; how many, 0 = no space */
 static int hyb_space(struct super_block *sb, int want, ext4_fsblk_t *base)
 {
@@ -755,6 +779,13 @@ static int hyb_space(struct super_block *sb, int want, ext4_fsblk_t *base)
 	ext4_fsblk_t row;
 
 	hyb_space_lock(sb);
+	if (sp.mask) {
+		struct ext4_group_info *grp = ext4_get_group_info(sb, ext4_get_group_number(sb, sp.row));
+
+		if (unlikely(!grp || EXT4_MB_GRP_BBITMAP_CORRUPT(grp)))	/* found since: no more from here */
+			for (; sp.mask; sp.mask &= sp.mask - 1)
+				hyb_unspace(sb, sp.row + __ffs(sp.mask), 1);
+	}
 	if (hyb_low_space(sb))		/* under the lock: many at once must not pass it together */
 		goto out;
 	if (want == HYB_CHUNK && hyb_open(sb, &sp.next_whole, &sp.fail_whole, HYB_CHUNK, &row)) {
@@ -985,9 +1016,16 @@ again:
 		charged = q->n;
 	}
 	for (i = 0; !err && i < q->nnew; i++) {
-		err = ext4_mb_use_reserved(handle, inode, q->new[i].pblk, q->new[i].len);
-		if (err)
+		if (unlikely(hyb_test_err & 128) && get_random_u32_below(4) == 0)
+			err = -EFSCORRUPTED;
+		else
+			err = ext4_mb_use_reserved(handle, inode, q->new[i].pblk, q->new[i].len);
+		if (err) {
+			/* the group has been found corrupt since; nothing has changed: the usual way */
+			if (!is_handle_aborted(handle))
+				err = -ENOSPC;
 			break;
+		}
 		charged -= q->new[i].len;
 	}
 	if (err) {
@@ -1334,6 +1372,7 @@ static bool hyb_elsewhere(struct hyb_req *q)
 			len = ext4_mb_take_blocks(sb, sp.next_any, left, true, &pblk);
 		if (!len)
 			break;
+		clean_bdev_aliases(sb->s_bdev, pblk, len);
 		sp.next_any = pblk + len;
 		for (k = 0; k < len; k++)
 			hyb_place(q, pblk + k);
