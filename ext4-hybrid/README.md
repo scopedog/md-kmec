@@ -122,10 +122,13 @@ md keeps no stash record of a stripe that is overwritten **whole**: if the power
 is missing afterwards, neither the old nor the new blocks of that stripe may be readable. In an ordinary file that takes
 writes of a whole row (1 MiB) at once, and it is the same without this prototype. But where this prototype has placed small
 writes, 32 KiB in a row can be a whole stripe. So it takes care that direct writes up to 1 MiB never overwrite a stripe
-whole: a write that would is sent in two steps, and one that would complete a stripe together with others waits for them
+whole, except as part of a whole row: a write that would is sent in two steps, or in pieces one after another if it goes the
+usual ext4 way (memory that is not page aligned, registered buffers), and one that would complete a stripe together with others waits for them
 (`hyb_split`). **Not** covered on such files:
 
 - direct writes over 1 MiB, and cached overwrites;
+- several writes at the same time that fill a stripe only together, if all of them lie in pieces of 128 KiB or more on the disk:
+  it takes about a whole row of them, as in an ordinary file;
 - new blocks that the usual ext4 way puts into the last gap of a stripe while the rest of it is being overwritten;
 - everything while the prototype is not in use: a filesystem mounted with another `ext4.ko`, or with `hyb_on` 0 since the
   module was loaded. So for a crash test set `hyb_on` before the mount, also after the reboot.
@@ -143,6 +146,9 @@ Only one missing member was tested, not two.
 - Synced overwrites that follow each other in a file written the same way (4K or 16K, queue depth 32) are slower than with
   the full stash alone: about 0.9 and 0.4 of its speed in a VM
   (random ones: 0.9 to 1.2).
+- Overwrites of about 0.9 to 1 MiB from memory that is **not page aligned**, across two rows of the array, are sent in pieces,
+  and the caller waits for each, also with libaio: in a VM 0.6 of the speed of the second version, which did not cut them, one at a
+  time, and 0.3 at queue depth 32 from one thread. From page-aligned memory the speed is the same as before.
 - One filesystem at a time; the log says so when a second one asks.
 - No bigalloc, no encryption, no fast_commit; with a journal, `data=ordered` only.
 - Freed blocks come back only when the reads and writes that were running at that time have ended. Close to full a write may
@@ -164,7 +170,7 @@ bash suite.sh                                      # all of them, about 15 minut
 |---|---|
 | `h1.sh` | random overwrites with verify while the caches are dropped, free block counts, e2fsck, a second mount |
 | `h2.sh` | freed blocks used again while an older read or write of them is still running |
-| `h3.sh` | the power cut test: needs `/var/tmp` on xfs with reflink and about 3 GB there. `CASES`, `NOFREE`, `SEQ`, `SPLIT`: see its head |
+| `h3.sh` | the power cut test: needs `/var/tmp` on xfs with reflink and about 3 GB there. `CASES`, `NOFREE`, `SEQ`, `SPLIT`, `MEM`, `AT`: see its head |
 | `h4.sh` | 1 MiB and 4 KiB overwrites of the same range, with readers |
 | `h5.sh` | stripes at the ends of block groups |
 | `h6.sh` | direct and mmap writes of the same blocks |
@@ -180,6 +186,13 @@ that says nothing about the prototype.
 
 ## Changes
 
+- **2026-12-28, third version.**
+  - Writes of about 0.9 to 1 MiB that go the usual ext4 way could still overwrite whole stripes in one step: where the blocks
+    around them are in one piece on the disk, and when they do not begin at a multiple of 4 KiB. They are cut now too, into
+    pieces as long as possible (mostly two). Whole rows are not cut, as before.
+  - The checker of `h3.sh` looked at no other block of a write that had an unreadable one. It does now. The results above had no
+    unreadable blocks with the prototype, so nothing was missed in them.
+  - New cases for both in `h9.sh` and `suite.sh`.
 - **2026-12-27, second version.** If you built the first one (srcversion `311F055C...` or `9E74B65C...`), please update.
   - Before free blocks are used, old contents of them in the block device's cache are dropped. Metadata that had been freed
     while it was being written back could otherwise land on new data. Not seen in practice; `h10.sh` shows it when made on purpose.

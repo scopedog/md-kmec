@@ -11,4 +11,6 @@ CASES="hyb:4096:32:100000:0::new hyb:65536:16:100000:5::new ctl:4096:16:100000:0
 # overwrites of what we placed ourselves, in place: no free stripe; one synced 4K or 16K write after another
 MBN=16 NOFREE=1 MEMBERS="0 3 6 9" CASES="hyb:65536:16:100000:100::new hyb:32768:16:100000:50::new" bash h3.sh > s-h3f.out 2>&1
 SEQ=1 MBN=2 CUT=2 MEMBERS="0 3 6 9" CASES="hyb:4096:32:100000:100::new hyb:16384:16:100000:100::new" bash h3.sh > s-h3q.out 2>&1
+# overwrites of 1 MiB that go the usual ext4 way and lie across two rows, in a file in one piece
+MEM=512 AT=40960 MEMBERS="0 3 6 9" CASES="hyb:1048576:4:100000 hyb:1048576:4:100000 hyb:1048576:4:100000" bash h3.sh > s-h3u.out 2>&1
 echo ALLDONE > s-done

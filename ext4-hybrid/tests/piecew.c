@@ -1,7 +1,7 @@
 // piecew: direct writes from memory that is not page aligned: they go the usual ext4 way, and in pieces where they would overwrite a whole stripe.
 //   piecew rand <file> <MB> <seconds> <seed>   random sizes and places, some past the end, between small aligned ones; compared with a copy in memory
 //   piecew where <file> <block>                its place on the device
-//   piecew fill <file> <blocks> | over <file> <blocks> | check <file> <blocks>   each block knows its number and its round
+//   piecew fill <file> <blocks> | over <file> <blocks> [first byte] | check <file> <blocks>   each block knows its number and its round
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -22,7 +22,7 @@ int main(int c, char **v)
 	int fd = open(v[2], O_RDWR | O_CREAT | O_DIRECT, 0644); if (fd < 0) { perror(v[2]); return 2; }
 	if (!strcmp(v[1], "where")) { int b = atoi(v[3]); if (ioctl(fd, FIBMAP, &b)) { perror("FIBMAP"); return 2; } printf("%d\n", b); return 0; }
 	if (!strcmp(v[1], "fill")) { for (long b = 0; b < atol(v[3]); b++) { mark(m, b, 1); if (pwrite(fd, m, B, b * B) != B) { perror("fill"); return 2; } } return fsync(fd); }
-	if (!strcmp(v[1], "over")) { long n = atol(v[3]); for (long b = 0; b < n; b++) mark(buf + b * B, b, 2); ssize_t r = pwrite(fd, buf, n * B, 0); printf("returned %zd %s\n", r, r < 0 ? strerror(errno) : ""); return 0; }
+	if (!strcmp(v[1], "over")) { long n = atol(v[3]), at; at = c > 4 ? atol(v[4]) : 0; for (long i = 0; i < n * B; i += 8) ((unsigned *)(buf + i))[0] = (at + i) / B, ((unsigned *)(buf + i))[1] = 2; ssize_t r = pwrite(fd, buf, n * B, at); printf("returned %zd %s\n", r, r < 0 ? strerror(errno) : ""); return 0; }
 	if (!strcmp(v[1], "check")) { long n = atol(v[3]), bad = 0, new = 0; for (long b = 0; b < n; b++) { if (pread(fd, m, B, b * B) != B) { perror("read"); return 2; } unsigned *u = (unsigned *)m; for (int i = 0; i < B / 8; i++) if (u[2 * i] != b || (u[2 * i + 1] != 1 && u[2 * i + 1] != 2)) { bad++; break; } new += u[1] == 2; }
 		printf("%ld blocks of other places, %ld new\n", bad, new); return bad != 0; }
 	long mb = atol(v[3]), size = 0, big = 0, small = 0, ext = 0; time_t end = time(0) + atol(v[4]); srand(atoi(v[5])); char *copy = calloc(mb, 1 << 20);

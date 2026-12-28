@@ -2,7 +2,7 @@
 # h3.sh: a power cut INSIDE md (every member frozen at its own moment), then a start without each member in turn; both ways of writing mixed.
 # NOFREE=s: after s seconds no stripe counts as free any more, so every overwrite goes in place; SPLIT=N: whole stripes in one step (control: it must lose old data).
 # case = arm:block size:writers:padding limit:% of O_DSYNC writes:hyb_sync:new.  new: the file starts empty (most writes are new data) on an array full of old data.  hyb: --lost-list=stash, copy-on-write or in place per write; churn of new small files fills the padding
-# that was given back.  ctl: the same in place on --lost-list=stash-meta, where partial stripes of file data are NOT protected: it must show the write hole.  full: --lost-list=stash, all in place.  SEQ=1: see crashw.c.
+# that was given back.  ctl: the same in place on --lost-list=stash-meta, where partial stripes of file data are NOT protected: it must show the write hole.  full: --lost-list=stash, all in place.  SEQ=1, MEM=512, AT=n: see crashw.c.
 . $(dirname $(readlink -f $0))/env.sh; S=/var/tmp/h3$TAG; MD=/dev/md182; MNT=/mnt/h3; P=/sys/module/ext4/parameters; MB0=${MB:-60}; SZ=${SZ:-84M}
 pass=0; fail=0; ok() { if [ "$1" = 0 ]; then pass=$((pass+1)); echo "  ok: $2"; else fail=$((fail+1)); echo "  FAIL: $2"; fi; }
 down() { pkill -x crashw; pkill -x churn; sleep .1; umount $MNT 2>/dev/null; $MDADM --stop $MD >/dev/null 2>&1; udevadm settle; for i in $(seq 0 9); do dmsetup remove --retry h3$i 2>/dev/null; done; for l in $(losetup -nO NAME,BACK-FILE | awk -v s=$S '$2 ~ "^"s"/"{print $1}'); do losetup -d $l; done

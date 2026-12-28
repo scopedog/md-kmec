@@ -282,6 +282,8 @@ struct hyb_hold {
 	struct work_struct *work;	/* or start that */
 	bool small;			/* touches small extents */
 	bool whole;			/* fills a stripe by itself */
+	bool rows;			/* overwrites whole rows only */
+	unsigned int fit;		/* so many blocks from the first one on do not fill a stripe */
 	unsigned int nr, max;
 	struct hyb_held *k, k1[2];
 };
@@ -295,7 +297,8 @@ static int hyb_hold_init(struct hyb_hold *h, unsigned int max, gfp_t gfp)
 {
 	h->nr = 0;
 	h->max = max;
-	h->small = h->whole = false;
+	h->small = h->whole = h->rows = false;
+	h->fit = 0;
 	/* at most HYB_MAX: two pages */
 	h->k = max <= ARRAY_SIZE(h->k1) ? h->k1 : kmalloc_array(max, sizeof(*h->k), gfp);
 	if (h->k)
@@ -453,12 +456,14 @@ static bool hyb_small_extent(struct inode *inode, ext4_lblk_t l)
 /* the blocks that are overwritten; < 0: not to be had without waiting */
 static int hyb_hold_look(struct hyb_hold *h, struct inode *inode, ext4_lblk_t l, ext4_lblk_t end, bool nowait)
 {
+	unsigned int i, rowb = geo_nd * HYB_CHUNK;
 	struct ext4_map_blocks map;
 	struct extent_status es;
-	int i;
+	ext4_lblk_t first = l;
 
 	h->nr = 0;
 	h->small = h->whole = false;
+	h->rows = true;
 	for (; l < end; l += map.m_len) {
 		if (nowait) {
 			if (!ext4_es_lookup_extent(inode, l, NULL, &es))
@@ -472,16 +477,32 @@ static int hyb_hold_look(struct hyb_hold *h, struct inode *inode, ext4_lblk_t l,
 		}
 		if (!h->small)
 			h->small = hyb_small_extent(inode, l);
-		for (i = 0; i < map.m_len; i++)
+		if (map.m_pblk % rowb || map.m_len % rowb)
+			h->rows = false;
+		for (i = 0; i < map.m_len; i++) {
+			if (!h->whole)
+				h->fit = l + i - first;
 			hyb_hold_add(h, map.m_pblk + i);
+		}
 	}
 	return 0;
 }
 
 /*
- * A write that goes the usual way, and what it overwrites.  0: go, and hyb_hold_end() after it; 1: it
- * would fill a stripe by itself, so in pieces; < 0: an error.  A move of the same blocks by another
- * write between this and the lookup of the write itself is not seen: two writes of one block at once.
+ * Would it fill a stripe by itself?  In large extents too, as hyb_inplace(): one that is just short of a
+ * row, or lies across two, may be of our own placing.  Whole rows go as they are, as without us, but
+ * <part>: not if the first or last block is not written whole.
+ */
+static bool hyb_hold_cut(struct hyb_hold *h, bool part)
+{
+	return h->whole && (part || !h->rows);
+}
+
+/*
+ * A write that goes the usual way, and what it overwrites.  0: go, and hyb_hold_end() after it; > 0: it
+ * would fill a stripe by itself, so in pieces, the first one so many blocks long; < 0: an error.  A move
+ * of the same blocks by another write between this and the lookup of the write itself is not seen: two
+ * writes of one block at once.
  */
 static int hyb_hold_iocb(struct hyb_hold *h, struct kiocb *iocb, struct iov_iter *iter)
 {
@@ -490,6 +511,8 @@ static int hyb_hold_iocb(struct hyb_hold *h, struct kiocb *iocb, struct iov_iter
 	gfp_t gfp = nowait ? GFP_NOWAIT : GFP_NOFS | __GFP_NOFAIL;
 	ext4_lblk_t l = iocb->ki_pos >> PAGE_SHIFT;
 	ext4_lblk_t end = (iocb->ki_pos + iov_iter_count(iter) + PAGE_SIZE - 1) >> PAGE_SHIFT;
+	bool part = !PAGE_ALIGNED(iocb->ki_pos | iov_iter_count(iter));
+	unsigned int fit, rowb;
 	struct hyb_hold now;
 	int ret;
 
@@ -499,8 +522,11 @@ static int hyb_hold_iocb(struct hyb_hold *h, struct kiocb *iocb, struct iov_iter
 		return 0;
 	if (smp_load_acquire(&hyb_sb) != inode->i_sb && !(READ_ONCE(hyb_on) && hyb_bind(inode->i_sb)))
 		return 0;
-	if (end - l > geo_nd * HYB_CHUNK)	/* has whole rows in any file */
+	rowb = geo_nd * HYB_CHUNK;		/* known from hyb_bind() on */
+	if (iov_iter_count(iter) > (size_t)rowb << PAGE_SHIFT)	/* has whole rows in any file */
 		return 0;
+	/* <part> can be one block more: the last one is not written whole, so it fills nothing */
+	end = l + min(end - l, rowb);
 	ret = hyb_hold_init(h, end - l, gfp);
 	if (ret)
 		return ret;
@@ -508,7 +534,7 @@ static int hyb_hold_iocb(struct hyb_hold *h, struct kiocb *iocb, struct iov_iter
 	/* others may wait for this write: it should not have to wait for its program's memory then */
 	if (!ret && h->nr && user_backed_iter(iter))
 		fault_in_iov_iter_readable(iter, iov_iter_count(iter));
-	while (!ret && !(h->small && h->whole)) {
+	while (!ret && !hyb_hold_cut(h, part)) {
 		DECLARE_COMPLETION_ONSTACK(done);
 
 		if (hyb_hold_start(h, nowait ? NULL : &done, NULL))
@@ -528,9 +554,10 @@ static int hyb_hold_iocb(struct hyb_hold *h, struct kiocb *iocb, struct iov_iter
 		hyb_hold_end(h);
 		ret = hyb_hold_look(h, inode, l, end, false);
 	}
-	if (!ret)
-		ret = nowait ? -EAGAIN : 1;
+	fit = h->fit;
 	hyb_hold_free(h);
+	if (!ret)
+		ret = nowait ? -EAGAIN : fit;
 	return ret;
 }
 
@@ -555,30 +582,36 @@ static void hyb_aio_complete(struct kiocb *iocb, long ret)
 }
 
 static ssize_t hyb_dio(struct kiocb *iocb, struct iov_iter *iter, const struct iomap_ops *ops,
-		       const struct iomap_dio_ops *dops, unsigned int flags, bool piece);
+		       const struct iomap_dio_ops *dops, unsigned int flags, unsigned int *fit);
 static bool hyb_nearly_full(struct super_block *sb);
 
 /*
- * One after another, each too short to fill a stripe.  From the piece on that reaches the end of the
- * file all at once: there is little left to overwrite, and the end of the first write that makes the
- * file longer takes the inode off the orphan list.
+ * One after another, each as long as it can be without filling a stripe: hyb_dio() says so for all that is
+ * left, and writes nothing if that is less.  From the piece on that reaches the end of the file all at
+ * once: there is little left to overwrite, and the end of the first write that makes the file longer takes
+ * the inode off the orphan list.
  */
 static ssize_t hyb_dio_pieces(struct kiocb *iocb, struct iov_iter *iter, const struct iomap_ops *ops,
 			      const struct iomap_dio_ops *dops, unsigned int flags)
 {
 	loff_t size = i_size_read(file_inode(iocb->ki_filp));
+	unsigned int fit = geo_nd * HYB_CHUNK;
 	ssize_t ret = 0, done = 0;
 
 	while (iov_iter_count(iter)) {
 		size_t left = iov_iter_count(iter), gone;
-		size_t n = min_t(size_t, left, (geo_nd - 1) * PAGE_SIZE - offset_in_page(iocb->ki_pos));
+		size_t n = min_t(size_t, left, ((size_t)fit << PAGE_SHIFT) - offset_in_page(iocb->ki_pos));
+		unsigned int was = fit;
 
 		if (iocb->ki_pos + n >= size)
 			n = left;
 		iov_iter_truncate(iter, n);
-		ret = hyb_dio(iocb, iter, ops, dops, flags | IOMAP_DIO_FORCE_WAIT, true);
+		ret = hyb_dio(iocb, iter, ops, dops, flags | IOMAP_DIO_FORCE_WAIT, &fit);
 		gone = n - iov_iter_count(iter);
 		iov_iter_reexpand(iter, left - gone);
+		if (fit < was)
+			continue;
+		fit = geo_nd * HYB_CHUNK;
 		if (ret > 0)
 			done += ret;
 		if (ret == (ssize_t)n)
@@ -592,7 +625,7 @@ static ssize_t hyb_dio_pieces(struct kiocb *iocb, struct iov_iter *iter, const s
 }
 
 static ssize_t hyb_dio(struct kiocb *iocb, struct iov_iter *iter, const struct iomap_ops *ops,
-		       const struct iomap_dio_ops *dops, unsigned int flags, bool piece)
+		       const struct iomap_dio_ops *dops, unsigned int flags, unsigned int *fit)
 {
 	struct super_block *sb = file_inode(iocb->ki_filp)->i_sb;
 	void *mark = iov_iter_rw(iter) == WRITE && smp_load_acquire(&hyb_sb) == sb ? &hyb_srcu : NULL;
@@ -618,10 +651,16 @@ again:
 		kfree(a);
 		return ret;
 	}
-	if (ret && !piece) {
+	if (ret && !fit) {
 		kfree(a);
 		STAT(S_SPLIT, 1);
 		return hyb_dio_pieces(iocb, iter, ops, dops, flags);
+	}
+	/* a piece: shorter.  Not shorter: what fills a stripe is behind the end of the file */
+	if (ret && ret < *fit) {
+		kfree(a);
+		*fit = ret;
+		return 0;
 	}
 	if (!a) {
 		idx = srcu_read_lock(&hyb_srcu);
@@ -658,13 +697,13 @@ again:
 }
 
 /*
- * iomap_dio_rw() as an SRCU reader from the lookup to the end of the I/O; an overwrite of small extents
- * never as a whole stripe
+ * iomap_dio_rw() as an SRCU reader from the lookup to the end of the I/O; an overwrite never as a whole
+ * stripe, unless it is one of whole rows
  */
 ssize_t ext4_hyb_dio_rw(struct kiocb *iocb, struct iov_iter *iter, const struct iomap_ops *ops,
 			const struct iomap_dio_ops *dops, unsigned int flags)
 {
-	return hyb_dio(iocb, iter, ops, dops, flags, false);
+	return hyb_dio(iocb, iter, ops, dops, flags, NULL);
 }
 
 /* ---- space: free stripes ---- */
