@@ -466,6 +466,14 @@ whole block takes it off the list. A two-parity array with two members missing
 is still refused: no parity is left to check with. Assembled `--readonly`, the
 array keeps what it finds in memory and writes it out before the first write.
 
+A write that takes blocks off the list returns when the list without them is on
+the members, their caches flushed first, so it reads back after a crash right
+behind it too. **Releases up to md-kmec 9c086e3 saved the shorter list up to 5
+seconds later**: after a second crash in that time such a block read as `EIO`
+although its write had returned. They did not flush the members before that save
+either, so on drives without power-loss protection the block could also read as
+old data (found in the code, not seen).
+
 With `--snapshots` (both at create) the list works on the rows as they lie on the
 members, so the origin and the snapshots that share a row share its entries, and a
 listed block reads as `EIO` in each of them. A write into such a row copies it for

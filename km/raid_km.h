@@ -437,6 +437,8 @@ struct stripe_head {
 						 * delayed_list (age bound) */
 	struct list_head	csum_list;  /* native csum: queued for deferred
 					     * verify (raidkm_csum_cache.vstripes) */
+	struct list_head	lost_list;  /* lost list: its complete writes wait
+					     * for a save (raidkm_lost_ack_wait) */
 
 	/**
 	 * struct stripe_operations
@@ -700,6 +702,9 @@ enum {
 				 * computed (raidkm_lost_stripe_untrusted) */
 	STRIPE_LOST_PARK,	/* lost list: held until its row is checked
 				 * (raidkm_lost_stripe_park) */
+	STRIPE_LOST_NOSAVE,	/* lost list: the save its complete writes waited
+				 * for failed: they return all the same
+				 * (rk_lost_ack_fn) */
 	STRIPE_ON_LANE,		/* sh->lru is on sh->lane's lists: set and
 				 * cleared under the lane's lock (r5lane) */
 	STRIPE_SUBIO,		/* stripe unit > page: this write cycle reads,

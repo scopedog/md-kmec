@@ -17,6 +17,20 @@
 #   T2. m=2, one member missing: starts, 0 wrong blocks, read errors == count.
 #   T3. restart: the list comes back from the members (count, generation).
 #   T4. a write over a listed block: reads back, leaves the list.
+#   T25. every listed block written, and a second cut right after the writes
+#       have returned: they read back after the next start, none as an error
+#       (the list on disk must not name them any more).
+#   T26. a second write to such a block, and a whole row over it, while the
+#       list without it is being saved (lost_test_save_ms): they wait too.
+#   T27. a member fails just when the list is about to be saved without a block:
+#       the write returns only once the superblock has that member out and a
+#       second save has gone out (until then the list on disk names the block).
+#   T28. two more fail then, too many: the write returns, nothing hangs, the
+#       array stops.
+#   T29. a member is replaced meanwhile: until the superblock has it out, a
+#       save drops nothing (lost_test_spare_ms makes that time long).
+#   T30. of two writes in one stripe the second completes while the first waits
+#       for the save: its block leaves the list too, and reads.
 #   T5. negative control: lost_test_no_check=1 (rows called checked unread)
 #       serves wrong blocks on the same image (when it has torn stripes).
 #   T6. m=2, two members missing: refused (no parity left to check with).
@@ -388,6 +402,521 @@ if [ "${cnt:-0}" -gt 0 ] && lt_start $LT_MISS; then
 		rk_fail "T12: blank disk: count $(lt_count) (was $cnt), oracle: $v"
 	fi
 	lt_teardown
+fi
+
+# ---- T25: a second cut right after listed blocks were written ---------------
+lt_over() {	# write|check: the listed blocks, each with its own contents
+	sudo python3 - "$MD" "$1" "$LT_DIR/over" <<'EOF2'
+import concurrent.futures as cf, hashlib, mmap, os, sys
+dev, what, lst = sys.argv[1:]
+fd = os.open(dev, os.O_RDWR | os.O_DIRECT)
+size = os.lseek(fd, 0, os.SEEK_END) // 4096
+def data(b): return hashlib.sha256(b"over%d" % b).digest() * 128
+def read(b):
+    m = mmap.mmap(-1, 4096)
+    try:
+        os.preadv(fd, [m], b * 4096)
+    except OSError:
+        return None
+    return m[:]
+def write(b):
+    m = mmap.mmap(-1, 4096)
+    m[:] = data(b)
+    os.pwritev(fd, [m], b * 4096)
+with cf.ThreadPoolExecutor(16) as ex:
+    if what == "write":
+        bad = [b for b, d in enumerate(ex.map(read, range(size))) if d is None]
+        open(lst, "w").write(" ".join(map(str, bad)))
+        list(ex.map(write, bad))
+        print(len(bad))
+    else:
+        bad = list(map(int, open(lst).read().split()))
+        got = list(ex.map(read, bad))
+        print(sum(d is None for d in got),
+              sum(d is not None and d != data(b) for b, d in zip(bad, got)))
+EOF2
+}
+if [ -n "$LT_MISS" ] && lt_start $LT_MISS; then
+	n25=$(lt_over write)
+	pids=()
+	for i in $(lt_all); do	# the cut
+		sudo dmsetup suspend --noflush --nolockfs rklost$i &
+		pids+=($!)
+	done
+	wait "${pids[@]}"
+	sudo rm -rf "$LT_DIR/cut"
+	sudo mkdir -p "$LT_DIR/cut"
+	sudo cp --sparse=always "$LT_DIR"/deg/m*.img "$LT_DIR/cut/"
+	for i in $(lt_all); do sudo dmsetup resume --noudevsync rklost$i; done
+	lt_teardown
+	if [ "${n25:-0}" = 0 ]; then
+		rk_skip_check "T25: nothing listed to write over"
+	elif lt_attach "$LT_DIR/cut" "$NDEV" &&
+	     sudo "$MDADM" --assemble --run $MD $(lt_devs $(lt_without $LT_MISS)) \
+		>/dev/null 2>&1; then
+		lt_mdname
+		v=$(lt_over check)
+		[ "$v" = "0 0" ] &&
+			rk_pass "T25: $n25 listed block(s) written, then a cut: all of them read back" ||
+			rk_fail "T25: $n25 listed block(s) written, then a cut: ${v% *} read as errors, ${v#* } wrong"
+	else
+		rk_fail "T25: no start after the second cut"
+	fi
+	lt_teardown
+	sudo rm -rf "$LT_DIR/cut"
+fi
+
+# ---- T26-T28: writes to a block while the list without it is being saved ----
+# lt_late again <blocks per row>     : "ok" or what returned too early / late
+# lt_late fail <blocks per row> <n..>: the members n.. fail during the save
+lt_late() {
+	sudo python3 - "$MD" "/sys/block/$MDNAME/md/rk_lost" "$@" <<'EOF2'
+import mmap, os, re, struct, subprocess, sys, threading, time
+dev, sysf, mode, row, kill = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5:]
+MS = "/sys/module/raidkm/parameters/lost_test_save_ms"
+fd = os.open(dev, os.O_RDWR | os.O_DIRECT)
+size = os.lseek(fd, 0, os.SEEK_END) // 4096
+def val(k): return int(re.search(r"^%s (\d+)" % k, open(sysf).read(), re.M)[1])
+def gen(): return val("generation")
+def delay(ms): open(MS, "w").write(str(ms))
+def bad(b):
+    try:
+        os.preadv(fd, [mmap.mmap(-1, 4096)], b * 4096)
+    except OSError:
+        return True
+    return False
+def write(b, n, c):
+    m = mmap.mmap(-1, n * 4096)
+    m[:] = c * (n * 4096)
+    try:
+        return os.pwritev(fd, [m], b * 4096) == n * 4096
+    except OSError:
+        return False
+def ndev(n): return "/dev/mapper/rklost" + n
+def out(n):	# how many of the members in kill the superblock on member n has out
+    f = os.open(ndev(n), os.O_RDONLY | os.O_DIRECT); m = mmap.mmap(-1, 4096)
+    os.preadv(f, [m], 4096); os.close(f)
+    top, = struct.unpack_from("<I", m, 220)
+    roles = struct.unpack_from("<%dH" % top, m, 256)
+    return sum(r >= 0xfffe for r in roles[:top])
+def dm(n, table):
+    subprocess.run(["dmsetup", "suspend", "--noflush", "rklost" + n], check=True)
+    subprocess.run(["dmsetup", "load", "rklost" + n, "--table", table], check=True)
+    subprocess.run(["dmsetup", "resume", "rklost" + n], check=True)
+lost = [b for b in range(size) if bad(b)]
+rows = sorted({b // row for b in lost})
+free = [r for r in range(size // row) if r not in rows]
+if not lost or not free:
+    print("none"); sys.exit()
+# a row with one listed block: only what is not saved yet can hold the row write back.  Put the others of the row with the fewest right
+b, *rest = min(([x for x in lost if x // row == r] for r in rows), key=len)
+if not all([write(x, 1, b"0") for x in rest]):
+    print("a listed block cannot be written"); sys.exit()
+# the blocks just listed are saved by now, and no save is left to come: the next one is of the writes below
+g0, t0 = gen(), time.time()
+while time.time() - t0 < 6:
+    time.sleep(0.2)
+    if gen() != g0:
+        g0, t0 = gen(), time.time()
+res, msg = {}, []
+delay(1200); t0 = time.time()
+def job(name, *a):
+    ok = write(*a); res[name] = (gen() - g0, time.time() - t0, ok)
+if mode == "again":
+    jobs = [("first", b, 1, b"1"), ("again", b, 1, b"2"), ("row", b // row * row, row, b"3"), ("other", free[-1] * row, 1, b"4")]
+    ts = [threading.Thread(target=job, args=a) for a in jobs]
+    for t in ts:
+        t.start(); time.sleep(0.3)
+    for t in ts:
+        t.join()
+    delay(0)
+    msg = ["%s returned before the save" % n for n in ("first", "again", "row") if res[n][0] < 1]
+    msg += ["%s failed" % n for n in res if not res[n][2]]
+    if res["other"][0]:
+        msg.append("a block that was never listed waited %.1f s" % (res["other"][1] - 0.9))
+else:
+    t = threading.Thread(target=job, args=("first", b, 1, b"1"), daemon=True)
+    # (not the missing one: it is there, but not in the array)
+    alive = [n for n in map(str, range(256)) if n not in kill and
+             os.path.exists(os.path.dirname(sysf) + "/dev-" + os.path.basename(os.path.realpath(ndev(n))))]
+    before, n0 = out(alive[0]), val("count"); t.start()
+    # its data is on the members and the block off the list: the save that lets the write return begins, its flush comes 1.2 s later
+    while val("count") == n0 and time.time() - t0 < 10:
+        time.sleep(0.01)
+    g0 = gen()
+    for n in kill:	# every write and flush fails (dm-error answers an empty flush with success)
+        start, sz, kind, base = subprocess.check_output(["dmsetup", "table", "rklost" + n], text=True).split(None, 3)
+        dm(n, "0 %s flakey %s 0 3600 1 error_writes" % (sz, base.strip()))
+    t.join(25); delay(0)
+    if t.is_alive():
+        msg.append("the write did not return")
+    elif len(kill) == 1:
+        if not res["first"][2]:
+            msg.append("the write failed")
+        if out(alive[0]) != before + 1:
+            msg.append("the write returned before the superblock had the member out")
+        if res["first"][0] < 2:
+            msg.append("the write returned after %d save(s): the list was saved without the block, though a member had not taken it" % res["first"][0])
+        if bad(b):
+            msg.append("the block does not read")
+print("saves at the return: %s" % ", ".join("%s %d after %.1f s" % (n, r[0], r[1]) for n, r in res.items()), file=sys.stderr)
+print("; ".join(msg) or "ok")
+EOF2
+}
+LT_TSAVE=/sys/module/raidkm/parameters/lost_test_save_ms
+sudo modprobe dm-flakey
+if [ -n "$LT_MISS" ] && [ -e $LT_TSAVE ]; then
+	lt_row=$(((NDEV - 2) * LT_CHUNK / 4))
+	lt_kill=$(lt_without $LT_MISS | head -3 | paste -sd' ')
+	for t in 26 27 28; do
+		lt_start $LT_MISS || continue
+		case $t in
+		26) v=$(lt_late again $lt_row); w="writes to a listed block, again and as a whole row: none returns before the save, others do not wait" ;;
+		27) v=$(lt_late fail $lt_row ${lt_kill%% *}); w="a member fails at the save: the write returns with the member out and the list saved again" ;;
+		28) v=$(lt_late fail $lt_row $lt_kill); w="too many fail at the save: the write returns"
+			timeout 30 sudo "$MDADM" --stop $MD >/dev/null 2>&1 || v="$v; the array does not stop" ;;
+		esac
+		echo 0 | sudo tee $LT_TSAVE >/dev/null
+		case $v in
+		ok) rk_pass "T$t: $w" ;;
+		none) rk_skip_check "T$t: nothing listed to write over" ;;
+		*) rk_fail "T$t: ${v:-no answer}" ;;
+		esac
+		lt_teardown
+	done
+fi
+
+# ---- T29: a member is replaced while listed blocks are written -------------
+# lt_spare <old> <new>: "ok", "again" (no save fell into that moment) or what
+# went wrong.  The replaced member goes out
+# of the array a moment before the superblock says so (lost_test_spare_ms makes
+# it long): a list saved in between must go on naming what it did, for a start
+# from that superblock takes the member as in sync, and it had no flush.
+lt_spare() {
+	sudo python3 - "$MD" "/sys/block/$MDNAME/md" "$@" <<'EOF2'
+import mmap, os, re, struct, sys, threading, time
+dev, md, old, new = sys.argv[1:5]
+P = "/sys/module/raidkm/parameters/"
+def ndev(n): return "/dev/mapper/rklost" + n
+def put(f, v): open(f, "w").write(str(v))
+def pread(f, off, n=4096):
+    fd = os.open(f, os.O_RDONLY | os.O_DIRECT); m = mmap.mmap(-1, n)
+    os.preadv(fd, [m], off); os.close(fd)
+    return m
+def val(k): return int(re.search(r"^%s (\d+)" % k, open(md + "/rk_lost").read(), re.M)[1])
+fd = os.open(dev, os.O_RDWR | os.O_DIRECT)
+size = os.lseek(fd, 0, os.SEEK_END) // 4096
+def bad(b):
+    try:
+        os.preadv(fd, [mmap.mmap(-1, 4096)], b * 4096)
+    except OSError:
+        return True
+    return False
+seen = next(str(n) for n in range(10) if str(n) != old and os.path.realpath(ndev(str(n))).split("/")[-1] in
+            [os.path.basename(d)[4:] for d in map(str, os.listdir(md)) if d.startswith("dev-")])
+sb = pread(ndev(seen), 4096)
+base = (struct.unpack_from("<Q", sb, 128)[0] + val("region")) * 512
+slot, = struct.unpack_from("<I", pread(ndev(old), 4096), 160)
+def sb_has_old(): return struct.unpack_from("<H", pread(ndev(seen), 4096), 256 + 2 * slot)[0] < 0xfffe
+def disk():	# generation and entries of the list a start would take
+    return max(struct.unpack_from("<QI", pread(ndev(seen), base + c * 128 * 4096), 8) for c in (0, 1))
+state = "%s/dev-%s/state" % (md, os.path.realpath(ndev(old)).split("/")[-1])
+def faulty():
+    try:
+        return "faulty" in open(state).read()
+    except OSError:
+        return True
+lost = [b for b in range(size) if bad(b)]
+if len(lost) < 40:
+    print("none"); sys.exit()
+todo, done, failed, stop, lock = list(lost), [], [], False, threading.Lock()
+def writer():
+    m = mmap.mmap(-1, 4096); m[:] = b"5" * 4096
+    while not stop:
+        with lock:
+            if not todo:
+                return
+            b = todo.pop()
+        try:
+            os.pwritev(fd, [m], b * 4096); done.append(b)
+        except OSError:
+            failed.append(b)
+# the copy waits halfway (the rest takes 0.1 s), writes begin, and it ends while their save waits
+short = int(open(md + "/sync_max").read().split()[0])
+put(md + "/sync_action", "idle")
+t0 = time.time()
+while time.time() - t0 < 40:
+    c = open(md + "/sync_completed").read().split()
+    if "recover" in open(md + "/sync_action").read() and c[0].isdigit() and int(c[0]) >= short:
+        break
+    time.sleep(0.05)
+else:
+    print("the copy did not get to %d: %s" % (short, " ".join(c))); sys.exit()
+put(P + "lost_test_save_ms", 1000); put(P + "lost_test_spare_ms", 6000)
+ts, n0 = [threading.Thread(target=writer, daemon=True) for _ in range(4)], val("count")
+for t in ts:
+    t.start()
+# a block is off the list: the save that lets its write return begins, with its flush 1 s later
+while time.time() - t0 < 50 and val("count") == n0:
+    time.sleep(0.005)
+g0, t1 = disk(), time.time()
+put(md + "/sync_max", "max")
+while time.time() - t0 < 60 and not faulty():
+    time.sleep(0.005)
+msg, saves, t2 = [], {}, time.time()
+while time.time() - t0 < 70:	# until the superblock has it out
+    g = disk()
+    if not sb_has_old():
+        break
+    if g[0] > g0[0] and g[0] not in saves:
+        saves[g[0]] = (g[1], time.time(), val("count"))
+    time.sleep(0.01)
+stop = True
+put(P + "lost_test_save_ms", 0); put(P + "lost_test_spare_ms", 0)
+for t in ts:
+    t.join(30)
+# saves whose flush, 1 s before their end, came after the member went out
+late = [v for g, v in sorted(saves.items()) if v[1] - 1 > t2]
+had = ([g0[1]] + [v[0] for g, v in sorted(saves.items()) if v not in late])[-1]
+print("spare: %d listed, first off the list after %.1f s, the member out %.2f s later, on disk %d until then, %s after; in memory %s" %
+      (len(lost), t1 - t0, t2 - t1, had, [v[0] for v in late], [v[2] for v in late]), file=sys.stderr)
+if not faulty() or sb_has_old():
+    msg.append("the member was not replaced")
+if late and min(v[0] for v in late) < had:
+    msg.append("the list on disk dropped %d block(s) before the superblock had the replaced member out" % (had - min(v[0] for v in late)))
+# a save that names more than memory lists has kept what is off the list
+again = not any(v[0] > v[2] for v in late)
+if any(t.is_alive() for t in ts):
+    msg.append("a write did not return")
+if failed:
+    msg.append("%d writes failed" % len(failed))
+now, was = {b for b in range(size) if bad(b)}, set(lost)
+if now & set(done):
+    msg.append("%d written blocks do not read" % len(now & set(done)))
+if now - was:
+    msg.append("%d blocks that did read are errors now: %s" % (len(now - was), sorted(now - was)[:4]))
+t1 = time.time()
+while disk()[1] != val("count") and time.time() - t1 < 15:
+    time.sleep(0.2)
+if disk()[1] != val("count"):
+    msg.append("the list on disk still names %d, in memory %d" % (disk()[1], val("count")))
+print("; ".join(msg) or ("again" if again else "ok"))
+EOF2
+}
+# lt_listed <n>: started without $LT_MISS, and with blocks listed whatever the
+# image has: 8 rows are checked while member n cannot be read
+lt_listed() {
+	local off len sz dev
+	lt_teardown
+	sudo rm -rf "$LT_DIR/deg"
+	sudo mkdir -p "$LT_DIR/deg"
+	sudo cp --sparse=always "$LT_DIR"/img/m*.img "$LT_DIR/deg/"
+	lt_attach "$LT_DIR/deg" "$NDEV" || return 1
+	sudo "$MDADM" --assemble --run --readonly $MD $(lt_devs $(lt_without $LT_MISS)) \
+		>/dev/null 2>&1 || return 1
+	lt_mdname
+	off=$(sudo "$MDADM" --examine /dev/mapper/rklost$1 | awk '/Data Offset/ {print $4}')
+	len=$((LT_CHUNK * 2 * 8))
+	read -r _ sz _ dev _ <<< "$(sudo dmsetup table rklost$1)"
+	printf '%s\n' "0 $off linear $dev 0" "$off $len error" \
+		"$((off + len)) $((sz - off - len)) linear $dev $((off + len))" |
+		sudo dmsetup load rklost$1 &&
+		sudo dmsetup suspend --noflush rklost$1 && sudo dmsetup resume rklost$1
+	lt_eio >/dev/null
+	echo "0 $sz linear $dev 0" | sudo dmsetup load rklost$1 &&
+		sudo dmsetup suspend --noflush rklost$1 && sudo dmsetup resume rklost$1
+	sudo "$MDADM" --readwrite $MD >/dev/null 2>&1
+}
+v=
+if [ -n "$LT_MISS" ] && [ -e /sys/module/raidkm/parameters/lost_test_spare_ms ]; then
+	lt_old=$(lt_without $LT_MISS | head -1)
+	for t in 1 2 3 4 5; do
+		lt_listed "$(lt_without $LT_MISS | sed -n 2p)" || { v="no start"; break; }
+		rk_wait_idle
+		sudo truncate -s "$LT_SZ" "$LT_DIR/deg/m10.img"
+		l=$(sudo losetup --direct-io=on -f --show "$LT_DIR/deg/m10.img")
+		echo "0 $(sudo blockdev --getsz "$l") linear $l 0" | sudo dmsetup create rklost10
+		echo frozen | sudo tee /sys/block/$MDNAME/md/sync_action >/dev/null
+		# (it goes on in steps of many rows: a whole number of 4 MiB)
+		echo $(($(cat /sys/block/$MDNAME/md/component_size) / 8192 * 8192)) |
+			sudo tee /sys/block/$MDNAME/md/sync_max >/dev/null
+		sudo "$MDADM" $MD --add-spare /dev/mapper/rklost10 >/dev/null 2>&1
+		if out=$(sudo "$MDADM" $MD --replace /dev/mapper/rklost$lt_old --with /dev/mapper/rklost10 2>&1); then
+			v=$(lt_spare "$lt_old" 10)
+		else
+			v="mdadm --replace: $out"
+		fi
+		echo 0 | sudo tee $LT_TSAVE /sys/module/raidkm/parameters/lost_test_spare_ms >/dev/null
+		lt_teardown
+		[ "$v" = again ] || break
+	done
+	case $v in
+	ok) rk_pass "T29: a member replaced while listed blocks are written: the list keeps naming them until the superblock has it out" ;;
+	none) rk_skip_check "T29: too few listed blocks" ;;
+	again) rk_skip_check "T29: no save fell between the member's end and the superblock, $t times" ;;
+	*) rk_fail "T29: ${v:-no answer}" ;;
+	esac
+fi
+
+# ---- T30: a write that completes while its stripe waits for a save --------------
+# lt_pair: "ok", "again" (not caught in the act) or what went wrong.  Two listed
+# blocks of one stripe are written at once, one to a member that takes 6 s.  A
+# direct read of the chunk of a third member, with a bad sector in another
+# stripe, has md handle ours in the middle (retry_aligned_read): the first write
+# waits for a save, the other completes meanwhile, and the save is not for it.
+lt_pair() {
+	sudo python3 - "$MD" "/sys/block/$MDNAME/md" "$LT_CHUNK" "$NDEV" <<'EOF2'
+import collections, mmap, os, re, subprocess, sys, threading, time
+dev, md, chunk, nd = sys.argv[1], sys.argv[2], int(sys.argv[3]) // 4, int(sys.argv[4])
+row = (nd - 2) * chunk
+MS = "/sys/module/raidkm/parameters/lost_test_save_ms"
+def name(n): return "rklost%d" % n
+def stat(n, k=0): return int(open("/sys/block/%s/stat" % os.path.basename(os.path.realpath("/dev/mapper/" + name(n)))).read().split()[k])	# reads done; 4: writes
+fd = os.open(dev, os.O_RDWR | os.O_DIRECT)
+size = os.lseek(fd, 0, os.SEEK_END) // 4096
+def read(b, n=1):
+    try:
+        os.preadv(fd, [mmap.mmap(-1, n * 4096)], b * 4096)
+    except OSError:
+        return False
+    return True
+def write(b, c=b"6"):
+    m = mmap.mmap(-1, 4096); m[:] = c * 4096
+    try:
+        os.pwritev(fd, [m], b * 4096)
+    except OSError:
+        return False
+    return True
+def member(b):	# the one a direct read of block b goes to
+    for _ in range(5):
+        c = [stat(n) for n in range(nd)]
+        for _ in range(20):
+            read(b)
+        d = [stat(n) - x for n, x in zip(range(nd), c)]
+        if max(d) >= 20 and sum(x >= 20 for x in d) == 1:
+            return d.index(max(d))
+    return None
+def entries():
+    return [tuple(map(int, l.split()[:2])) + ("final" in l,) for l in open(md + "/rk_lost_list")]
+def dm(n, table):
+    subprocess.run(["dmsetup", "load", name(n)], input=table, text=True, check=True)
+    subprocess.run(["dmsetup", "suspend", "--noflush", name(n)], check=True)
+    subprocess.run(["dmsetup", "resume", name(n)], check=True)
+lost = {b for b in range(8 * row) if not read(b)}
+# two chunks of a row that are listed, a third and a fourth that are not
+pick = None
+for r in range(8):
+    n = collections.Counter((b - r * row) // chunk for b in lost if b // row == r)
+    two = [c for c in n if n[c] == chunk]
+    rest = [c for c in range(nd - 2) if c not in n]
+    if len(two) == 2 and len(rest) >= 3:
+        pick = [r * row + c * chunk for c in two + rest[:2]]
+        busy = r * row + rest[2] * chunk + chunk - 1
+        break
+if not pick:
+    print("none"); sys.exit()
+a, b, c, d = pick
+# whose are they: a block of each that is good again tells
+if not (write(a) and write(b)):
+    print("a listed block cannot be written"); sys.exit()
+A, B, C, D = map(member, pick)
+if None in (A, B, C, D):
+    print("again"); sys.exit()
+off = 5			# block 5 of the chunks is written, block 9 of the third has the bad sector
+msect = (r * chunk + off) * 8
+# the first write to a listed block waits for a save that marks it (final): have that behind us, by a write of less than the block
+for x in (a, b):
+    f5 = os.open(dev, os.O_RDWR | os.O_DIRECT); m5 = mmap.mmap(-1, 4096)
+    try:
+        os.pwritev(f5, [memoryview(m5)[:512]], (x + off) * 4096)
+    except OSError:
+        pass
+print("pair: before", [e for e in entries() if e[1] == msect], file=sys.stderr)
+time.sleep(6)	# no save is left to come
+# our stripe out of the cache: the writes have to read, and that takes long enough for both to be in it
+n = open(md + "/stripe_cache_size").read()
+for x in ("17", n):
+    open(md + "/stripe_cache_size", "w").write(x)
+# keeps the array active: no superblock write to wait for on the slow member
+end = False
+def keep():
+    while not end:
+        write(busy); time.sleep(0.02)
+kp = threading.Thread(target=keep, daemon=True); kp.start(); time.sleep(1)
+data = int(re.search(r"Data Offset : (\d+)", subprocess.check_output(["mdadm", "--examine", "/dev/mapper/" + name(C)], text=True))[1])
+bads = data + (r * chunk + 9) * 8
+under = {}
+for n in (B, C, D):
+    under[n] = subprocess.check_output(["dmsetup", "table", name(n)], text=True).split()
+line = lambda n: "0 %s linear %s 0\n" % (under[n][1], under[n][3])
+sz, low = int(under[C][1]), under[C][3]
+subprocess.run(["dmsetup", "create", "rklost31"], input="0 8 delay %s %d 0 %s %d 6000\n" % (low, bads, low, bads), text=True, check=True)
+dm(B, "0 %s delay %s 0 0 %s 0 6000\n" % (under[B][1], under[B][3], under[B][3]))
+dm(D, "0 %s delay %s 0 400 %s 0 0\n" % (under[D][1], under[D][3], under[D][3]))	# both writes get into the stripe
+dm(C, "0 %d linear %s 0\n%d 8 flakey /dev/mapper/rklost31 0 0 3600 1 error_reads\n%d %d linear %s %d\n" % (bads, low, bads, bads + 8, sz - bads - 8, low, bads + 8))
+open(MS, "w").write("500")
+res, seen = {}, []
+def job(n, x): res[n] = write(x + off, b"7")
+ws = [threading.Thread(target=job, args=x, daemon=True) for x in (("a", a), ("b", b))]
+def look():
+    while len(res) < 2:
+        x = tuple(sorted(e[0] for e in entries() if e[1] == msect))
+        if not seen or seen[-1][1] != x:
+            seen.append((round(time.time() - t0, 3), x))
+        time.sleep(0.01)
+t0, w0 = time.time(), stat(A, 4)
+lk = threading.Thread(target=look, daemon=True); lk.start()
+for t in ws:
+    t.start()
+while time.time() - t0 < 15 and stat(A, 4) == w0:
+    time.sleep(0.01)
+time.sleep(0.3)	# all are written but for the slow one
+t1 = time.time() - t0
+rd = threading.Thread(target=read, args=(c, chunk), daemon=True); rd.start()
+time.sleep(0.2); dm(C, line(C))	# the bad sector is rewritten, and good when read again
+for t in ws + [rd]:
+    t.join(60)
+open(MS, "w").write("0"); end = True
+stuck = any(t.is_alive() for t in ws + [rd])
+for n in (B, D):
+    dm(n, line(n))
+subprocess.run(["dmsetup", "remove", "--retry", "rklost31"])
+print("pair: blocks %d and %d of members %d and %d, read of member %d after %.1f s; listed: %s" % (a + off, b + off, A, B, C, t1, seen), file=sys.stderr)
+msg = []
+if stuck:
+    msg.append("a write or the read did not return")
+if not all(res.values()):
+    msg.append("a write failed")
+for n, x in (("first", a), ("second", b)):
+    if not read(x + off):
+        msg.append("the %s write has returned, and its block reads as an error" % n)
+print("; ".join(msg) or ("ok" if any(x == (B,) and t >= t1 for t, x in seen) else "again"))	# not: the first one was through before the second came
+EOF2
+}
+v=
+if [ -n "$LT_MISS" ] && sudo modprobe dm-delay 2>/dev/null; then
+	for t in 1 2 3; do
+		lt_listed "$(lt_without $LT_MISS | sed -n 2p)" || { v="no start"; break; }
+		rk_wait_idle
+		sudo dd if=/dev/zero of=/dev/mapper/rklost$LT_MISS bs=1M count=8 oflag=direct status=none
+		sudo "$MDADM" --zero-superblock /dev/mapper/rklost$LT_MISS >/dev/null 2>&1
+		sudo "$MDADM" $MD --add /dev/mapper/rklost$LT_MISS >/dev/null 2>&1
+		sleep 1; rk_wait_idle
+		# its writes would wait for the slow member too
+		sudo "$MDADM" --grow $MD --bitmap=none >/dev/null 2>&1
+		v=$(lt_pair)
+		echo 0 | sudo tee $LT_TSAVE >/dev/null
+		lt_teardown
+		[ "$v" = again ] || break
+	done
+	case $v in
+	ok) rk_pass "T30: a write that completes while its stripe waits for a save leaves the list too" ;;
+	none) rk_skip_check "T30: no stripe with two listed blocks" ;;
+	again) rk_skip_check "T30: the stripe was not handled between the two writes, $t times" ;;
+	*) rk_fail "T30: ${v:-no answer}" ;;
+	esac
+else
+	rk_skip_check "T30: no dm-delay"
 fi
 
 # ---- T9: read-only start writes nothing; the first write saves ------------

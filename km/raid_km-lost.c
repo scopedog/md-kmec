@@ -10,6 +10,7 @@
 #include <linux/crc32c.h>
 #include <linux/bitmap.h>
 #include <linux/math64.h>
+#include <linux/delay.h>
 
 #include "md.h"
 #include "raid_km.h"
@@ -19,6 +20,7 @@
 #include "raid_km_lost.h"
 
 #define RK_LOST_LAZY_DELAY	(5 * HZ)
+#define RK_LOST_SB_DELAY	(HZ / 10)	/* a superblock write is under way */
 
 struct rk_lost_hdr {
 	__le32	magic;
@@ -200,8 +202,10 @@ static int rk_lost_load(struct raidkm_lost *lo)
 			       mdname(mddev), count);
 			return xa_err(old);
 		}
-		if (!old)
+		if (!old) {
 			atomic_long_inc(&lo->count);
+			atomic_long_inc(&lo->used);
+		}
 	}
 	lo->gen = bestgen;
 	lo->il_nonce = le32_to_cpu(((struct rk_lost_hdr *)best)->il_nonce);
@@ -230,27 +234,198 @@ static int rk_lost_load(struct raidkm_lost *lo)
 
 /* ---- save ------------------------------------------------------------ */
 
-/* write page @p of copy @c (in lo->bounce) to every member; 0 = none took it */
-static int rk_lost_write_page(struct raidkm_lost *lo, int c, u32 p)
+struct rk_lost_io {
+	atomic_t		pending;
+	struct completion	done;
+};
+
+/* one member's part of a save */
+struct rk_lost_mio {
+	struct md_rdev		*rdev;
+	struct bio		bio;
+};
+
+static void rk_lost_io_end(struct bio *bio)
+{
+	struct rk_lost_io *io = bio->bi_private;
+
+	if (atomic_dec_and_test(&io->pending))
+		complete(&io->done);
+}
+
+/* where sync_page_io() would put it */
+static sector_t rk_lost_dev_sector(struct md_rdev *rdev, sector_t s)
+{
+	struct mddev *mddev = rdev->mddev;
+
+	if (mddev->reshape_position != MaxSector &&
+	    mddev->reshape_backwards == (s >= mddev->reshape_position))
+		return s + rdev->new_data_offset;
+	return s + rdev->data_offset;
+}
+
+/*
+ * One bio to every member, all at once: @len bytes of @buf to member sector
+ * @s, or with @len 0 a cache flush.  A member that fails it is failed.  How
+ * many took it; @bad: how many did not.  Under save_mutex, and nothing is
+ * allocated: writes wait for a save, also those that are to free memory.
+ */
+static int rk_lost_to_members(struct raidkm_lost *lo, blk_opf_t op, sector_t s,
+			      void *buf, unsigned int len, int *bad)
 {
 	struct r5conf *conf = lo->conf;
-	struct mddev *mddev = conf->mddev;
-	sector_t s = rk_lost_copy(lo, c) + (sector_t)p * (RK_LOST_PAGE >> 9);
-	int slot, ok = 0;
+	int i, ok = 0, nv = 0, rd = min(conf->raid_disks, lo->nmio / 2);
+	struct rk_lost_io io;
+	unsigned int off;
 
-	for (slot = 0; slot < conf->raid_disks * 2; slot++) {
-		struct md_rdev *rdev = raidkm_rowmap_member(conf, slot);
+	for (off = 0; off < len; off += PAGE_SIZE, nv++) {
+		void *b = buf + off;
 
-		if (!rdev)
+		lo->bvec[nv].bv_page = is_vmalloc_addr(b) ?
+			vmalloc_to_page(b) : virt_to_page(b);
+		lo->bvec[nv].bv_len = min_t(unsigned int, len - off, PAGE_SIZE);
+		lo->bvec[nv].bv_offset = 0;
+	}
+	atomic_set(&io.pending, 1);
+	init_completion(&io.done);
+	/* replacements, then members: one that takes its slot over meanwhile
+	 * (raid5_remove_disk: rdev first) is seen as one or the other */
+	for (i = 0; i < rd * 2; i++) {
+		struct rk_lost_mio *t = &lo->mio[i];
+
+		if (i == rd)
+			smp_rmb();	/* raid5_remove_disk */
+		t->rdev = raidkm_rowmap_member(conf, i < rd ? 2 * i + 1 :
+							      2 * (i - rd));
+		if (!t->rdev)
 			continue;
-		if (sync_page_io(rdev, s, RK_LOST_PAGE, lo->bounce,
-				 REQ_OP_WRITE | REQ_SYNC | REQ_FUA, false))
+		bio_init(&t->bio, t->rdev->bdev, len ? lo->bvec : NULL,
+			 len ? RK_LOST_COPY_PAGES : 0, op);
+		if (len) {
+			t->bio.bi_iter.bi_sector =
+				rk_lost_dev_sector(t->rdev, s);
+			t->bio.bi_iter.bi_size = len;
+			t->bio.bi_vcnt = nv;
+		}
+		t->bio.bi_private = &io;
+		t->bio.bi_end_io = rk_lost_io_end;
+		atomic_inc(&io.pending);
+		submit_bio(&t->bio);
+	}
+	if (atomic_dec_and_test(&io.pending))
+		complete(&io.done);
+	wait_for_completion_io(&io.done);
+	for (i = 0; i < rd * 2; i++) {
+		struct rk_lost_mio *t = &lo->mio[i];
+
+		if (!t->rdev)
+			continue;
+		if (t->bio.bi_status) {
+			md_error(conf->mddev, t->rdev);
+			if (bad)
+				(*bad)++;
+		} else {
 			ok++;
-		else
-			md_error(mddev, rdev);
-		rdev_dec_pending(rdev, mddev);
+		}
+		bio_uninit(&t->bio);
+		rdev_dec_pending(t->rdev, conf->mddev);
 	}
 	return ok;
+}
+
+/* write pages @p.. of copy @c from @buf (page aligned); 0 = no member took it */
+static int rk_lost_write(struct raidkm_lost *lo, int c, u32 p, void *buf,
+			 unsigned int len)
+{
+	return rk_lost_to_members(lo, REQ_OP_WRITE | REQ_SYNC | REQ_FUA,
+				  rk_lost_copy(lo, c) +
+				  (sector_t)p * (RK_LOST_PAGE >> 9), buf, len,
+				  NULL);
+}
+
+/* raid5_error() has a member Faulty, from @begin until the flag is set that
+ * holds writes back until the superblock says so (MD_SB_CHANGE_PENDING) */
+void raidkm_lost_failing(struct r5conf *conf, bool begin)
+{
+	struct raidkm_lost *lo = conf->lost;
+
+	if (!lo)
+		return;
+	if (begin) {
+		atomic_inc(&lo->failing);
+		smp_mb__after_atomic();
+	} else {
+		smp_mb__before_atomic();
+		if (atomic_dec_and_test(&lo->failing)) {
+			/* md_error() does not, for an array past its limit */
+			md_wakeup_thread(conf->mddev->thread);
+			wake_up(&conf->mddev->sb_wait);
+		}
+	}
+}
+
+/* a member failed, and the superblock does not say so yet: after a crash it
+ * would be back in sync, without what it missed */
+static bool rk_lost_sb_behind(struct raidkm_lost *lo)
+{
+	smp_rmb();		/* after its Faulty was seen (rk_rm_member) */
+	if (atomic_read(&lo->failing))
+		return true;
+	smp_rmb();		/* raidkm_lost_failing */
+	return test_bit(MD_SB_CHANGE_PENDING, &lo->conf->mddev->sb_flags);
+}
+
+/*
+ * A block may leave the list on disk only after its data is there: what a
+ * member still holds in its cache is gone with the power, and the block would
+ * read as whatever was there before, without an error.  A member that cannot
+ * flush is failed; but until the superblock says so, or with more failed than
+ * there is parity for, the blocks stay named.  (A member that fails after its
+ * flush has the data.)
+ */
+static bool rk_lost_flush_members(struct raidkm_lost *lo)
+{
+	int bad = 0;
+
+	return rk_lost_to_members(lo, REQ_OP_WRITE | REQ_PREFLUSH, 0, NULL, 0,
+				  &bad) &&
+	       !bad && !rk_lost_sb_behind(lo) &&
+	       !test_bit(MD_BROKEN, &lo->conf->mddev->flags);
+}
+
+/* blocks that were off the list before save @seq began: no list on disk that
+ * a start would take names them now */
+static void rk_lost_gone_saved(struct raidkm_lost *lo, unsigned long seq)
+{
+	unsigned long key;
+	void *v;
+
+	xa_for_each(&lo->map, key, v)
+		if (!rk_lost_listed(v) && xa_to_value(v) / RK_LOST_GONE < seq &&
+		    xa_cmpxchg(&lo->map, key, v, NULL, GFP_NOIO) == v) {
+			atomic_long_dec(&lo->used);
+			smp_mb__after_atomic();	/* raidkm_lost_full() */
+			atomic_long_dec(&lo->ngone);
+		}
+}
+
+static unsigned int lost_test_save_ms;
+module_param(lost_test_save_ms, uint, 0644);
+MODULE_PARM_DESC(lost_test_save_ms,
+		 "TESTING ONLY: a save of the lost list waits so long before its flush, and before its header");
+
+static void rk_lost_set_ent(struct raidkm_lost *lo, u32 n, unsigned long key,
+			    void *v)
+{
+	struct rk_lost_ent *e = (struct rk_lost_ent *)lo->ents + n;
+
+	memset(e, 0, sizeof(*e));
+	e->msect = cpu_to_le64(rk_lost_key_msect(key));
+	e->member = cpu_to_le32(key & 0xff);
+	/* a block that a write put right must not be restored from the member
+	 * that missed the write: FINAL */
+	e->flags = cpu_to_le32(xa_to_value(v) == RK_LOST_RESTORABLE ? 0 :
+			       RK_LOST_F_FINAL);
 }
 
 /*
@@ -258,19 +433,25 @@ static int rk_lost_write_page(struct raidkm_lost *lo, int c, u32 p)
  * did not use: entries first, then the header, each with FUA, so a crash
  * leaves the previous copy the newest good one.  0 or -errno; on an error
  * the caller must not act as if the list were on disk.
+ *
+ * Blocks that a write has put right are left out -- unless their data may not
+ * be on every member that counts (rk_lost_flush_members): the list goes out
+ * all the same, others wait for what is new in it, but names them too.
+ * @kept: that happened (or the save failed); they need another save, once the
+ * superblock is written.
  */
-int raidkm_lost_save(struct r5conf *conf)
+static int rk_lost_save(struct r5conf *conf, bool *kept)
 {
 	struct raidkm_lost *lo = conf->lost;
 	struct rk_lost_hdr *h;
-	u8 *ents;
 	unsigned long key;
 	void *v;
-	u32 count = 0, p, pages;
+	unsigned long seq;
+	u32 count = 0, ngone = 0, p;
 	int c, ret = 0;
+	bool drop = true;
 
-	if (!lo)
-		return 0;
+	*kept = true;
 	/* read-only or auto-read-only (mddev->ro != MD_RDWR): nothing is
 	 * written to the members; raidkm_lost_bio() saves before the first
 	 * write, raid5_sync_request() before a pass */
@@ -279,40 +460,50 @@ int raidkm_lost_save(struct r5conf *conf)
 		return 0;
 	}
 	/* what the list says may follow from replayed snapshot records */
-	if (raidkm_snap_settle(conf))
+	if (raidkm_snap_settle(conf)) {
+		WRITE_ONCE(lo->save_failed, true);
 		return -EIO;
-	ents = vzalloc((size_t)(RK_LOST_COPY_PAGES - 1) * RK_LOST_PAGE);
-	if (!ents)
-		return -ENOMEM;
+	}
 	mutex_lock(&lo->save_mutex);
-	lo->dirty = false;
+	WRITE_ONCE(lo->dirty, false);
 	WRITE_ONCE(lo->final_pending, false);
 	bitmap_zero(lo->returning_scratch, RK_LOST_MAXDISKS);
+	xa_lock(&lo->map);	/* what goes off the list now: the next save */
+	seq = ++lo->save_seq;
+	xa_unlock(&lo->map);
+	if (unlikely(lost_test_save_ms))
+		msleep(lost_test_save_ms);
+	/* the listed ones from the front, the others from the end */
 	xa_for_each(&lo->map, key, v) {
-		__set_bit(key & 0xff, lo->returning_scratch);
-		struct rk_lost_ent *e = (struct rk_lost_ent *)ents + count;
-
-		if (count == RK_LOST_MAX) {
-			ret = -ENOSPC;
-			break;
-		}
-		e->msect = cpu_to_le64(rk_lost_key_msect(key));
-		e->member = cpu_to_le32(key & 0xff);
-		e->flags = cpu_to_le32(xa_to_value(v) == RK_LOST_FINAL ?
-				       RK_LOST_F_FINAL : 0);
-		count++;
-	}
-	if (ret)
-		goto out;
-	c = (lo->gen + 1) & 1;
-	pages = DIV_ROUND_UP(count * RK_LOST_ENTRY, RK_LOST_PAGE);
-	for (p = 0; p < pages; p++) {
-		memcpy(page_address(lo->bounce), ents + (size_t)p * RK_LOST_PAGE,
-		       RK_LOST_PAGE);
-		if (!rk_lost_write_page(lo, c, p + 1)) {
-			ret = -EIO;
+		if (WARN_ON_ONCE(count + ngone == RK_LOST_MAX)) {
+			ret = -ENOSPC;		/* raidkm_lost_add: never */
 			goto out;
 		}
+		if (rk_lost_listed(v)) {
+			__set_bit(key & 0xff, lo->returning_scratch);
+			rk_lost_set_ent(lo, count++, key, v);
+		} else {
+			rk_lost_set_ent(lo, RK_LOST_MAX - ++ngone, key, v);
+		}
+	}
+	/* the writes of all that were off the list when we passed are complete:
+	 * the flush is after that.  (What we saw, not lo->ngone: that is
+	 * counted a moment after the entry changes.) */
+	if (ngone)
+		drop = rk_lost_flush_members(lo);
+	if (!drop) {
+		memmove(lo->ents + (size_t)count * RK_LOST_ENTRY,
+			lo->ents + (size_t)(RK_LOST_MAX - ngone) * RK_LOST_ENTRY,
+			(size_t)ngone * RK_LOST_ENTRY);
+		count += ngone;
+	}
+	c = (lo->gen + 1) & 1;
+	p = round_up(count * RK_LOST_ENTRY, RK_LOST_PAGE);
+	memset(lo->ents + (size_t)count * RK_LOST_ENTRY, 0,
+	       p - count * RK_LOST_ENTRY);
+	if (count && !rk_lost_write(lo, c, 1, lo->ents, p)) {
+		ret = -EIO;
+		goto out;
 	}
 	/* a member back in sync with nothing listed needs no event count */
 	for (p = 0; p < RK_LOST_MAXDISKS && p < conf->raid_disks; p++) {
@@ -345,25 +536,51 @@ int raidkm_lost_save(struct r5conf *conf)
 	}
 	h->il_nonce = cpu_to_le32(lo->il_nonce);
 	h->il_mask = cpu_to_le32(lo->il_mask);
-	h->ecrc = cpu_to_le32(crc32c(0, ents, (size_t)count * RK_LOST_ENTRY));
+	h->ecrc = cpu_to_le32(crc32c(0, lo->ents,
+				     (size_t)count * RK_LOST_ENTRY));
 	h->hcrc = cpu_to_le32(rk_lost_hcrc(h));
-	if (!rk_lost_write_page(lo, c, 0)) {
+	if (unlikely(lost_test_save_ms))
+		msleep(lost_test_save_ms);
+	if (!rk_lost_write(lo, c, 0, h, RK_LOST_PAGE)) {
 		ret = -EIO;
 		goto out;
 	}
 	lo->gen++;
 	WRITE_ONCE(lo->ro_pending, false);
 	atomic64_inc(&lo->saves);
+	if (drop) {
+		rk_lost_gone_saved(lo, seq);
+		*kept = false;
+	} else {
+		WRITE_ONCE(lo->dirty, true);
+	}
 out:
+	WRITE_ONCE(lo->save_failed, ret != 0);
 	if (ret) {
-		lo->dirty = true;
+		WRITE_ONCE(lo->dirty, true);
 		WRITE_ONCE(lo->final_pending, true);
 		atomic64_inc(&lo->save_errors);
 		pr_err_ratelimited("md/raid:%s: lost list: save failed (%d)\n",
 				   mdname(conf->mddev), ret);
 	}
 	mutex_unlock(&lo->save_mutex);
-	vfree(ents);
+	return ret;
+}
+
+int raidkm_lost_save(struct r5conf *conf)
+{
+	struct raidkm_lost *lo = conf->lost;
+	bool kept;
+	int ret;
+
+	if (!lo)
+		return 0;
+	ret = rk_lost_save(conf, &kept);
+	/* named still: again once the superblock is written.  Not with the
+	 * array failed, that stays */
+	if (!ret && kept && raidkm_lost_unsaved_any(lo) &&
+	    !test_bit(MD_BROKEN, &conf->mddev->flags))
+		mod_delayed_work(system_wq, &lo->lazy, RK_LOST_SB_DELAY);
 	return ret;
 }
 
@@ -372,8 +589,152 @@ static void rk_lost_lazy_fn(struct work_struct *work)
 	struct raidkm_lost *lo = container_of(to_delayed_work(work),
 					      struct raidkm_lost, lazy);
 
-	if (READ_ONCE(lo->dirty) && !READ_ONCE(lo->conf->mddev->ro))
-		raidkm_lost_save(lo->conf);
+	struct mddev *mddev = lo->conf->mddev;
+
+	if (!READ_ONCE(lo->dirty) || READ_ONCE(mddev->ro))
+		return;
+	/* no waiting: a stop cancels us with the array's mutex held, which the
+	 * superblock write needs */
+	if (rk_lost_sb_behind(lo) && !test_bit(MD_BROKEN, &mddev->flags)) {
+		md_wakeup_thread(mddev->thread);
+		queue_delayed_work(system_wq, &lo->lazy, RK_LOST_SB_DELAY);
+		return;
+	}
+	raidkm_lost_save(lo->conf);
+}
+
+/*
+ * The same, and 0 only if no list on disk names a block any more that was off
+ * the list when we were called.  That may take the superblock to be written
+ * first (a member failed): @wait, in jiffies, is how long.  MAX_SCHEDULE_TIMEOUT
+ * only where nobody waits for us with the array's mutex held, which that write
+ * needs; never from raid5d, which does it.
+ */
+int raidkm_lost_save_gone(struct r5conf *conf, long wait)
+{
+	struct raidkm_lost *lo = conf->lost;
+	struct mddev *mddev = conf->mddev;
+	unsigned long start = jiffies;
+	bool kept;
+	int ret;
+
+	if (!lo)
+		return 0;
+	for (;;) {
+		ret = rk_lost_save(conf, &kept);
+		if (ret || !kept)
+			break;
+		ret = -EIO;
+		/* another save helps once the superblock is written.  (md may
+		 * drop MD_SB_CHANGE_PENDING without a wake-up: look again.) */
+		while (rk_lost_sb_behind(lo) && !READ_ONCE(mddev->ro) &&
+		       !test_bit(MD_BROKEN, &mddev->flags) &&
+		       (wait == MAX_SCHEDULE_TIMEOUT ||
+			time_before(jiffies, start + wait))) {
+			md_wakeup_thread(mddev->thread);
+			wait_event_timeout(mddev->sb_wait,
+					   !rk_lost_sb_behind(lo), HZ / 2);
+		}
+		/* with the array failed an error is what these blocks should
+		 * read as; read-only, nothing is written */
+		if (test_bit(MD_BROKEN, &mddev->flags) ||
+		    READ_ONCE(mddev->ro) ||
+		    (wait != MAX_SCHEDULE_TIMEOUT &&
+		     !time_before(jiffies, start + wait)))
+			break;
+	}
+	if (ret && !test_bit(MD_BROKEN, &mddev->flags))
+		mod_delayed_work(system_wq, &lo->lazy, RK_LOST_SB_DELAY);
+	return ret;
+}
+
+/* the stripes of raidkm_lost_ack_wait(): one save for all that came meanwhile */
+static void rk_lost_ack_fn(struct work_struct *work)
+{
+	struct raidkm_lost *lo = container_of(work, struct raidkm_lost,
+					      ack_work);
+	struct stripe_head *sh;
+	unsigned int noio;
+	LIST_HEAD(done);
+	int err;
+
+	spin_lock_irq(&lo->ack_lock);
+	list_splice_init(&lo->ack_list, &done);
+	spin_unlock_irq(&lo->ack_lock);
+	if (list_empty(&done))
+		return;
+	noio = memalloc_noio_save();
+	/* An error is not theirs: their data is on the members.  No member
+	 * takes a list any more, or too many failed. */
+	err = raidkm_lost_save_gone(lo->conf, MAX_SCHEDULE_TIMEOUT);
+	memalloc_noio_restore(noio);
+	while (!list_empty(&done)) {
+		sh = list_first_entry(&done, struct stripe_head, lost_list);
+		if (err)
+			set_bit(STRIPE_LOST_NOSAVE, &sh->state);
+		list_del_init_careful(&sh->lost_list);	/* after the mark */
+		set_bit(STRIPE_HANDLE, &sh->state);
+		raid5_release_stripe(sh);
+	}
+}
+
+/*
+ * The writes of @head_sh (and its batch) are complete and about to return: the
+ * blocks that they covered leave the list.  True: the list on disk still names
+ * one that they wrote to.  After a crash it would read as an error although
+ * its write had returned, so the stripe is held, as it is, until a save without
+ * the block is done (rk_lost_ack_fn).  No memory for it: the write may be there
+ * to free some, and a save that waits for the superblock needs raid5d, our
+ * caller, to go on.
+ *
+ * Looked at again after the save: what it was for is off the list for good
+ * then, and a write that completed meanwhile is not covered by it.  @nosave: it
+ * failed, and so will the next: no wait, but the blocks still leave the list.
+ */
+bool raidkm_lost_ack_wait(struct r5conf *conf, struct stripe_head *head_sh,
+			  bool nosave)
+{
+	struct raidkm_lost *lo = conf->lost;
+	struct stripe_head *sh = head_sh;
+	bool wait = false;
+	int i;
+
+	do {
+		for (i = sh->disks; i--; ) {
+			struct r5dev *hdev = &head_sh->dev[i];
+			struct r5dev *dev = &sh->dev[i];
+			int member;
+
+			/* as handle_stripe_clean_event() */
+			if (!hdev->written || test_bit(R5_LOCKED, &hdev->flags) ||
+			    !(test_bit(R5_UPTODATE, &hdev->flags) ||
+			      test_bit(R5_Discard, &hdev->flags) ||
+			      test_bit(R5_SkipCopy, &hdev->flags)))
+				continue;
+			member = raidkm_sh_member(conf, sh, i);
+			/* a block written whole reads again */
+			if (test_and_clear_bit(R5_LostClear, &dev->flags))
+				raidkm_lost_clear(conf, sh->sector,
+						  RAID5_STRIPE_SECTORS(conf),
+						  member);
+			wait |= raidkm_lost_unsaved(conf, sh->sector,
+						    RAID5_STRIPE_SECTORS(conf),
+						    member);
+		}
+		if (sh->batch_head)
+			sh = list_first_entry(&sh->batch_list,
+					      struct stripe_head, batch_list);
+	} while (sh != head_sh);
+	if (!wait || nosave)
+		return false;
+	atomic_inc(&head_sh->count);	/* until rk_lost_ack_fn() */
+	spin_lock_irq(&lo->ack_lock);
+	list_add_tail(&head_sh->lost_list, &lo->ack_list);
+	spin_unlock_irq(&lo->ack_lock);
+	/* not lo->dwq: its bios may all wait for a suspend to end, and that waits
+	 * for these */
+	queue_work(lo->awq, &lo->ack_work);
+	return true;
 }
 
 /* ---- the intent log's devices ----------------------------------------- */
@@ -438,10 +799,21 @@ void raidkm_lost_note_failure(struct r5conf *conf)
 	queue_work(system_unbound_wq, &lo->vclear);
 }
 
-/* no room for another entry */
+/* no room for another entry, and no save will make any: read-only, or saves
+ * fail, or the array has, and then what is off the list stays named
+ * (rk_lost_flush_members) */
 bool raidkm_lost_full(struct r5conf *conf)
 {
-	return atomic_long_read(&conf->lost->count) >= RK_LOST_MAX;
+	struct raidkm_lost *lo = conf->lost;
+
+	if (raidkm_lost_unsaved_any(lo) && !READ_ONCE(lo->save_failed) &&
+	    !READ_ONCE(conf->mddev->ro) &&
+	    !test_bit(MD_BROKEN, &conf->mddev->flags))
+		return false;
+	/* the save that left nothing has given its room back before
+	 * (rk_lost_gone_saved) */
+	smp_rmb();
+	return atomic_long_read(&lo->used) >= RK_LOST_MAX;
 }
 
 /*
@@ -597,7 +969,7 @@ bool raidkm_lost_has(struct r5conf *conf, sector_t msect, int member)
 
 	if (!lo || !atomic_long_read(&lo->count))
 		return false;
-	return xa_load(&lo->map, rk_lost_key(msect, member)) != NULL;
+	return rk_lost_listed(xa_load(&lo->map, rk_lost_key(msect, member)));
 }
 
 /* in memory only: the caller saves before anything depends on it */
@@ -614,7 +986,8 @@ void raidkm_lost_verified_all(struct r5conf *conf)
 }
 
 /*
- * 1 = added, 0 = it was listed already, or -errno.  In memory only.  A
+ * 1 = added, 0 = it was listed already, or -errno: -ENOSPC, the list is full;
+ * -EAGAIN, there is room after raidkm_lost_save_gone().  In memory only.  A
  * member's copy is the right data only if it dropped out with this crash
  * (fresh), and only for a block nothing could write since.  Anything else
  * reads as an error until overwritten.
@@ -638,7 +1011,8 @@ int raidkm_lost_add(struct r5conf *conf, sector_t msect, int member,
 		(when == RK_LOST_AT_START ||
 		 (when == RK_LOST_FIRST && !atomic_read(&lo->vepoch)));
 	unsigned long key = rk_lost_key(msect, member);
-	void *old;
+	bool slot, again = false;
+	void *old, *cur;
 
 	/* the intent log may name a stripe of a row nothing was written to, or
 	 * of a row no snapshot or origin holds: nothing is lost there
@@ -646,19 +1020,43 @@ int raidkm_lost_add(struct r5conf *conf, sector_t msect, int member,
 	if (when == RK_LOST_AT_START &&
 	    test_bit(div_u64(msect, conf->chunk_sectors), lo->whole))
 		return 0;
+retry:
 	/* reserve the slot first: row checks run side by side */
-	if (!atomic_long_add_unless(&lo->count, 1, RK_LOST_MAX))
-		return xa_load(&lo->map, key) ? 0 : -ENOSPC;
-	/* an entry there already stays: FINAL must not become restorable */
-	old = xa_cmpxchg(&lo->map, key, NULL,
-			 xa_mk_value(restorable ? RK_LOST_RESTORABLE :
-				     RK_LOST_FINAL), GFP_NOIO);
-	if (xa_is_err(old) || old)
+	slot = atomic_long_add_unless(&lo->used, 1, RK_LOST_MAX);
+	atomic_long_inc(&lo->count);	/* before the entry: readers look here */
+	/* an entry there already stays: FINAL must not become restorable.  One
+	 * that a write put right (RK_LOST_GONE) is lost again */
+	old = xa_load(&lo->map, key);
+	do {
+		cur = old;
+		if (rk_lost_listed(cur))
+			break;
+		if (!cur && !slot) {
+			atomic_long_dec(&lo->count);
+			if (raidkm_lost_full(conf))
+				return -ENOSPC;
+			/* blocks off the list take room until it is saved */
+			if (again)
+				return -EAGAIN;
+			again = true;
+			raidkm_lost_save(conf);
+			goto retry;
+		}
+		old = xa_cmpxchg(&lo->map, key, cur,
+				 xa_mk_value(restorable && !cur ?
+					     RK_LOST_RESTORABLE :
+					     RK_LOST_FINAL), GFP_NOIO);
+	} while (old != cur && !xa_is_err(old));
+	if (slot && (xa_is_err(old) || cur))
+		atomic_long_dec(&lo->used);	/* failed, or it had one */
+	if (xa_is_err(old) || rk_lost_listed(cur))
 		atomic_long_dec(&lo->count);	/* failed, or already listed */
 	if (xa_is_err(old))
 		return xa_err(old);
-	if (old)
+	if (rk_lost_listed(cur))
 		return 0;
+	if (cur)
+		atomic_long_dec(&lo->ngone);
 	/* not from the list on disk: lost by the crash this start is after.
 	 * A carried one is not: its stripe is right as it is, the block in it
 	 * is not the data (raidkm_lost_unlist_new must leave it) */
@@ -745,9 +1143,36 @@ void raidkm_lost_unlist_new(struct r5conf *conf, sector_t msect,
 }
 
 /*
+ * Take a block off the list; it stays in the map as RK_LOST_GONE while the
+ * list on disk names it.  No memory needed: the slot is there.
+ */
+static bool rk_lost_put_gone(struct raidkm_lost *lo, unsigned long key)
+{
+	bool listed;
+
+	xa_lock(&lo->map);
+	listed = rk_lost_listed(xa_load(&lo->map, key));
+	if (listed) {
+		/* save_seq with the lock: a save sees the block gone, or its
+		 * number is above ours */
+		__xa_store(&lo->map, key,
+			   xa_mk_value(lo->save_seq * RK_LOST_GONE), GFP_ATOMIC);
+		__xa_clear_mark(&lo->map, key, RK_LOST_NEW);
+		atomic_long_inc(&lo->ngone);
+		smp_mb__after_atomic();	/* never in neither: raidkm_lost_busy */
+		atomic_long_dec(&lo->count);
+		atomic64_inc(&lo->cleared);
+	}
+	xa_unlock(&lo->map);
+	return listed;
+}
+
+/*
  * [msect, msect + sectors) of @member was written whole and the write is
- * complete: its blocks read correctly again.  Saved lazily -- an entry that
- * survives a crash only costs a read error on a good block.
+ * complete: its blocks read correctly again.  The write, and others to these
+ * blocks, must not return before the list is saved (raidkm_lost_ack_wait): a
+ * crash would leave a read error on a good block.  Without such a write (what
+ * recovery put right) the lazy save is enough.
  */
 void raidkm_lost_clear(struct r5conf *conf, sector_t msect,
 		       unsigned int sectors, int member)
@@ -758,30 +1183,46 @@ void raidkm_lost_clear(struct r5conf *conf, sector_t msect,
 
 	if (!lo || !atomic_long_read(&lo->count))
 		return;
-	for (s = msect & ~7ULL; s + 8 <= msect + sectors; s += 8) {
-		if (xa_erase(&lo->map, rk_lost_key(s, member))) {
-			atomic_long_dec(&lo->count);
-			atomic64_inc(&lo->cleared);
-			any = true;
-		}
-	}
+	for (s = msect & ~7ULL; s + 8 <= msect + sectors; s += 8)
+		any |= rk_lost_put_gone(lo, rk_lost_key(s, member));
 	if (any) {
 		WRITE_ONCE(lo->dirty, true);
 		queue_delayed_work(system_wq, &lo->lazy, RK_LOST_LAZY_DELAY);
 	}
 }
 
-/* any entry in member row @row (all members) */
+/* does the list on disk still name a block that a write has put right? */
+bool raidkm_lost_unsaved(struct r5conf *conf, sector_t msect,
+			 unsigned int sectors, int member)
+{
+	struct raidkm_lost *lo = conf->lost;
+	sector_t s;
+	void *v;
+
+	if (!lo || !raidkm_lost_unsaved_any(lo))
+		return false;
+	for (s = msect & ~7ULL; s < msect + sectors; s += 8) {
+		v = xa_load(&lo->map, rk_lost_key(s, member));
+		if (v && !rk_lost_listed(v))
+			return true;
+	}
+	return false;
+}
+
+/*
+ * any entry in member row @row (all members), or a block that is off the list
+ * but not saved so: the stripe path makes a write wait for that
+ */
 bool raidkm_lost_row_has(struct r5conf *conf, u64 row)
 {
 	struct raidkm_lost *lo = conf->lost;
-	unsigned long first, last;
+	unsigned long last, key;
 
-	if (!lo || !atomic_long_read(&lo->count))
+	if (!lo || !raidkm_lost_busy(lo))
 		return false;
-	first = rk_lost_key((sector_t)row * conf->chunk_sectors, 0);
+	key = rk_lost_key((sector_t)row * conf->chunk_sectors, 0);
 	last = rk_lost_key((sector_t)(row + 1) * conf->chunk_sectors, 0) - 1;
-	return xa_find(&lo->map, &first, last, XA_PRESENT) != NULL;
+	return xa_find(&lo->map, &key, last, XA_PRESENT);
 }
 
 /* ---- native snapshots (raid_km-snap.c) ---- */
@@ -810,6 +1251,24 @@ unsigned int raidkm_lost_blocks(struct r5conf *conf, sector_t s,
 }
 
 /*
+ * raidkm_lost_add(), for those who cannot come back later: waits for the save
+ * that makes room.  -EAGAIN if it does not come: a member failed and the
+ * superblock cannot be written, as in raid5_run(), under the array's mutex.
+ * The start is refused then, as with a full list.
+ */
+int raidkm_lost_add_wait(struct r5conf *conf, sector_t msect, int member,
+			 enum rk_lost_when when)
+{
+	int ret;
+
+	do {
+		ret = raidkm_lost_add(conf, msect, member, when);
+	} while (ret == -EAGAIN &&
+		 !raidkm_lost_save_gone(conf, RK_LOST_SB_WAIT));
+	return ret;
+}
+
+/*
  * A copy-on-write copied a row with listed blocks (@map): the copy, at array
  * sector @s, holds zeroes there.  List them, on disk before this returns 0:
  * the caller makes the copy the origin's only after that.  Never restorable:
@@ -824,7 +1283,8 @@ int raidkm_lost_carry(struct r5conf *conf, sector_t s, unsigned int nblk,
 
 	for_each_set_bit(i, map, nblk) {
 		ms = raid5_compute_sector(conf, s + (sector_t)i * 8, 0, &dd, NULL);
-		ret = raidkm_lost_add(conf, ms & ~7ULL, dd, RK_LOST_CARRIED);
+		ret = raidkm_lost_add_wait(conf, ms & ~7ULL, dd,
+					   RK_LOST_CARRIED);
 		if (ret < 0)
 			return ret;
 	}
@@ -856,12 +1316,10 @@ bool raidkm_lost_row_freed(struct r5conf *conf, u64 row)
 	if (raidkm_lost_row_has(conf, row)) {
 		key = rk_lost_key((sector_t)row * conf->chunk_sectors, 0);
 		last = rk_lost_key((sector_t)(row + 1) * conf->chunk_sectors, 0) - 1;
-		xa_for_each_range(&lo->map, key, v, key, last)
-			if (xa_erase(&lo->map, key)) {
-				atomic_long_dec(&lo->count);
-				atomic64_inc(&lo->cleared);
-				any = true;
-			}
+		xa_for_each_range(&lo->map, key, v, key, last) {
+			rk_lost_put_gone(lo, key);
+			any = true;
+		}
 	}
 	l = &lo->vlock[row & (RK_LOST_VLOCKS - 1)];
 	if (!mutex_trylock(l))
@@ -900,7 +1358,7 @@ int raidkm_lost_get(struct r5conf *conf, sector_t msect, int member)
 	if (!lo || !atomic_long_read(&lo->count))
 		return 0;
 	v = xa_load(&lo->map, rk_lost_key(msect, member));
-	return v ? xa_to_value(v) : 0;
+	return rk_lost_listed(v) ? xa_to_value(v) : 0;
 }
 
 /*
@@ -1080,6 +1538,10 @@ int raidkm_lost_init(struct r5conf *conf)
 	for (i = 0; i < RK_LOST_VLOCKS; i++)
 		mutex_init(&lo->vlock[i]);
 	INIT_DELAYED_WORK(&lo->lazy, rk_lost_lazy_fn);
+	lo->save_seq = 1;	/* RK_LOST_GONE * it: above the other values */
+	spin_lock_init(&lo->ack_lock);
+	INIT_LIST_HEAD(&lo->ack_list);
+	INIT_WORK(&lo->ack_work, rk_lost_ack_fn);
 	init_rwsem(&lo->vsem);
 	INIT_WORK(&lo->vclear, rk_lost_vclear_fn);
 	lo->region = raidkm_lost_start(conf);
@@ -1105,7 +1567,13 @@ int raidkm_lost_init(struct r5conf *conf)
 	lo->span_longs = BITS_TO_LONGS(conf->chunk_sectors >> 3);
 	lo->wq = alloc_workqueue("raidkm_lost", WQ_MEM_RECLAIM | WQ_UNBOUND, 0);
 	lo->dwq = alloc_workqueue("raidkm_lostd", WQ_MEM_RECLAIM | WQ_UNBOUND, 0);
-	if (!lo->bounce || !lo->verified || !lo->whole || !lo->wq || !lo->dwq) {
+	lo->awq = alloc_workqueue("raidkm_losta", WQ_MEM_RECLAIM | WQ_UNBOUND, 0);
+	lo->ents = vzalloc((size_t)RK_LOST_MAX * RK_LOST_ENTRY);
+	lo->nmio = conf->raid_disks * 2;
+	lo->mio = kvcalloc(lo->nmio, sizeof(*lo->mio), GFP_KERNEL);
+	lo->bvec = kcalloc(RK_LOST_COPY_PAGES, sizeof(*lo->bvec), GFP_KERNEL);
+	if (!lo->bounce || !lo->verified || !lo->whole || !lo->wq ||
+	    !lo->dwq || !lo->awq || !lo->ents || !lo->mio || !lo->bvec) {
 		ret = -ENOMEM;
 		goto fail;
 	}
@@ -1116,9 +1584,14 @@ int raidkm_lost_init(struct r5conf *conf)
 		goto fail;
 	}
 	raidkm_snap_lost_init(conf);	/* rows no snapshot or origin holds */
+	/* they hold nothing, and the list is saved before the first write
+	 * (ro_pending): their entries need not take room until then */
+	rk_lost_gone_saved(lo, ULONG_MAX);
 	rk_lost_mark_unwritten(lo);
 	return 0;
 fail:
+	if (lo->awq)
+		destroy_workqueue(lo->awq);
 	if (lo->dwq)
 		destroy_workqueue(lo->dwq);
 	if (lo->wq)
@@ -1128,6 +1601,9 @@ fail:
 	rk_bitmap_free(lo->verified);
 	rk_bitmap_free(lo->whole);
 	xa_destroy(&lo->map);
+	vfree(lo->ents);
+	kvfree(lo->mio);
+	kfree(lo->bvec);
 	kfree(lo);
 	return ret;
 }
@@ -1138,10 +1614,13 @@ void raidkm_lost_free(struct r5conf *conf)
 
 	if (!lo)
 		return;
+	destroy_workqueue(lo->awq);	/* may queue ->lazy */
 	cancel_delayed_work_sync(&lo->lazy);
 	cancel_work_sync(&lo->vclear);
-	if (lo->dirty)
+	if (lo->dirty) {
 		raidkm_lost_save(conf);
+		cancel_delayed_work_sync(&lo->lazy);	/* it may want another */
+	}
 	/* deferred bios first: they may queue row checks */
 	destroy_workqueue(lo->dwq);
 	conf->lost = NULL;
@@ -1155,6 +1634,9 @@ void raidkm_lost_free(struct r5conf *conf)
 		xa_destroy(&lo->spans);
 	}
 	xa_destroy(&lo->map);
+	vfree(lo->ents);
+	kvfree(lo->mio);
+	kfree(lo->bvec);
 	__free_page(lo->bounce);
 	rk_bitmap_free(lo->verified);
 	rk_bitmap_free(lo->whole);
@@ -1217,6 +1699,8 @@ ssize_t raidkm_lost_list_show(struct r5conf *conf, char *page)
 	if (!lo)
 		return 0;
 	xa_for_each(&lo->map, key, v) {
+		if (!rk_lost_listed(v))
+			continue;
 		if (n > PAGE_SIZE - 48)
 			break;
 		n += sprintf(page + n, "%lu %lu%s\n", key & 0xff,

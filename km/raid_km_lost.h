@@ -50,6 +50,9 @@ struct r5conf;
 #define RK_LOST_RESTORABLE	1
 #define RK_LOST_NEW	XA_MARK_0	/* listed since this start (raidkm_lost_unlist_new) */
 #define RK_LOST_FINAL		2
+/* ... from here on: not listed any more, a write put the block right, but the
+ * list on disk still names it.  RK_LOST_GONE * the save begun last then */
+#define RK_LOST_GONE		4
 /* cur_events: the slot's member was behind (being recovered), not current */
 #define RK_LOST_BEHIND		(~0ULL)
 #define RK_LOST_F_FINAL		1	/* on-disk entry flag */
@@ -64,8 +67,30 @@ struct raidkm_lost {
 	u64			gen;		/* of the last copy written/loaded */
 	bool			dirty;		/* removals not yet saved */
 	bool			ro_pending;	/* entries kept in memory (read-only) */
+	bool			save_failed;	/* the last save, or it could not begin */
 	struct mutex		save_mutex;
 	struct delayed_work	lazy;
+	/* entries of the map that are off the list, but not on disk
+	 * (RK_LOST_GONE); saves begun so far, under the map's lock */
+	atomic_long_t		ngone;
+	unsigned long		save_seq;
+	/* entries of the map, both kinds, at most RK_LOST_MAX: any save has
+	 * room for all of them */
+	atomic_long_t		used;
+	/* stripes with complete writes to such blocks: they return once the
+	 * list without them is on disk (raidkm_lost_ack_wait) */
+	spinlock_t		ack_lock;
+	struct list_head	ack_list;
+	struct work_struct	ack_work;
+	struct workqueue_struct	*awq;
+	/* raid5_error() at work: a member is Faulty, and the superblock write
+	 * that says so may not have been asked for yet */
+	atomic_t		failing;
+	/* a save's own (save_mutex): it must get through without memory */
+	u8			*ents;
+	struct rk_lost_mio	*mio;		/* [nmio]: one per member slot */
+	int			nmio;
+	struct bio_vec		*bvec;		/* shared by the bios of @mio */
 	struct workqueue_struct	*wq;		/* row checks */
 	struct workqueue_struct	*dwq;		/* bios waiting for a check */
 	/* per row: the 4 KiB stripes a small bio already checked and the ones
@@ -181,6 +206,27 @@ static inline unsigned long rk_lost_key(sector_t msect, int member)
 sector_t raidkm_lost_reserve_sectors(int layout);
 int raidkm_lost_init(struct r5conf *conf);
 void raidkm_lost_free(struct r5conf *conf);
+/* @v, a value of lo->map: is its block listed? */
+static inline bool rk_lost_listed(void *v)
+{
+	return v && xa_to_value(v) < RK_LOST_GONE;
+}
+
+/* the list on disk names blocks that a write has put right */
+static inline bool raidkm_lost_unsaved_any(struct raidkm_lost *lo)
+{
+	return atomic_long_read(&lo->ngone);
+}
+
+/* writes have to look at the list */
+static inline bool raidkm_lost_busy(struct raidkm_lost *lo)
+{
+	if (atomic_long_read(&lo->count))
+		return true;
+	smp_rmb();		/* rk_lost_put_gone: first there, then gone here */
+	return raidkm_lost_unsaved_any(lo);
+}
+
 bool raidkm_lost_has(struct r5conf *conf, sector_t msect, int member);
 enum rk_lost_when {
 	RK_LOST_AT_START,	/* listed by the start itself, before any I/O */
@@ -194,11 +240,20 @@ void raidkm_lost_slot_insync(struct r5conf *conf, int slot);
 int raidkm_lost_slot_added(struct r5conf *conf, int slot, bool back);
 void raidkm_lost_clear(struct r5conf *conf, sector_t msect,
 		       unsigned int sectors, int member);
+bool raidkm_lost_unsaved(struct r5conf *conf, sector_t msect,
+			 unsigned int sectors, int member);
+struct stripe_head;
+int raidkm_sh_member(struct r5conf *conf, struct stripe_head *sh, int i);
+bool raidkm_lost_ack_wait(struct r5conf *conf, struct stripe_head *head_sh,
+			  bool nosave);
+void raidkm_lost_failing(struct r5conf *conf, bool begin);
 void raidkm_lost_unlist_new(struct r5conf *conf, sector_t msect,
 			    unsigned int sectors, int member);
 bool raidkm_lost_row_has(struct r5conf *conf, u64 row);
 unsigned int raidkm_lost_blocks(struct r5conf *conf, sector_t s,
 				unsigned int nblk, unsigned long *map);
+int raidkm_lost_add_wait(struct r5conf *conf, sector_t msect, int member,
+			 enum rk_lost_when when);
 int raidkm_lost_carry(struct r5conf *conf, sector_t s, unsigned int nblk,
 		      const unsigned long *map);
 bool raidkm_lost_row_freed(struct r5conf *conf, u64 row);
@@ -214,6 +269,9 @@ bool raidkm_lost_member_current(struct r5conf *conf, struct md_rdev *rdev,
 				int slot);
 void raidkm_lost_note_missing(struct r5conf *conf, int slot);
 int raidkm_lost_save(struct r5conf *conf);
+int raidkm_lost_save_gone(struct r5conf *conf, long wait);
+/* how long, where somebody may wait for us with the array's mutex held */
+#define RK_LOST_SB_WAIT	(10 * HZ)
 void raidkm_lost_verified_all(struct r5conf *conf);
 void raidkm_lost_note_member_added(struct r5conf *conf);
 ssize_t raidkm_lost_show(struct r5conf *conf, char *page);

@@ -3994,6 +3994,9 @@ static int rk_stash_recover(struct r5conf *conf, bool dry)
 	if (rk_stash_any_wc(st))
 		rk_stash_flush_members(st);
 	if (unlisted) {
+		/* (A member that fails just here keeps them named until the
+		 * superblock is written, right after the start: a crash before
+		 * that makes them read errors, never old data.) */
 		ret = raidkm_lost_save(conf);
 		if (ret)	/* the records stay: the next start solves again */
 			goto out;

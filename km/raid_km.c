@@ -780,6 +780,12 @@ static inline int raidkm_sh_pdisk(struct r5conf *conf,
 	return raidkm_sh_pdisk_rw(conf, sh, i, false);
 }
 
+/* the same, for the other files */
+int raidkm_sh_member(struct r5conf *conf, struct stripe_head *sh, int i)
+{
+	return raidkm_sh_pdisk(conf, sh, i);
+}
+
 static inline int raidkm_sh_pdisk_w(struct r5conf *conf,
 				    struct stripe_head *sh, int i)
 {
@@ -8282,6 +8288,7 @@ static struct stripe_head *alloc_stripe(struct kmem_cache *sc, gfp_t gfp,
 		spin_lock_init(&sh->batch_lock);
 		INIT_LIST_HEAD(&sh->batch_list);
 		INIT_LIST_HEAD(&sh->csum_list);
+		INIT_LIST_HEAD(&sh->lost_list);
 		INIT_LIST_HEAD(&sh->lru);
 		INIT_LIST_HEAD(&sh->r5c);
 		INIT_LIST_HEAD(&sh->log_list);
@@ -9168,6 +9175,7 @@ static void raid5_error(struct mddev *mddev, struct md_rdev *rdev)
 	pr_crit("md/raid:%s: Disk failure on %pg, disabling device.\n",
 		mdname(mddev), rdev->bdev);
 
+	raidkm_lost_failing(conf, true);
 	spin_lock_irqsave(&conf->device_lock, flags);
 	was_in_sync = test_bit(In_sync, &rdev->flags) &&
 		      !test_bit(Faulty, &rdev->flags);
@@ -9209,6 +9217,7 @@ static void raid5_error(struct mddev *mddev, struct md_rdev *rdev)
 	set_bit(Blocked, &rdev->flags);
 	set_mask_bits(&mddev->sb_flags, 0,
 		      BIT(MD_SB_CHANGE_DEVS) | BIT(MD_SB_CHANGE_PENDING));
+	raidkm_lost_failing(conf, false);
 	r5c_update_on_rdev_error(mddev, rdev);
 }
 
@@ -11212,11 +11221,6 @@ static void handle_stripe_clean_event(struct r5conf *conf,
 				do_endio = true;
 
 returnbi:
-				/* lost list: a block written whole reads again */
-				if (test_and_clear_bit(R5_LostClear, &dev->flags))
-					raidkm_lost_clear(conf, sh->sector,
-						RAID5_STRIPE_SECTORS(conf),
-						raidkm_sh_pdisk(conf, sh, i));
 				dev->page = dev->orig_page;
 				wbi = dev->written;
 				dev->written = NULL;
@@ -12673,7 +12677,7 @@ static void handle_stripe(struct stripe_head *sh)
 	int prexor;
 	int disks = sh->disks;
 	struct r5dev *pdev, *qdev;
-	bool lost_refuse = false;
+	bool lost_refuse = false, lost_nosave = false;
 
 	clear_bit(STRIPE_HANDLE, &sh->state);
 	clear_bit(STRIPE_STASH_GATED, &sh->state);
@@ -12743,6 +12747,17 @@ static void handle_stripe(struct stripe_head *sh)
 		/* There is nothing for the blocked_rdev to block */
 		rdev_dec_pending(s.blocked_rdev, conf->mddev);
 		s.blocked_rdev = NULL;
+	}
+
+	/* lost list: complete writes wait for a save, nothing else happens to
+	 * the stripe before it (rk_lost_ack_fn puts it back).  Every pass that
+	 * gets further takes the mark: it is for these writes only */
+	if (unlikely(conf->lost)) {
+		if (!list_empty_careful(&sh->lost_list))
+			goto finish;
+		if (test_bit(STRIPE_LOST_NOSAVE, &sh->state))
+			lost_nosave = test_and_clear_bit(STRIPE_LOST_NOSAVE,
+							 &sh->state);
 	}
 
 	/* lost list: nothing is computed from parity that may be torn
@@ -12899,8 +12914,15 @@ static void handle_stripe(struct stripe_head *sh)
 			     && !test_bit(R5_LOCKED, &qdev->flags)
 			     && (test_bit(R5_UPTODATE, &qdev->flags) ||
 				 test_bit(R5_Discard, &qdev->flags))))) &&
-	    !(unlikely(conf->stash) && raidkm_stash_ack_wait(sh)))
+	    !(unlikely(conf->stash) && raidkm_stash_ack_wait(sh))) {
+		/* lost list: the one on disk still names blocks of theirs:
+		 * held until it does not.  (After a save too: it was not for
+		 * a write that completed since the last look.) */
+		if (unlikely(conf->lost) &&
+		    raidkm_lost_ack_wait(conf, sh, lost_nosave))
+			goto finish;
 		handle_stripe_clean_event(conf, sh, disks);
+	}
 
 	rk_subio_try(conf, sh, &s);
 
@@ -16850,7 +16872,7 @@ static bool raidkm_lost_bio_listed_rows(struct r5conf *conf, struct bio *bi)
 	int k = conf->raid_disks - conf->m;
 	u64 r, r0, r1;
 
-	if (!atomic_long_read(&conf->lost->count))
+	if (!raidkm_lost_busy(conf->lost))
 		return false;
 	r0 = div_u64(div_u64(bi->bi_iter.bi_sector, cs), k);
 	r1 = div_u64(div_u64(bio_end_sector(bi) - 1, cs), k);
@@ -17578,6 +17600,10 @@ module_param(lost_test_no_check, bool, 0644);
 MODULE_PARM_DESC(lost_test_no_check,
 		 "TESTING ONLY: skip the lost list's row check (serves what a forced dirty degraded start would)");
 
+static unsigned int lost_test_spare_ms;
+module_param(lost_test_spare_ms, uint, 0644);
+MODULE_PARM_DESC(lost_test_spare_ms,
+		 "TESTING ONLY: a replaced member is out so long before the superblock says so");
 static unsigned int lost_test_parked_ms;
 module_param(lost_test_parked_ms, uint, 0644);
 MODULE_PARM_DESC(lost_test_parked_ms,
@@ -18882,11 +18908,11 @@ static int raidkm_lost_restore_row(struct r5conf *conf, u64 row)
 				toomany = true;
 				break;
 			}
-			if (raidkm_lost_add(conf, ms, rs->member[i],
-					    RK_LOST_LATER) < 0) {
-				ret = -ENOSPC;	/* the list is full: later */
+			ret = raidkm_lost_add(conf, ms, rs->member[i],
+					      RK_LOST_LATER);
+			if (ret < 0)	/* the list is full: later */
 				break;
-			}
+			ret = 0;
 			held[nheld].ms = ms;
 			held[nheld].bad = 0;
 			held[nheld++].member = rs->member[i];
@@ -19020,7 +19046,7 @@ static int raidkm_lost_restore_row(struct r5conf *conf, u64 row)
 	raidkm_row_write_unfence(conf);
 	/* on disk before recovery may rebuild these blocks */
 	if (changed)
-		ret = raidkm_lost_save(conf);
+		ret = raidkm_lost_save_gone(conf, MAX_SCHEDULE_TIMEOUT);
 	if (restored)
 		pr_info_ratelimited("md/raid:%s: lost list: row %llu: %d block(s) restored from the returning member\n",
 				    mdname(mddev), (unsigned long long)row, restored);
@@ -19126,6 +19152,7 @@ static void rk_lost_job_fn(struct work_struct *work)
 	struct rk_lost_job *j = container_of(work, struct rk_lost_job, work);
 	unsigned int noio = memalloc_noio_save();
 
+again:
 	if (j->len)
 		j->ret = raidkm_lost_check(j->conf, j->row, j->off, j->len,
 					   MaxSector, NULL);
@@ -19137,6 +19164,12 @@ static void rk_lost_job_fn(struct work_struct *work)
 			raidkm_lost_row_restorable(j->conf, j->row))) {
 		raidkm_lost_row_settle(j->conf, j->row);
 		j->ret = raidkm_lost_restore_row(j->conf, j->row);
+	}
+	/* no room, but for blocks that only a save is missing for */
+	if (j->ret == -EAGAIN) {
+		if (!raidkm_lost_save_gone(j->conf, MAX_SCHEDULE_TIMEOUT))
+			goto again;
+		j->ret = -ENOSPC;
 	}
 	memalloc_noio_restore(noio);
 	complete(&j->done);
@@ -19409,16 +19442,21 @@ static void rk_lost_parked_fn(struct work_struct *work)
 			    !raidkm_lost_get(conf, sh->sector, i)) {
 				if (rk_lost_reread(conf, sh, i))
 					continue;
-				if (raidkm_lost_add(conf, sh->sector, i,
-						    RK_LOST_LATER) < 0) {
-					ret = -ENOSPC;
+				ret = raidkm_lost_add(conf, sh->sector, i,
+						      RK_LOST_LATER);
+				if (ret < 0)
 					break;
-				}
+				ret = 0;
 				nlist++;
 			}
 		if (!ret && nlist)
 			ret = raidkm_lost_save(conf);
 	}
+	/* No room, but for blocks that only a save is missing for: after it the
+	 * stripe is checked again.  Nothing is listed for that. */
+	if (ret == -EAGAIN &&
+	    !raidkm_lost_save_gone(conf, MAX_SCHEDULE_TIMEOUT))
+		ret = 0;
 	if (ret) {
 		bool full = false;
 
@@ -29871,7 +29909,7 @@ static int rk_il_list_all(struct r5conf *conf, struct stripe_head *sh,
 			for (i = 0; i < n; i++) {
 				if (!miss[i] || is_parity_disk(sh, i))
 					continue;
-				ret = raidkm_lost_add(conf, msect, i, when);
+				ret = raidkm_lost_add_wait(conf, msect, i, when);
 				if (ret < 0)
 					return ret;
 				*listed += ret;
@@ -30027,8 +30065,8 @@ int raidkm_il_list(struct r5conf *conf)
 					i = map[g];
 					if (miss[i] || !rk_il_missing(conf, i))
 						continue;
-					r = raidkm_lost_add(conf, msect, i,
-							    RK_LOST_LATER);
+					r = raidkm_lost_add_wait(conf, msect, i,
+								 RK_LOST_LATER);
 					if (r >= 0) {
 						listed += r;
 						r = r ? raidkm_lost_save(conf) : 0;
@@ -30736,7 +30774,19 @@ static int raid5_spare_active(struct mddev *mddev)
 				 * but we need to be sure it gets removed
 				 * and never re-added.
 				 */
+				raidkm_lost_failing(conf, true);
 				set_bit(Faulty, &rdev->flags);
+				/* lost list: as in raid5_error(), writes that
+				 * miss it wait until the superblock (written
+				 * right after this) has it out */
+				if (conf->lost)
+					set_mask_bits(&mddev->sb_flags, 0,
+						BIT(MD_SB_CHANGE_DEVS) |
+						BIT(MD_SB_CHANGE_PENDING));
+				raidkm_lost_failing(conf, false);
+				if (conf->lost &&
+				    unlikely(READ_ONCE(lost_test_spare_ms)))
+					msleep(READ_ONCE(lost_test_spare_ms));
 				sysfs_notify_dirent_safe(
 					rdev->sysfs_state);
 			}

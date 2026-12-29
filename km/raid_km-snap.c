@@ -459,7 +459,8 @@ static void rk_cow_fn(struct work_struct *work)
 			raidkm_rowmap_note_discard(sn->conf, newP, newP + 1);
 			/* another save may have taken some of them along */
 			if (raidkm_lost_row_freed(sn->conf, newP) &&
-			    raidkm_lost_save(sn->conf))
+			    raidkm_lost_save_gone(sn->conf,
+						  RK_LOST_SB_WAIT))
 				c->op.keep = true;	/* not to be used again */
 			st = BLK_STS_IOERR;
 		} else {
@@ -958,7 +959,7 @@ void rk_snap_apply(struct raidkm_snap *sn, struct rk_snap_op *op, bool replay)
 		 * loaded yet) */
 		if (listed) {
 			unsigned int noio = memalloc_noio_save();
-			int err = raidkm_lost_save(conf);
+			int err = raidkm_lost_save_gone(conf, RK_LOST_SB_WAIT);
 
 			memalloc_noio_restore(noio);
 			if (!err)
